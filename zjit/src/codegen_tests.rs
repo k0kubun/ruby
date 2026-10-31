@@ -7032,6 +7032,16 @@ fn test_if_else() {
 }
 
 #[test]
+fn test_if_truthiness_of_non_boolean() {
+    // Branching on an arbitrary VALUE: nil and false are falsy, everything else truthy.
+    assert_snapshot!(inspect("
+        def test(x) = x ? 1 : 0
+        test(1)
+        [test(1), test(true), test(:sym), test(nil), test(false), test(0)]
+    "), @"[1, 1, 1, 0, 0, 1]");
+}
+
+#[test]
 fn test_if_else_params() {
     assert_snapshot!(inspect("
         def test(n, a, b)
