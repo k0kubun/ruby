@@ -11902,34 +11902,45 @@ mod hir_opt_tests {
           v7:BasicObject = LoadArg :a@1
           Jump bb3(v6, v7)
         bb3(v9:BasicObject, v10:BasicObject):
-          v15:CBool = Test v10
-          v16:Falsy = RefineType v10, Falsy
-          CondBranch v15, bb6(), bb4()
+          v15:Falsy = RefineType v10, Falsy
+          CondBranchTest v10, bb6(), bb4()
         bb6():
-          v18:Truthy = RefineType v10, Truthy
-          v20:FalseClass = Const Value(false)
-          Jump bb5(v18, v20)
+          v17:Truthy = RefineType v10, Truthy
+          v19:FalseClass = Const Value(false)
+          Jump bb5(v17, v19)
         bb4():
-          v27:NilClass = Const Value(nil)
-          Jump bb5(v16, v27)
-        bb5(v30:BasicObject, v31:Falsy):
-          CondBranchHasType v31, FalseClass, bb9(), bb10()
+          v26:NilClass = Const Value(nil)
+          Jump bb5(v15, v26)
+        bb5(v29:BasicObject, v30:Falsy):
+          CondBranchHasType v30, FalseClass, bb9(), bb10()
         bb9():
           PatchPoint MethodRedefined(FalseClass@0x1008, !@0x1010, cme:0x1018)
-          v47:TrueClass = Const Value(true)
-          Jump bb7(v47)
+          v55:TrueClass = Const Value(true)
+          Jump bb7(v55)
         bb10():
-          CondBranchHasType v31, NilClass, bb11(), bb8()
+          CondBranchHasType v30, NilClass, bb11(), bb8()
         bb11():
           PatchPoint MethodRedefined(NilClass@0x1040, !@0x1010, cme:0x1018)
-          v54:TrueClass = Const Value(true)
-          Jump bb7(v54)
+          v59:TrueClass = Const Value(true)
+          Jump bb7(v59)
         bb8():
-          v56:BasicObject = Send v31, :! # SendFallbackReason: Send: polymorphic fallback
-          Jump bb7(v56)
-        bb7(v41:BasicObject):
+          PatchPoint MethodRedefined(FalseClass@0x1008, !@0x1010, cme:0x1018)
+          v61:StaticSymbol[:!] = Const Value(VALUE(0x1048))
+          v62:RubyValue = CCall v30, :rb_zjit_cached_cme@0x1050, v61
+          v63:CallableMethodEntry[VALUE(0x1018)] = Const Value(VALUE(0x1018))
+          v64:CBool = IsBitEqual v62, v63
+          CondBranch v64, bb12(), bb13()
+        bb12():
+          v68:BoolExact = CCall v30, :BasicObject#!@0x1051
+          Jump bb14(v68)
+        bb13():
+          v70:BasicObject = Send v30, :! # SendFallbackReason: Send: receiver class doesn't call the profiled method
+          Jump bb14(v70)
+        bb14(v72:BasicObject):
+          Jump bb7(v72)
+        bb7(v34:BasicObject):
           CheckInterrupts
-          Return v41
+          Return v34
         ");
     }
 
@@ -22259,22 +22270,34 @@ mod hir_opt_tests {
           CondBranchHasType v10, Fixnum, bb6(), bb7()
         bb6():
           PatchPoint MethodRedefined(Integer@0x1018, is_a?@0x1020, cme:0x1028)
-          v46:FalseClass = Const Value(false)
-          Jump bb4(v46)
+          v61:FalseClass = Const Value(false)
+          Jump bb4(v61)
         bb7():
           CondBranchHasType v10, StringExact, bb8(), bb5()
         bb8():
           PatchPoint NoSingletonClass(String@0x1010)
           PatchPoint MethodRedefined(String@0x1010, is_a?@0x1020, cme:0x1028)
-          v47:TrueClass = Const Value(true)
-          Jump bb4(v47)
+          v62:TrueClass = Const Value(true)
+          Jump bb4(v62)
         bb5():
-          v44:BasicObject = Send v10, :is_a?, v16 # SendFallbackReason: Send: polymorphic fallback
-          Jump bb4(v44)
-        bb4(v28:BasicObject):
+          PatchPoint MethodRedefined(Integer@0x1018, is_a?@0x1020, cme:0x1028)
+          v50:StaticSymbol[:is_a?] = Const Value(VALUE(0x1050))
+          v51:RubyValue = CCall v10, :rb_zjit_cached_cme@0x1058, v50
+          v52:CallableMethodEntry[VALUE(0x1028)] = Const Value(VALUE(0x1028))
+          v53:CBool = IsBitEqual v51, v52
+          CondBranch v53, bb9(), bb10()
+        bb9():
+          v56:BoolExact = IsA v10, v16
+          Jump bb11(v56)
+        bb10():
+          v58:BasicObject = Send v10, :is_a?, v16 # SendFallbackReason: Send: receiver class doesn't call the profiled method
+          Jump bb11(v58)
+        bb11(v60:BasicObject):
+          Jump bb4(v60)
+        bb4(v20:BasicObject):
           PatchPoint NoEPEscape(test)
           CheckInterrupts
-          Return v28
+          Return v20
         ");
     }
 
@@ -22503,6 +22526,141 @@ mod hir_opt_tests {
           v25:TrueClass = Const Value(true)
           CheckInterrupts
           Return v25
+        ");
+    }
+
+    #[test]
+    fn test_specialize_instance_of_polymorphic() {
+        set_call_threshold(4);
+        eval(r#"
+            def test(o) = o.instance_of?(String)
+            test("asdf")
+            test(4)
+        "#);
+        assert_snapshot!(hir_string("test"), @"
+        fn test@<compiled>:2:
+        bb1():
+          EntryPoint interpreter
+          v1:BasicObject = LoadSelf
+          v2:CPtr = LoadSP
+          v3:BasicObject = LoadField v2, :o@0x1000
+          Jump bb3(v1, v3)
+        bb2():
+          EntryPoint JIT(0)
+          v6:BasicObject = LoadArg :self@0
+          v7:BasicObject = LoadArg :o@1
+          Jump bb3(v6, v7)
+        bb3(v9:BasicObject, v10:BasicObject):
+          PatchPoint StableConstantNames(0x1008, String)
+          v16:ClassSubclass[String@0x1010] = Const Value(VALUE(0x1010))
+          PatchPoint NoEPEscape(test)
+          CondBranchHasType v10, Fixnum, bb6(), bb7()
+        bb6():
+          PatchPoint MethodRedefined(Integer@0x1018, instance_of?@0x1020, cme:0x1028)
+          v61:FalseClass = Const Value(false)
+          Jump bb4(v61)
+        bb7():
+          CondBranchHasType v10, StringExact, bb8(), bb5()
+        bb8():
+          PatchPoint NoSingletonClass(String@0x1010)
+          PatchPoint MethodRedefined(String@0x1010, instance_of?@0x1020, cme:0x1028)
+          v62:TrueClass = Const Value(true)
+          Jump bb4(v62)
+        bb5():
+          PatchPoint MethodRedefined(Integer@0x1018, instance_of?@0x1020, cme:0x1028)
+          v50:StaticSymbol[:instance_of?] = Const Value(VALUE(0x1050))
+          v51:RubyValue = CCall v10, :rb_zjit_cached_cme@0x1058, v50
+          v52:CallableMethodEntry[VALUE(0x1028)] = Const Value(VALUE(0x1028))
+          v53:CBool = IsBitEqual v51, v52
+          CondBranch v53, bb9(), bb10()
+        bb9():
+          v56:BoolExact = IsInstanceOf v10, v16
+          Jump bb11(v56)
+        bb10():
+          v58:BasicObject = Send v10, :instance_of?, v16 # SendFallbackReason: Send: receiver class doesn't call the profiled method
+          Jump bb11(v58)
+        bb11(v60:BasicObject):
+          Jump bb4(v60)
+        bb4(v20:BasicObject):
+          PatchPoint NoEPEscape(test)
+          v24:Bignum = GuardType v10, Bignum recompile
+          CheckInterrupts
+          Return v20
+        ");
+    }
+
+    #[test]
+    fn test_specialize_instance_of_megamorphic() {
+        set_call_threshold(7);
+        eval(r#"
+            def test(o) = o.instance_of?(String)
+            ["a", 1, 1.5, true, nil, :sym].each { test(it) }
+        "#);
+        assert_snapshot!(hir_string("test"), @"
+        fn test@<compiled>:2:
+        bb1():
+          EntryPoint interpreter
+          v1:BasicObject = LoadSelf
+          v2:CPtr = LoadSP
+          v3:BasicObject = LoadField v2, :o@0x1000
+          Jump bb3(v1, v3)
+        bb2():
+          EntryPoint JIT(0)
+          v6:BasicObject = LoadArg :self@0
+          v7:BasicObject = LoadArg :o@1
+          Jump bb3(v6, v7)
+        bb3(v9:BasicObject, v10:BasicObject):
+          PatchPoint StableConstantNames(0x1008, String)
+          v16:ClassSubclass[String@0x1010] = Const Value(VALUE(0x1010))
+          PatchPoint NoEPEscape(test)
+          CondBranchHasType v10, StaticSymbol, bb6(), bb7()
+        bb6():
+          PatchPoint MethodRedefined(Symbol@0x1018, instance_of?@0x1020, cme:0x1028)
+          v87:FalseClass = Const Value(false)
+          Jump bb4(v87)
+        bb7():
+          CondBranchHasType v10, Fixnum, bb8(), bb9()
+        bb8():
+          PatchPoint MethodRedefined(Integer@0x1050, instance_of?@0x1020, cme:0x1028)
+          v88:FalseClass = Const Value(false)
+          Jump bb4(v88)
+        bb9():
+          CondBranchHasType v10, Flonum, bb10(), bb11()
+        bb10():
+          PatchPoint MethodRedefined(Float@0x1058, instance_of?@0x1020, cme:0x1028)
+          v89:FalseClass = Const Value(false)
+          Jump bb4(v89)
+        bb11():
+          CondBranchHasType v10, TrueClass, bb12(), bb13()
+        bb12():
+          PatchPoint MethodRedefined(TrueClass@0x1060, instance_of?@0x1020, cme:0x1028)
+          v90:FalseClass = Const Value(false)
+          Jump bb4(v90)
+        bb13():
+          CondBranchHasType v10, NilClass, bb14(), bb5()
+        bb14():
+          PatchPoint MethodRedefined(NilClass@0x1068, instance_of?@0x1020, cme:0x1028)
+          v91:FalseClass = Const Value(false)
+          Jump bb4(v91)
+        bb5():
+          PatchPoint MethodRedefined(Symbol@0x1018, instance_of?@0x1020, cme:0x1028)
+          v76:StaticSymbol[:instance_of?] = Const Value(VALUE(0x1070))
+          v77:RubyValue = CCall v10, :rb_zjit_cached_cme@0x1078, v76
+          v78:CallableMethodEntry[VALUE(0x1028)] = Const Value(VALUE(0x1028))
+          v79:CBool = IsBitEqual v77, v78
+          CondBranch v79, bb15(), bb16()
+        bb15():
+          v82:BoolExact = IsInstanceOf v10, v16
+          Jump bb17(v82)
+        bb16():
+          v84:BasicObject = Send v10, :instance_of?, v16 # SendFallbackReason: Send: receiver class doesn't call the profiled method
+          Jump bb17(v84)
+        bb17(v86:BasicObject):
+          Jump bb4(v86)
+        bb4(v20:BasicObject):
+          PatchPoint NoEPEscape(test)
+          CheckInterrupts
+          Return v20
         ");
     }
 
@@ -25371,23 +25529,34 @@ mod hir_opt_tests {
         bb3(v9:BasicObject, v10:BasicObject):
           CondBranchHasType v10, ObjectSubclass[class_exact:C], bb6(), bb7()
         bb6():
-          v25:ObjectSubclass[class_exact:C] = RefineType v10, ObjectSubclass[class_exact:C]
+          v18:ObjectSubclass[class_exact:C] = RefineType v10, ObjectSubclass[class_exact:C]
           PatchPoint NoSingletonClass(C@0x1008)
           PatchPoint MethodRedefined(C@0x1008, itself@0x1010, cme:0x1018)
-          Jump bb4(v25)
+          Jump bb4(v18)
         bb7():
           CondBranchHasType v10, Fixnum, bb8(), bb5()
         bb8():
-          v32:Fixnum = RefineType v10, Fixnum
+          v23:Fixnum = RefineType v10, Fixnum
           PatchPoint MethodRedefined(Integer@0x1040, itself@0x1010, cme:0x1018)
-          Jump bb4(v32)
+          Jump bb4(v23)
         bb5():
-          v37:BasicObject = Send v10, :itself # SendFallbackReason: Send: polymorphic fallback
-          Jump bb4(v37)
-        bb4(v23:BasicObject):
+          PatchPoint MethodRedefined(C@0x1008, itself@0x1010, cme:0x1018)
+          v43:StaticSymbol[:itself] = Const Value(VALUE(0x1048))
+          v44:RubyValue = CCall v10, :rb_zjit_cached_cme@0x1050, v43
+          v45:CallableMethodEntry[VALUE(0x1018)] = Const Value(VALUE(0x1018))
+          v46:CBool = IsBitEqual v44, v45
+          CondBranch v46, bb9(), bb10()
+        bb9():
+          Jump bb11(v10)
+        bb10():
+          v50:BasicObject = Send v10, :itself # SendFallbackReason: Send: receiver class doesn't call the profiled method
+          Jump bb11(v50)
+        bb11(v52:BasicObject):
+          Jump bb4(v52)
+        bb4(v15:BasicObject):
           PatchPoint NoEPEscape(test)
           CheckInterrupts
-          Return v23
+          Return v15
         ");
     }
 
@@ -25527,24 +25696,36 @@ mod hir_opt_tests {
         bb3(v9:BasicObject, v10:BasicObject):
           CondBranchHasType v10, Fixnum, bb6(), bb7()
         bb6():
-          v25:Fixnum = RefineType v10, Fixnum
+          v18:Fixnum = RefineType v10, Fixnum
           PatchPoint MethodRedefined(Integer@0x1008, to_s@0x1010, cme:0x1018)
-          v29:StringExact = CCallVariadic v25, :Integer#to_s@0x1040
-          Jump bb4(v29)
-        bb7():
-          CondBranchHasType v10, Bignum, bb9(), bb5()
-        bb9():
-          v32:Bignum = RefineType v10, Bignum
-          PatchPoint MethodRedefined(Integer@0x1008, to_s@0x1010, cme:0x1018)
-          v36:StringExact = CCallVariadic v32, :Integer#to_s@0x1040
-          Jump bb4(v36)
-        bb5():
-          v38:BasicObject = Send v10, :to_s # SendFallbackReason: Send: polymorphic fallback
+          v38:StringExact = CCallVariadic v18, :Integer#to_s@0x1040
           Jump bb4(v38)
-        bb4(v23:BasicObject):
+        bb7():
+          CondBranchHasType v10, Bignum, bb8(), bb5()
+        bb8():
+          v23:Bignum = RefineType v10, Bignum
+          PatchPoint MethodRedefined(Integer@0x1008, to_s@0x1010, cme:0x1018)
+          v42:StringExact = CCallVariadic v23, :Integer#to_s@0x1040
+          Jump bb4(v42)
+        bb5():
+          PatchPoint MethodRedefined(Integer@0x1008, to_s@0x1010, cme:0x1018)
+          v44:StaticSymbol[:to_s] = Const Value(VALUE(0x1048))
+          v45:RubyValue = CCall v10, :rb_zjit_cached_cme@0x1050, v44
+          v46:CallableMethodEntry[VALUE(0x1018)] = Const Value(VALUE(0x1018))
+          v47:CBool = IsBitEqual v45, v46
+          CondBranch v47, bb11(), bb12()
+        bb11():
+          v51:StringExact = CCallVariadic v10, :Integer#to_s@0x1040
+          Jump bb13(v51)
+        bb12():
+          v53:BasicObject = Send v10, :to_s # SendFallbackReason: Send: receiver class doesn't call the profiled method
+          Jump bb13(v53)
+        bb13(v55:BasicObject):
+          Jump bb4(v55)
+        bb4(v15:BasicObject):
           PatchPoint NoEPEscape(test)
           CheckInterrupts
-          Return v23
+          Return v15
         ");
     }
 
@@ -25579,24 +25760,36 @@ mod hir_opt_tests {
         bb3(v9:BasicObject, v10:BasicObject):
           CondBranchHasType v10, Flonum, bb6(), bb7()
         bb6():
-          v25:Flonum = RefineType v10, Flonum
+          v18:Flonum = RefineType v10, Flonum
           PatchPoint MethodRedefined(Float@0x1008, to_s@0x1010, cme:0x1018)
-          v29:BasicObject = CCallWithFrame v25, :Float#to_s@0x1040
-          Jump bb4(v29)
-        bb7():
-          CondBranchHasType v10, HeapFloat, bb9(), bb5()
-        bb9():
-          v32:HeapFloat = RefineType v10, HeapFloat
-          PatchPoint MethodRedefined(Float@0x1008, to_s@0x1010, cme:0x1018)
-          v36:BasicObject = CCallWithFrame v32, :Float#to_s@0x1040
-          Jump bb4(v36)
-        bb5():
-          v38:BasicObject = Send v10, :to_s # SendFallbackReason: Send: polymorphic fallback
+          v38:BasicObject = CCallWithFrame v18, :Float#to_s@0x1040
           Jump bb4(v38)
-        bb4(v23:BasicObject):
+        bb7():
+          CondBranchHasType v10, HeapFloat, bb8(), bb5()
+        bb8():
+          v23:HeapFloat = RefineType v10, HeapFloat
+          PatchPoint MethodRedefined(Float@0x1008, to_s@0x1010, cme:0x1018)
+          v42:BasicObject = CCallWithFrame v23, :Float#to_s@0x1040
+          Jump bb4(v42)
+        bb5():
+          PatchPoint MethodRedefined(Float@0x1008, to_s@0x1010, cme:0x1018)
+          v44:StaticSymbol[:to_s] = Const Value(VALUE(0x1048))
+          v45:RubyValue = CCall v10, :rb_zjit_cached_cme@0x1050, v44
+          v46:CallableMethodEntry[VALUE(0x1018)] = Const Value(VALUE(0x1018))
+          v47:CBool = IsBitEqual v45, v46
+          CondBranch v47, bb11(), bb12()
+        bb11():
+          v51:BasicObject = CCallWithFrame v10, :Float#to_s@0x1040
+          Jump bb13(v51)
+        bb12():
+          v53:BasicObject = Send v10, :to_s # SendFallbackReason: Send: receiver class doesn't call the profiled method
+          Jump bb13(v53)
+        bb13(v55:BasicObject):
+          Jump bb4(v55)
+        bb4(v15:BasicObject):
           PatchPoint NoEPEscape(test)
           CheckInterrupts
-          Return v23
+          Return v15
         ");
     }
 
@@ -27639,24 +27832,36 @@ mod hir_opt_tests {
         bb3(v11:BasicObject, v12:BasicObject, v13:BasicObject):
           CondBranchHasType v12, HeapFloat, bb6(), bb7()
         bb6():
-          v28:HeapFloat = RefineType v12, HeapFloat
+          v23:HeapFloat = RefineType v12, HeapFloat
           PatchPoint MethodRedefined(Float@0x1008, *@0x1010, cme:0x1018)
-          v32:BasicObject = CCallWithFrame v28, :Float#*@0x1040, v13
-          Jump bb4(v32)
+          v41:BasicObject = CCallWithFrame v23, :Float#*@0x1040, v13
+          Jump bb4(v41)
         bb7():
-          CondBranchHasType v12, Flonum, bb9(), bb5()
-        bb9():
-          v35:Flonum = RefineType v12, Flonum
+          CondBranchHasType v12, Flonum, bb8(), bb5()
+        bb8():
+          v28:Flonum = RefineType v12, Flonum
           PatchPoint MethodRedefined(Float@0x1008, *@0x1010, cme:0x1018)
-          v39:Flonum = GuardType v13, Flonum recompile
-          v40:Float = FloatMul v35, v39
-          Jump bb4(v40)
+          v45:Flonum = GuardType v13, Flonum recompile
+          v46:Float = FloatMul v28, v45
+          Jump bb4(v46)
         bb5():
-          v42:BasicObject = Send v12, :*, v13 # SendFallbackReason: Send: polymorphic fallback
-          Jump bb4(v42)
-        bb4(v26:BasicObject):
+          PatchPoint MethodRedefined(Float@0x1008, *@0x1010, cme:0x1018)
+          v48:StaticSymbol[:*] = Const Value(VALUE(0x1048))
+          v49:RubyValue = CCall v12, :rb_zjit_cached_cme@0x1050, v48
+          v50:CallableMethodEntry[VALUE(0x1018)] = Const Value(VALUE(0x1018))
+          v51:CBool = IsBitEqual v49, v50
+          CondBranch v51, bb10(), bb11()
+        bb10():
+          v55:BasicObject = CCallWithFrame v12, :Float#*@0x1040, v13
+          Jump bb12(v55)
+        bb11():
+          v57:BasicObject = Send v12, :*, v13 # SendFallbackReason: Send: receiver class doesn't call the profiled method
+          Jump bb12(v57)
+        bb12(v59:BasicObject):
+          Jump bb4(v59)
+        bb4(v20:BasicObject):
           CheckInterrupts
-          Return v26
+          Return v20
         ");
     }
 
