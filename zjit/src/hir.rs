@@ -1273,6 +1273,10 @@ pub enum Insn {
     /// if_false otherwise.
     CondBranchHasType(Box<CondBranchHasTypeData>),
 
+    /// Conditional branch on Ruby truthiness: branch to if_true if val is neither nil nor false
+    /// and to if_false otherwise. Fuses what used to be `Test` + `CondBranch`.
+    CondBranchTest { val: InsnId, if_true: BranchEdge, if_false: BranchEdge },
+
     /// Call a C function without pushing a frame
     /// `name` and `owner` are for printing purposes only
     CCall { cfunc: *const u8, recv: InsnId, args: Vec<InsnId>, name: ID, owner: VALUE, return_type: Type, elidable: bool },
@@ -1685,6 +1689,11 @@ macro_rules! for_each_operand_impl {
                 $visit_many!(insn.if_true.args);
                 $visit_many!(insn.if_false.args);
             }
+            Insn::CondBranchTest { val, if_true: BranchEdge { args: true_args, .. }, if_false: BranchEdge { args: false_args, .. } } => {
+                $visit_one!(*val);
+                $visit_many!(true_args);
+                $visit_many!(false_args);
+            }
             Insn::ArrayDup { val, state }
             | Insn::Throw { val, state, .. }
             | Insn::HashDup { val, state } => {
@@ -1866,7 +1875,8 @@ impl Insn {
             Insn::Comment { .. }
             | Insn::Jump(_)
             | Insn::Entries { .. }
-            | Insn::CondBranch { .. } | Insn::CondBranchHasType { .. } | Insn::EntryPoint { .. } | Insn::Return { .. }
+            | Insn::CondBranch { .. } | Insn::CondBranchHasType { .. } | Insn::CondBranchTest { .. }
+            | Insn::EntryPoint { .. } | Insn::Return { .. }
             | Insn::PatchPoint { .. } | Insn::SetIvar { .. } | Insn::SetClassVar { .. } | Insn::ArrayExtend { .. }
             | Insn::ArrayPush { .. } | Insn::SideExit { .. } | Insn::SetGlobal { .. }
             | Insn::SetLocal { .. } | Insn::Throw { .. } | Insn::IncrCounter(_) | Insn::IncrCounterPtr { .. }
@@ -1881,7 +1891,8 @@ impl Insn {
     /// Return true if the instruction ends a basic block and false otherwise.
     pub fn is_terminator(&self) -> bool {
         match self {
-            Insn::Unreachable | Insn::CondBranch { .. } | Insn::CondBranchHasType { .. } | Insn::Jump(_) | Insn::Entries { .. } | Insn::Return { .. } | Insn::SideExit { .. } | Insn::Throw { .. } => true,
+            Insn::Unreachable | Insn::CondBranch { .. } | Insn::CondBranchHasType { .. } | Insn::CondBranchTest { .. }
+            | Insn::Jump(_) | Insn::Entries { .. } | Insn::Return { .. } | Insn::SideExit { .. } | Insn::Throw { .. } => true,
             _ => false,
         }
     }
@@ -1889,7 +1900,8 @@ impl Insn {
     /// Return true if the instruction is a jump (has successor blocks in the CFG).
     pub fn is_jump(&self) -> bool {
         match self {
-            Insn::CondBranch { .. } | Insn::CondBranchHasType { .. } | Insn::Jump(_) | Insn::Entries { .. } => true,
+            Insn::CondBranch { .. } | Insn::CondBranchHasType { .. } | Insn::CondBranchTest { .. }
+            | Insn::Jump(_) | Insn::Entries { .. } => true,
             _ => false,
         }
     }
@@ -2033,6 +2045,7 @@ impl Insn {
                     if insn.expected.is_subtype(types::Immediate) { abstract_heaps::Empty } else { abstract_heaps::Memory },
                     abstract_heaps::Control
                 ),
+            Insn::CondBranchTest { .. } => Effect::read_write(abstract_heaps::Empty, abstract_heaps::Control),
             Insn::CCall { elidable, .. } => {
                 if *elidable {
                     Effect::write(abstract_heaps::Allocator)
@@ -2413,6 +2426,7 @@ impl<'a> std::fmt::Display for InsnPrinter<'a> {
             Insn::FixnumAref { recv, index } => write!(f, "FixnumAref {recv}, {index}"),
             Insn::Jump(target) => { write!(f, "Jump {target}") }
             Insn::CondBranch { val, if_true, if_false } => { write!(f, "CondBranch {val}, {if_true}, {if_false}") },
+            Insn::CondBranchTest { val, if_true, if_false } => { write!(f, "CondBranchTest {val}, {if_true}, {if_false}") },
             Insn::CondBranchHasType(insn) => {
                 let CondBranchHasTypeData { val, expected, if_true, if_false } = &**insn;
                 write!(f, "CondBranchHasType {val}, {}, {if_true}, {if_false}", expected.print(self.ptr_map))
@@ -3757,6 +3771,7 @@ impl Function {
         let (first, second, rest): (Option<BlockId>, Option<BlockId>, &[BlockId]) = match terminator {
             Insn::CondBranch { if_true, if_false, .. } => (Some(if_true.target), Some(if_false.target), &[]),
             Insn::CondBranchHasType(insn) => (Some(insn.if_true.target), Some(insn.if_false.target), &[]),
+            Insn::CondBranchTest { if_true, if_false, .. } => (Some(if_true.target), Some(if_false.target), &[]),
             Insn::Jump(edge) => (Some(edge.target), None, &[]),
             Insn::Entries { targets } => (None, None, targets.as_slice()),
 
@@ -3978,7 +3993,8 @@ impl Function {
             Insn::LoadArg { val_type, .. } => *val_type,
             Insn::SetGlobal { .. } | Insn::Jump(_) | Insn::Entries { .. } | Insn::EntryPoint { .. }
             | Insn::Comment { .. }
-            | Insn::CondBranch { .. } | Insn::CondBranchHasType { .. } | Insn::Return { .. } | Insn::Throw { .. }
+            | Insn::CondBranch { .. } | Insn::CondBranchHasType { .. } | Insn::CondBranchTest { .. }
+            | Insn::Return { .. } | Insn::Throw { .. }
             | Insn::PatchPoint { .. } | Insn::SetIvar { .. } | Insn::SetClassVar { .. } | Insn::ArrayExtend { .. }
             | Insn::ArrayPush { .. } | Insn::SideExit { .. } | Insn::SetLocal { .. }
             | Insn::IncrCounter(_) | Insn::IncrCounterPtr { .. }
@@ -4251,29 +4267,29 @@ impl Function {
                     }
                     // Instructions without output, including branch instructions, can't be targets
                     // of make_equal_to, so we don't need find() here.
+                    // Mark an edge reachable and flow the edge's arg types into the target's params.
+                    // Snapshot arg types before any param updates so phi-style updates happen in
+                    // parallel (the args of a self-loop may name params of `target` itself).
+                    macro_rules! mark_reachable {
+                        ($edge:expr) => {{
+                            let edge = $edge;
+                            reachable.insert(edge.target);
+                            let arg_types: Vec<Type> = edge.args.iter().map(|a| self.type_of(*a)).collect();
+                            for (idx, arg_type) in arg_types.into_iter().enumerate() {
+                                let param = self.blocks[edge.target].params[idx];
+                                changed |= set_type!(param, self.type_of(param).union(arg_type));
+                            }
+                            traversed_back_edge |= rpo_order[edge.target] <= rpo_index;
+                        }};
+                    }
                     let insn_type = match &self.insns[insn_id] {
                         Insn::CondBranch { val, if_true, if_false } => {
                             assert!(!self.type_of(*val).bit_equal(types::Empty));
                             if self.type_of(*val).could_be(Type::from_cbool(true)) {
-                                reachable.insert(if_true.target);
-                                // Snapshot arg types before any param updates so phi-style
-                                // updates happen in parallel (the args of a self-loop may name
-                                // params of `target` itself).
-                                let arg_types: Vec<Type> = if_true.args.iter().map(|a| self.type_of(*a)).collect();
-                                for (idx, arg_type) in arg_types.into_iter().enumerate() {
-                                    let param = self.blocks[if_true.target].params[idx];
-                                    changed |= set_type!(param, self.type_of(param).union(arg_type));
-                                }
-                                traversed_back_edge |= rpo_order[if_true.target] <= rpo_index;
+                                mark_reachable!(if_true);
                             }
                             if self.type_of(*val).could_be(Type::from_cbool(false)) {
-                                reachable.insert(if_false.target);
-                                let arg_types: Vec<Type> = if_false.args.iter().map(|a| self.type_of(*a)).collect();
-                                for (idx, arg_type) in arg_types.into_iter().enumerate() {
-                                    let param = self.blocks[if_false.target].params[idx];
-                                    changed |= set_type!(param, self.type_of(param).union(arg_type));
-                                }
-                                traversed_back_edge |= rpo_order[if_false.target] <= rpo_index;
+                                mark_reachable!(if_false);
                             }
                             continue;
                         }
@@ -4299,22 +4315,22 @@ impl Function {
                             // * if v could be a T, then if_true is reachable
                             // * (not else!) if v is not a T, then if_false is reachable
                             if val_type.could_be(*expected) {
-                                reachable.insert(if_true.target);
-                                let arg_types: Vec<Type> = if_true.args.iter().map(|a| self.type_of(*a)).collect();
-                                for (idx, arg_type) in arg_types.into_iter().enumerate() {
-                                    let param = self.blocks[if_true.target].params[idx];
-                                    changed |= set_type!(param, self.type_of(param).union(arg_type));
-                                }
-                                traversed_back_edge |= rpo_order[if_true.target] <= rpo_index;
+                                mark_reachable!(if_true);
                             }
                             if !val_type.is_subtype(*expected) {
-                                reachable.insert(if_false.target);
-                                let arg_types: Vec<Type> = if_false.args.iter().map(|a| self.type_of(*a)).collect();
-                                for (idx, arg_type) in arg_types.into_iter().enumerate() {
-                                    let param = self.blocks[if_false.target].params[idx];
-                                    changed |= set_type!(param, self.type_of(param).union(arg_type));
-                                }
-                                traversed_back_edge |= rpo_order[if_false.target] <= rpo_index;
+                                mark_reachable!(if_false);
+                            }
+                            continue;
+                        }
+                        Insn::CondBranchTest { val, if_true, if_false } => {
+                            // An Empty val makes neither edge reachable; fold_constants turns
+                            // such a branch into Unreachable.
+                            let val_type = self.type_of(*val);
+                            if val_type.could_be(types::Truthy) {
+                                mark_reachable!(if_true);
+                            }
+                            if val_type.could_be(types::Falsy) {
+                                mark_reachable!(if_false);
                             }
                             continue;
                         }
@@ -7522,6 +7538,7 @@ impl Function {
                     Insn::Jump(edge) => [Some(edge), None],
                     Insn::CondBranch { if_true, if_false, .. } => [Some(if_true), Some(if_false)],
                     Insn::CondBranchHasType(insn) => [Some($($borrow)+ insn.if_true), Some($($borrow)+ insn.if_false)],
+                    Insn::CondBranchTest { if_true, if_false, .. } => [Some(if_true), Some(if_false)],
                     _ => [None, None],
                 }.into_iter().flatten()
             };
@@ -8230,6 +8247,26 @@ impl Function {
                     Insn::CondBranchHasType(insn) if !self.type_of(insn.val).could_be(insn.expected) => {
                         self.new_insn(Insn::Jump(insn.if_false.clone()))
                     }
+                    // Same as CondBranchHasType: a Bottom val is an impossible value, so this
+                    // program point is dead. Check it first since Empty is also known truthy/falsy.
+                    Insn::CondBranchTest { val, .. } if self.type_of(*val).is_subtype(types::Empty) => {
+                        self.new_insn(Insn::Unreachable)
+                    }
+                    &Insn::CondBranchTest { val, ref if_true, .. } if self.type_of(val).is_known_truthy() => {
+                        self.new_insn(Insn::Jump(if_true.clone()))
+                    }
+                    &Insn::CondBranchTest { val, ref if_false, .. } if self.type_of(val).is_known_falsy() => {
+                        self.new_insn(Insn::Jump(if_false.clone()))
+                    }
+                    &Insn::CondBranchTest { val, ref if_true, ref if_false } => {
+                        // Testing a boxed CBool is the same as branching on the CBool itself.
+                        let (if_true, if_false) = (if_true.clone(), if_false.clone());
+                        if let &Insn::BoxBool { val: bool_val } = self.resolve(val).insn(self) {
+                            self.new_insn(Insn::CondBranch { val: bool_val, if_true, if_false })
+                        } else {
+                            insn_id
+                        }
+                    }
                     _ => insn_id,
                 };
                 // If we're adding a new instruction, mark the two equivalent in the union-find and
@@ -8877,6 +8914,10 @@ impl Function {
                         check_edge(block_id, &insn.if_true)?;
                         check_edge(block_id, &insn.if_false)?;
                     }
+                    Insn::CondBranchTest { if_true, if_false, .. } => {
+                        check_edge(block_id, if_true)?;
+                        check_edge(block_id, if_false)?;
+                    }
                     _ => {}
                 }
 
@@ -8972,6 +9013,10 @@ impl Function {
                     Insn::CondBranchHasType(insn) => {
                         propagate(insn.if_true.target)?;
                         propagate(insn.if_false.target)?;
+                    }
+                    Insn::CondBranchTest { if_true, if_false, .. } => {
+                        propagate(if_true.target)?;
+                        propagate(if_false.target)?;
                     }
                     Insn::Entries { targets } => {
                         for &target in targets {
@@ -9421,6 +9466,7 @@ impl Function {
             }
             Insn::RefineType { .. } => Ok(()),
             Insn::CondBranchHasType(ref insn) => self.assert_subtype(insn_id, insn.val, types::BasicObject),
+            Insn::CondBranchTest { val, .. } => self.assert_subtype(insn_id, val, types::BasicObject),
             Insn::IsBlockParamModified { flags } => self.assert_subtype(insn_id, flags, types::CUInt64),
             // Frame instructions have no output to validate; their operands
             // are validated by the recv+args group (PushLightweightFrame)
@@ -10873,7 +10919,6 @@ fn add_iseq_to_hir(
                         fun.push_insn(block, Insn::CheckInterrupts { state: exit_id });
                     }
                     let val = state.stack_pop()?;
-                    let test_id = fun.push_insn(block, Insn::Test { val });
                     let target_idx = insn_idx_at_offset(insn_idx, offset);
                     let target = insn_idx_to_block[&target_idx];
                     let nil_false_type = types::Falsy;
@@ -10882,8 +10927,8 @@ fn add_iseq_to_hir(
                     iffalse_state.replace(val, nil_false);
                     let fall_through = fun.new_block(insn_idx);
 
-                    fun.push_insn(block, Insn::CondBranch {
-                        val: test_id,
+                    fun.push_insn(block, Insn::CondBranchTest {
+                        val,
                         if_true: BranchEdge { target: fall_through, args: vec![] },
                         if_false: BranchEdge { target, args: iffalse_state.as_args(self_param) }
                     });
@@ -10901,7 +10946,6 @@ fn add_iseq_to_hir(
                         fun.push_insn(block, Insn::CheckInterrupts { state: exit_id });
                     }
                     let val = state.stack_pop()?;
-                    let test_id = fun.push_insn(block, Insn::Test { val });
                     let target_idx = insn_idx_at_offset(insn_idx, offset);
                     let target = insn_idx_to_block[&target_idx];
                     let not_nil_false_type = types::Truthy;
@@ -10911,8 +10955,8 @@ fn add_iseq_to_hir(
 
                     let fall_through = fun.new_block(insn_idx);
 
-                    fun.push_insn(block, Insn::CondBranch {
-                        val: test_id,
+                    fun.push_insn(block, Insn::CondBranchTest {
+                        val,
                         if_true: BranchEdge { target, args: iftrue_state.as_args(self_param) },
                         if_false: BranchEdge { target: fall_through, args: vec![] }
                     });
@@ -12979,6 +13023,108 @@ mod validation_tests {
             let last = *function.blocks[entry].insns.last().unwrap();
             assert!(matches!(function.find_ref(last), Insn::Unreachable),
                 "expected entry terminator to fold to Unreachable");
+        });
+    }
+
+    // `CondBranchTest` on a Bottom val is dead like `CondBranchHasType`: neither
+    // edge is reachable and the branch folds to `Unreachable`.
+    #[test]
+    fn condbranchtest_bottom_val_folds_to_unreachable() {
+        let mut function = Function::new(std::ptr::null());
+        let entry = function.entry_block;
+        let if_true = function.new_block(0);
+        let if_false = function.new_block(0);
+        let p_true = function.push_insn(if_true, Insn::Param);
+        function.push_insn(if_true, Insn::Return { val: p_true });
+        let p_false = function.push_insn(if_false, Insn::Param);
+        function.push_insn(if_false, Insn::Return { val: p_false });
+        let nil = function.push_insn(entry, Insn::Const { val: Const::Value(Qnil) });
+        let bottom = function.push_insn(entry, Insn::RefineType { val: nil, new_type: types::Fixnum });
+        let arg = function.push_insn(entry, Insn::Const { val: Const::Value(VALUE::fixnum_from_usize(3)) });
+        function.push_insn(entry, Insn::CondBranchTest {
+            val: bottom,
+            if_true: BranchEdge { target: if_true, args: vec![arg] },
+            if_false: BranchEdge { target: if_false, args: vec![arg] },
+        });
+        function.seal_entries();
+        crate::cruby::with_rubyvm(|| {
+            function.infer_types();
+            assert!(function.type_of(p_true).bit_equal(types::Empty),
+                "if_true param should be Empty, got {}", function.type_of(p_true));
+            assert!(function.type_of(p_false).bit_equal(types::Empty),
+                "if_false param should be Empty, got {}", function.type_of(p_false));
+            function.fold_constants();
+            let last = *function.blocks[entry].insns.last().unwrap();
+            assert!(matches!(function.find_ref(last), Insn::Unreachable),
+                "expected entry terminator to fold to Unreachable");
+        });
+    }
+
+    // `CondBranchTest` on a statically known truthy/falsy val folds to a `Jump`
+    // to the corresponding edge, and `infer_types` marks only that edge reachable.
+    #[test]
+    fn condbranchtest_known_val_folds_to_jump() {
+        for (val, expect_true) in [(Qtrue, true), (Qnil, false), (Qfalse, false)] {
+            let mut function = Function::new(std::ptr::null());
+            let entry = function.entry_block;
+            let if_true = function.new_block(0);
+            let if_false = function.new_block(0);
+            let p_true = function.push_insn(if_true, Insn::Param);
+            function.push_insn(if_true, Insn::Return { val: p_true });
+            let p_false = function.push_insn(if_false, Insn::Param);
+            function.push_insn(if_false, Insn::Return { val: p_false });
+            let cond = function.push_insn(entry, Insn::Const { val: Const::Value(val) });
+            let arg = function.push_insn(entry, Insn::Const { val: Const::Value(VALUE::fixnum_from_usize(3)) });
+            function.push_insn(entry, Insn::CondBranchTest {
+                val: cond,
+                if_true: BranchEdge { target: if_true, args: vec![arg] },
+                if_false: BranchEdge { target: if_false, args: vec![arg] },
+            });
+            function.seal_entries();
+            crate::cruby::with_rubyvm(|| {
+                function.infer_types();
+                let (taken, not_taken) = if expect_true { (p_true, p_false) } else { (p_false, p_true) };
+                assert!(function.type_of(taken).is_subtype(types::Fixnum), "taken edge param should be Fixnum");
+                assert!(function.type_of(not_taken).bit_equal(types::Empty), "untaken edge param should be Empty");
+                function.fold_constants();
+                let last = *function.blocks[entry].insns.last().unwrap();
+                let expected_target = if expect_true { if_true } else { if_false };
+                assert!(matches!(function.find_ref(last), Insn::Jump(BranchEdge { target, .. }) if *target == expected_target),
+                    "expected entry terminator to fold to Jump {expected_target}");
+            });
+        }
+    }
+
+    // `CondBranchTest` on a `BoxBool` folds to a `CondBranch` on the CBool itself,
+    // mirroring the old `Test(BoxBool(x))` => `x` fold.
+    #[test]
+    fn condbranchtest_of_boxbool_folds_to_condbranch() {
+        let mut function = Function::new(std::ptr::null());
+        let entry = function.entry_block;
+        let if_true = function.new_block(0);
+        let if_false = function.new_block(0);
+        function.push_insn(if_true, Insn::Unreachable);
+        function.push_insn(if_false, Insn::Unreachable);
+        let left = function.push_insn(entry, Insn::Const { val: Const::CInt64(1) });
+        let right = function.push_insn(entry, Insn::Const { val: Const::CInt64(2) });
+        // IsBitEqual is not constant-folded, so the CondBranchTest sees a BoxBool of a CBool.
+        let cbool = function.push_insn(entry, Insn::IsBitEqual { left, right });
+        let boxed = function.push_insn(entry, Insn::BoxBool { val: cbool });
+        function.push_insn(entry, Insn::CondBranchTest {
+            val: boxed,
+            if_true: BranchEdge { target: if_true, args: vec![] },
+            if_false: BranchEdge { target: if_false, args: vec![] },
+        });
+        function.seal_entries();
+        crate::cruby::with_rubyvm(|| {
+            function.infer_types();
+            function.fold_constants();
+            let last = *function.blocks[entry].insns.last().unwrap();
+            match function.find_ref(last) {
+                Insn::CondBranch { val, .. } => assert_eq!(function.find_id(*val), function.find_id(cbool)),
+                Insn::Jump(_) => {} // Also acceptable if the compare folded to a constant first.
+                other => panic!("expected CondBranch on the CBool, got {other}"),
+            }
         });
     }
 
