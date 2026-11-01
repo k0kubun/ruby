@@ -12814,6 +12814,40 @@ fn test_float_arithmetic() {
 }
 
 #[test]
+fn test_opt_new_profiled_class() {
+    eval("
+        class C
+          def initialize(x) = @x = x
+          attr_reader :x
+        end
+        class D < C; end
+        def test(klass, x) = klass.new(x)
+        test(C, 0) # profile
+    ");
+    assert_snapshot!(assert_compiles("o = test(C, 1); [o.class, o.x]"), @"[C, 1]");
+    // Another class fails the guard and still works
+    assert_snapshot!(inspect("[test(D, 2).class, test(String, 'a'), test(C, 3).x]"), @r#"[D, "a", 3]"#);
+}
+
+#[test]
+fn test_opt_new_forwarding_with_keywords() {
+    // In `C.new(...)`, the top operand of opt_new is the `...` local holding the caller's callinfo,
+    // not a Ruby object. Profiling its class read the kwarg pointer that a heap callinfo keeps in its
+    // class slot and passed it to the write barrier of the old ISEQ, which crashed.
+    assert_snapshot!(inspect(r#"
+        class C
+          def initialize(*args, **kw) = @v = [args.size, kw]
+          attr_reader :v
+        end
+        def new_c(...) = C.new(...)
+        4.times { GC.start } # make the ISEQ old so the write barrier inspects the value
+        r = nil
+        100.times { |i| r = new_c(1, 2, 3, a: i) }
+        r.v
+    "#), @"[3, {a: 99}]");
+}
+
+#[test]
 fn test_send_backtrace() {
     assert_snapshot!(assert_compiles_allowing_exits(r#"
         def jit_frame2 = caller     # 1
