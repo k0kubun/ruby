@@ -30616,4 +30616,45 @@ mod hir_opt_tests {
           Throw TAG_RETURN, v54
         ");
     }
+
+    #[test]
+    fn test_resume_entry_loads_locals_and_stack_from_frame() {
+        // A frame resumed after its rescue modifier is entered only at the resume PC, with its
+        // locals and the operand stack that the rescue left loaded from the frame.
+        eval("
+            def test(a)
+              b = a + 1
+              [b, (raise rescue 2)]
+            end
+            test(1)
+        ");
+        let iseq = crate::cruby::with_rubyvm(|| get_method_iseq("self", "test"));
+        unsafe { crate::cruby::rb_zjit_profile_disable(iseq) };
+        // The rescue modifier continues at the newarray with `b` and `2` on the stack.
+        let mut insn_idx = 0;
+        let newarray_idx = loop {
+            let opcode = iseq_opcode_at_idx(iseq, insn_idx);
+            if opcode == YARVINSN_newarray {
+                break u16::try_from(insn_idx).unwrap();
+            }
+            insn_idx += insn_len(opcode as usize);
+        };
+        let mut function = iseq_to_hir_resume(iseq, newarray_idx, 2).unwrap();
+        function.optimize();
+        function.validate().unwrap();
+        assert_snapshot!(hir_string_function(&function), @"
+        fn test@<compiled>:3:
+        bb1():
+          EntryPoint resume(13, stack_size=2)
+          v2:CPtr = GetEP 0
+          v3:BasicObject = LoadField v2, :a@0x1000
+          v4:BasicObject = LoadField v2, :b@0x1001
+          v5:CPtr = LoadSP
+          v6:BasicObject = LoadField v5, :stack[0]@0x1002
+          v7:BasicObject = LoadField v5, :stack[1]@0x1003
+          v16:ArrayExact = NewArray v6, v7
+          CheckInterrupts
+          Return v16
+        ");
+    }
 }
