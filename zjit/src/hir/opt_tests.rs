@@ -2543,134 +2543,30 @@ mod hir_opt_tests {
           v11:BasicObject = LoadArg :mode@3
           Jump bb3(v8, v9, v10, v11)
         bb3(v13:BasicObject, v14:BasicObject, v15:BasicObject, v16:BasicObject):
-          CondBranchHasType v15, ObjectSubclass[class_exact:A], bb19(), bb20()
-        bb19():
+          CondBranchHasType v15, ObjectSubclass[class_exact:A], bb9(), bb10()
+        bb9():
           PatchPoint NoSingletonClass(A@0x1008)
           PatchPoint MethodRedefined(A@0x1008, foo@0x1010, cme:0x1018)
-          v173:Fixnum[1] = Const Value(1)
-          Jump bb17(v173)
-        bb20():
-          CondBranchHasType v15, ObjectSubclass[class_exact:B], bb21(), bb18()
-        bb21():
+          v183:Fixnum[1] = Const Value(1)
+          Jump bb7(v183)
+        bb10():
+          CondBranchHasType v15, ObjectSubclass[class_exact:B], bb11(), bb8()
+        bb11():
           PatchPoint NoSingletonClass(B@0x1040)
           PatchPoint MethodRedefined(B@0x1040, foo@0x1010, cme:0x1048)
-          v180:Fixnum[2] = Const Value(2)
-          Jump bb17(v180)
-        bb18():
-          v182:BasicObject = Send v15, :foo # SendFallbackReason: Send: polymorphic fallback
-          Jump bb17(v182)
-        bb17(v167:BasicObject):
-          PatchPoint NoEPEscape(open_uri)
-          v28:NilClass = Const Value(nil)
-          CondBranchHasType v16, NilClass, bb24(), bb23()
-        bb24():
-          PatchPoint MethodRedefined(NilClass@0x1070, ==@0x1078, cme:0x1080)
-          v258:TrueClass = Const Value(true)
-          Jump bb22(v258)
-        bb23():
-          v193:BasicObject = Send v16, :==, v28 # SendFallbackReason: Send: polymorphic fallback
-          Jump bb22(v193)
-        bb22(v184:BasicObject):
-          v33:CBool = Test v184
-          CondBranch v33, bb6(), bb7()
-        bb7():
-          v39:StringExact[VALUE(0x10a8)] = Const Value(VALUE(0x10a8))
-          v40:StringExact = StringCopy v39
-          CondBranchHasType v16, StringExact, bb27(), bb26()
-        bb27():
-          v197:StringExact = RefineType v16, StringExact
-          PatchPoint NoSingletonClass(String@0x10b0)
-          PatchPoint MethodRedefined(String@0x10b0, ==@0x1078, cme:0x10b8)
-          v202:BoolExact = StringEqual v197, v40
-          Jump bb25(v202)
-        bb26():
-          v204:BasicObject = Send v16, :==, v40 # SendFallbackReason: Send: polymorphic fallback
-          Jump bb25(v204)
-        bb25(v195:BasicObject):
-          v45:CBool = Test v195
-          CondBranch v45, bb6(), bb8()
+          v187:Fixnum[2] = Const Value(2)
+          Jump bb7(v187)
         bb8():
-          v51:StringExact[VALUE(0x10e0)] = Const Value(VALUE(0x10e0))
-          v52:StringExact = StringCopy v51
-          CondBranchHasType v16, StringExact, bb30(), bb29()
-        bb30():
-          v208:StringExact = RefineType v16, StringExact
-          PatchPoint NoSingletonClass(String@0x10b0)
-          PatchPoint MethodRedefined(String@0x10b0, ==@0x1078, cme:0x10b8)
-          v213:BoolExact = StringEqual v208, v52
-          Jump bb28(v213)
-        bb29():
-          v215:BasicObject = Send v16, :==, v52 # SendFallbackReason: Send: polymorphic fallback
-          Jump bb28(v215)
-        bb28(v206:BasicObject):
-          v57:CBool = Test v206
-          CondBranch v57, bb6(), bb9()
-        bb9():
-          v64:NilClass = Const Value(nil)
-          PatchPoint StableConstantNames(0x10e8, ArgumentError)
-          v67:ClassSubclass[ArgumentError@0x10f0] = Const Value(VALUE(0x10f0))
+          v32:BasicObject = Send v15, :foo # SendFallbackReason: Send: polymorphic fallback
+          Jump bb7(v32)
+        bb7(v21:BasicObject):
           PatchPoint NoEPEscape(open_uri)
-          v71:StringExact[VALUE(0x10f8)] = Const Value(VALUE(0x10f8))
-          PatchPoint NoSingletonClass(String@0x10b0)
-          v76:String = GuardType v16, String recompile
-          v87:StringExact[VALUE(0x1100)] = Const Value(VALUE(0x1100))
-          CondBranchHasType v14, ObjectSubclass[class_exact:FakeURI], bb33(), bb32()
-        bb33():
-          PatchPoint NoSingletonClass(FakeURI@0x1108)
-          PatchPoint MethodRedefined(FakeURI@0x1108, class@0x1110, cme:0x1118)
-          v223:ClassSubclass[FakeURI@0x1108] = Const Value(VALUE(0x1108))
-          Jump bb31(v223)
-        bb32():
-          v225:BasicObject = Send v14, :class # SendFallbackReason: Send: polymorphic fallback
-          Jump bb31(v225)
-        bb31(v217:BasicObject):
-          PatchPoint NoEPEscape(open_uri)
-          v95:ClassSubclass[class_exact:#<Class:FakeURI>] = GuardType v217, ClassSubclass[class_exact:#<Class:FakeURI>]
-          PatchPoint MethodRedefined(#<Class:FakeURI>@0x1140, to_s@0x1148, cme:0x1150)
-          v230:BasicObject = CCallWithFrame v95, :Module#to_s@0x1178
-          PatchPoint NoEPEscape(open_uri)
-          CondBranchHasType v230, String, bb13(), bb14()
-        bb13():
-          v101:String = RefineType v230, String
-          Jump bb15(v101)
-        bb14():
-          v103:StringExact = AnyToString v95
-          Jump bb15(v103)
-        bb15(v105:String):
-          v107:StringExact[VALUE(0x1180)] = Const Value(VALUE(0x1180))
-          v109:StringExact = StringConcat v71, v76, v87, v105, v107
-          PatchPoint NoEPEscape(open_uri)
-          PatchPoint MethodRedefined(ArgumentError@0x10f0, new@0x1188, cme:0x1190)
-          v115:HeapBasicObject = ObjectAlloc v67
-          PatchPoint NoEPEscape(open_uri)
-          CondBranchHasType v115, ObjectSubclass[class_exact:ArgumentError], bb37(), bb36()
-        bb37():
-          v235:ObjectSubclass[class_exact:ArgumentError] = RefineType v115, ObjectSubclass[class_exact:ArgumentError]
-          PatchPoint NoSingletonClass(ArgumentError@0x10f0)
-          PatchPoint MethodRedefined(ArgumentError@0x10f0, initialize@0x11b8, cme:0x11c0)
-          v240:BasicObject = CCallVariadic v235, :Exception#initialize@0x11e8, v109
-          Jump bb35(v240)
-        bb36():
-          v242:BasicObject = Send v115, :initialize, v109 # SendFallbackReason: Send: polymorphic fallback
-          Jump bb35(v242)
-        bb35(v233:BasicObject):
-          PatchPoint NoEPEscape(open_uri)
-          CondBranchHasType v13, ObjectSubclass[class_exact:#<Class:#<Object>>], bb42(), bb41()
-        bb42():
-          v249:ObjectSubclass[class_exact:#<Class:#<Object>>] = RefineType v13, ObjectSubclass[class_exact:#<Class:#<Object>>]
-          PatchPoint MethodRedefined(#<Class:#<Object>>@0x11f0, raise@0x11f8, cme:0x1200)
-          v253:BasicObject = CCallVariadic v249, :Kernel#raise@0x1228, v115
-          Jump bb40(v253)
-        bb41():
-          v255:BasicObject = Send v13, :raise, v115 # SendFallbackReason: Send: polymorphic fallback
-          Jump bb40(v255)
-        bb40(v247:BasicObject):
-          PatchPoint NoEPEscape(open_uri)
-          Jump bb6()
-        bb6():
-          v131:StaticSymbol[:ok] = Const Value(VALUE(0x1230))
+          v40:NilClass = Const Value(nil)
+          PatchPoint MethodRedefined(NilClass@0x1070, ==@0x1078, cme:0x1080)
+          v190:NilClass = GuardType v16, NilClass recompile
+          v144:StaticSymbol[:ok] = Const Value(VALUE(0x10a8))
           CheckInterrupts
-          Return v131
+          Return v144
         ");
     }
 
@@ -7728,11 +7624,57 @@ mod hir_opt_tests {
           PatchPoint StableConstantNames(0x1000, C)
           v13:ClassSubclass[C@0x1008] = Const Value(VALUE(0x1008))
           PatchPoint MethodRedefined(C@0x1008, new@0x1009, cme:0x1010)
-          v42:ObjectSubclass[class_exact:C] = ObjectAllocClass C:VALUE(0x1008)
+          v43:ObjectSubclass[class_exact:C] = ObjectAllocClass C:VALUE(0x1008)
           PatchPoint NoSingletonClass(C@0x1008)
           PatchPoint MethodRedefined(C@0x1008, initialize@0x1038, cme:0x1040)
           CheckInterrupts
-          Return v42
+          Return v43
+        ");
+    }
+
+    #[test]
+    fn test_opt_new_profiled_class() {
+        eval("
+            class C
+              def initialize x
+                @x = x
+              end
+            end
+            def test(klass) = klass.new 1
+            test(C)
+        ");
+        assert_snapshot!(hir_string("test"), @"
+        fn test@<compiled>:7:
+        bb1():
+          EntryPoint interpreter
+          v1:BasicObject = LoadSelf
+          v2:CPtr = LoadSP
+          v3:BasicObject = LoadField v2, :klass@0x1000
+          Jump bb3(v1, v3)
+        bb2():
+          EntryPoint JIT(0)
+          v6:BasicObject = LoadArg :self@0
+          v7:BasicObject = LoadArg :klass@1
+          Jump bb3(v6, v7)
+        bb3(v9:BasicObject, v10:BasicObject):
+          v14:NilClass = Const Value(nil)
+          v17:Fixnum[1] = Const Value(1)
+          v19:ClassSubclass[C@0x1001] = GuardBitEquals v10, Value(VALUE(0x1001)) recompile
+          PatchPoint MethodRedefined(C@0x1001, new@0x1002, cme:0x1008)
+          v56:ObjectSubclass[class_exact:C] = ObjectAllocClass C:VALUE(0x1001)
+          PatchPoint NoEPEscape(test)
+          PatchPoint NoSingletonClass(C@0x1001)
+          PatchPoint MethodRedefined(C@0x1001, initialize@0x1030, cme:0x1038)
+          PushInlineFrame :initialize, v56 (0x1060), num_args=1
+          v73:CShape = LoadField v56, :shape_id@0x1080
+          v74:CShape[0x1081] = GuardBitEquals v73, CShape(0x1081) recompile
+          StoreField v56, :@x@0x1082, v17
+          v77:CShape[0x1083] = Const CShape(0x1083)
+          StoreField v56, :shape_id@0x1080, v77
+          PatchPoint NoEPEscape(initialize)
+          PopInlineFrame
+          CheckInterrupts
+          Return v56
         ");
     }
 
@@ -7763,19 +7705,19 @@ mod hir_opt_tests {
           v13:ClassSubclass[C@0x1008] = Const Value(VALUE(0x1008))
           v15:Fixnum[1] = Const Value(1)
           PatchPoint MethodRedefined(C@0x1008, new@0x1009, cme:0x1010)
-          v45:ObjectSubclass[class_exact:C] = ObjectAllocClass C:VALUE(0x1008)
+          v46:ObjectSubclass[class_exact:C] = ObjectAllocClass C:VALUE(0x1008)
           PatchPoint NoSingletonClass(C@0x1008)
           PatchPoint MethodRedefined(C@0x1008, initialize@0x1038, cme:0x1040)
-          PushInlineFrame :initialize, v45 (0x1068), num_args=1
-          v62:CShape = LoadField v45, :shape_id@0x1088
-          v63:CShape[0x1089] = GuardBitEquals v62, CShape(0x1089) recompile
-          StoreField v45, :@x@0x108a, v15
-          v66:CShape[0x108b] = Const CShape(0x108b)
-          StoreField v45, :shape_id@0x1088, v66
+          PushInlineFrame :initialize, v46 (0x1068), num_args=1
+          v63:CShape = LoadField v46, :shape_id@0x1088
+          v64:CShape[0x1089] = GuardBitEquals v63, CShape(0x1089) recompile
+          StoreField v46, :@x@0x108a, v15
+          v67:CShape[0x108b] = Const CShape(0x108b)
+          StoreField v46, :shape_id@0x1088, v67
           PatchPoint NoEPEscape(initialize)
           PopInlineFrame
           CheckInterrupts
-          Return v45
+          Return v46
         ");
     }
 
@@ -7800,11 +7742,11 @@ mod hir_opt_tests {
           PatchPoint StableConstantNames(0x1000, Object)
           v13:ClassSubclass[Object@0x1008] = Const Value(VALUE(0x1008))
           PatchPoint MethodRedefined(Object@0x1008, new@0x1009, cme:0x1010)
-          v42:ObjectExact = ObjectAllocClass Object:VALUE(0x1008)
+          v43:ObjectExact = ObjectAllocClass Object:VALUE(0x1008)
           PatchPoint NoSingletonClass(Object@0x1008)
           PatchPoint MethodRedefined(Object@0x1008, initialize@0x1038, cme:0x1040)
           CheckInterrupts
-          Return v42
+          Return v43
         ");
     }
 
@@ -7830,11 +7772,11 @@ mod hir_opt_tests {
           PatchPoint StableConstantNames(0x1000, Object)
           v13:ClassSubclass[Object@0x1008] = Const Value(VALUE(0x1008))
           PatchPoint MethodRedefined(Object@0x1008, new@0x1009, cme:0x1010)
-          v42:ObjectExact = ObjectAllocClass Object:VALUE(0x1008)
+          v43:ObjectExact = ObjectAllocClass Object:VALUE(0x1008)
           PatchPoint NoSingletonClass(Object@0x1008)
           PatchPoint MethodRedefined(Object@0x1008, initialize@0x1038, cme:0x1040)
           CheckInterrupts
-          Return v42
+          Return v43
         ");
     }
 
@@ -7876,12 +7818,12 @@ mod hir_opt_tests {
           PatchPoint StableConstantNames(0x1068, Object)
           v51:ClassSubclass[Object@0x1070] = Const Value(VALUE(0x1070))
           PatchPoint MethodRedefined(Object@0x1070, new@0x1018, cme:0x1078)
-          v83:ObjectExact = ObjectAllocClass Object:VALUE(0x1070)
+          v84:ObjectExact = ObjectAllocClass Object:VALUE(0x1070)
           PatchPoint NoSingletonClass(Object@0x1070)
           PatchPoint MethodRedefined(Object@0x1070, initialize@0x10a0, cme:0x10a8)
           PopInlineFrame
           CheckInterrupts
-          Return v83
+          Return v84
         ");
     }
 
@@ -7906,11 +7848,11 @@ mod hir_opt_tests {
           PatchPoint StableConstantNames(0x1000, BasicObject)
           v13:ClassSubclass[BasicObject@0x1008] = Const Value(VALUE(0x1008))
           PatchPoint MethodRedefined(BasicObject@0x1008, new@0x1009, cme:0x1010)
-          v42:BasicObjectExact = ObjectAllocClass BasicObject:VALUE(0x1008)
+          v43:BasicObjectExact = ObjectAllocClass BasicObject:VALUE(0x1008)
           PatchPoint NoSingletonClass(BasicObject@0x1008)
           PatchPoint MethodRedefined(BasicObject@0x1008, initialize@0x1038, cme:0x1040)
           CheckInterrupts
-          Return v42
+          Return v43
         ");
     }
 
@@ -7936,9 +7878,9 @@ mod hir_opt_tests {
           v13:ClassSubclass[Hash@0x1008] = Const Value(VALUE(0x1008))
           PatchPoint MethodRedefined(Hash@0x1008, new@0x1009, cme:0x1010)
           PatchPoint MethodRedefined(#<Class:Hash>@0x1038, new@0x1009, cme:0x1010)
-          v52:BasicObject = CCallVariadic v13, :Hash.new@0x1040
+          v53:BasicObject = CCallVariadic v13, :Hash.new@0x1040
           CheckInterrupts
-          Return v52
+          Return v53
         ");
         assert_snapshot!(inspect("test"), @"{}");
     }
@@ -7966,9 +7908,9 @@ mod hir_opt_tests {
           v15:Fixnum[1] = Const Value(1)
           PatchPoint MethodRedefined(Array@0x1008, new@0x1009, cme:0x1010)
           PatchPoint MethodRedefined(#<Class:Array>@0x1038, new@0x1009, cme:0x1010)
-          v53:BasicObject = CCallVariadic v13, :Array.new@0x1040, v15
+          v54:BasicObject = CCallVariadic v13, :Array.new@0x1040, v15
           CheckInterrupts
-          Return v53
+          Return v54
         ");
     }
 
@@ -7993,13 +7935,13 @@ mod hir_opt_tests {
           PatchPoint StableConstantNames(0x1000, Set)
           v13:ClassSubclass[Set@0x1008] = Const Value(VALUE(0x1008))
           PatchPoint MethodRedefined(Set@0x1008, new@0x1009, cme:0x1010)
-          v17:HeapBasicObject = ObjectAlloc v13
+          v18:HeapBasicObject = ObjectAlloc v13
           PatchPoint NoSingletonClass(Set@0x1008)
           PatchPoint MethodRedefined(Set@0x1008, initialize@0x1038, cme:0x1040)
-          v45:SetExact = GuardType v17, SetExact recompile
-          v46:BasicObject = CCallVariadic v45, :Set#initialize@0x1068
+          v46:SetExact = GuardType v18, SetExact recompile
+          v47:BasicObject = CCallVariadic v46, :Set#initialize@0x1068
           CheckInterrupts
-          Return v45
+          Return v46
         ");
     }
 
@@ -8025,9 +7967,9 @@ mod hir_opt_tests {
           v13:ClassSubclass[String@0x1008] = Const Value(VALUE(0x1008))
           PatchPoint MethodRedefined(String@0x1008, new@0x1009, cme:0x1010)
           PatchPoint MethodRedefined(#<Class:String>@0x1038, new@0x1009, cme:0x1010)
-          v53:BasicObject = CCallVariadic v13, :String.new@0x1040
+          v54:BasicObject = CCallVariadic v13, :String.new@0x1040
           CheckInterrupts
-          Return v53
+          Return v54
         ");
     }
 
@@ -8083,12 +8025,12 @@ mod hir_opt_tests {
           v15:StringExact[VALUE(0x1010)] = Const Value(VALUE(0x1010))
           v16:StringExact = StringCopy v15
           PatchPoint MethodRedefined(Regexp@0x1008, new@0x1018, cme:0x1020)
-          v46:RegexpExact = ObjectAllocClass Regexp:VALUE(0x1008)
+          v47:RegexpExact = ObjectAllocClass Regexp:VALUE(0x1008)
           PatchPoint NoSingletonClass(Regexp@0x1008)
           PatchPoint MethodRedefined(Regexp@0x1008, initialize@0x1048, cme:0x1050)
-          v51:BasicObject = CCallVariadic v46, :Regexp#initialize@0x1078, v16
+          v52:BasicObject = CCallVariadic v47, :Regexp#initialize@0x1078, v16
           CheckInterrupts
-          Return v46
+          Return v47
         ");
     }
 
@@ -14967,12 +14909,12 @@ mod hir_opt_tests {
           PatchPoint StableConstantNames(0x1000, C)
           v13:ClassSubclass[C@0x1008] = Const Value(VALUE(0x1008))
           PatchPoint MethodRedefined(C@0x1008, new@0x1009, cme:0x1010)
-          v42:ObjectSubclass[class_exact:C] = ObjectAllocClass C:VALUE(0x1008)
+          v43:ObjectSubclass[class_exact:C] = ObjectAllocClass C:VALUE(0x1008)
           PatchPoint NoSingletonClass(C@0x1008)
           PatchPoint MethodRedefined(C@0x1008, initialize@0x1038, cme:0x1040)
-          v47:BasicObject = CCallVariadic v42, :Struct#initialize@0x1068
+          v48:BasicObject = CCallVariadic v43, :Struct#initialize@0x1068
           CheckInterrupts
-          Return v42
+          Return v43
         ");
     }
 
@@ -15000,15 +14942,15 @@ mod hir_opt_tests {
           v15:Fixnum[1] = Const Value(1)
           v17:Fixnum[2] = Const Value(2)
           PatchPoint MethodRedefined(C@0x1008, new@0x1009, cme:0x1010)
-          v48:ObjectSubclass[class_exact:C] = ObjectAllocClass C:VALUE(0x1008)
+          v49:ObjectSubclass[class_exact:C] = ObjectAllocClass C:VALUE(0x1008)
           PatchPoint NoSingletonClass(C@0x1008)
           PatchPoint MethodRedefined(C@0x1008, initialize@0x1038, cme:0x1040)
-          v53:CUInt64 = LoadField v48, :RBASIC_FLAGS@0x1068
-          v54:CUInt64 = GuardNoBitsSet v53, RUBY_FL_FREEZE=CUInt64(2048)
-          StoreField v48, :a@0x1069, v15
-          StoreField v48, :b@0x106a, v17
+          v54:CUInt64 = LoadField v49, :RBASIC_FLAGS@0x1068
+          v55:CUInt64 = GuardNoBitsSet v54, RUBY_FL_FREEZE=CUInt64(2048)
+          StoreField v49, :a@0x1069, v15
+          StoreField v49, :b@0x106a, v17
           CheckInterrupts
-          Return v48
+          Return v49
         ");
     }
 
@@ -15035,17 +14977,17 @@ mod hir_opt_tests {
           v13:ClassSubclass[C@0x1008] = Const Value(VALUE(0x1008))
           v15:Fixnum[1] = Const Value(1)
           PatchPoint MethodRedefined(C@0x1008, new@0x1009, cme:0x1010)
-          v45:ObjectSubclass[class_exact:C] = ObjectAllocClass C:VALUE(0x1008)
+          v46:ObjectSubclass[class_exact:C] = ObjectAllocClass C:VALUE(0x1008)
           PatchPoint NoSingletonClass(C@0x1008)
           PatchPoint MethodRedefined(C@0x1008, initialize@0x1038, cme:0x1040)
-          v50:CUInt64 = LoadField v45, :RBASIC_FLAGS@0x1068
-          v51:CUInt64 = GuardNoBitsSet v50, RUBY_FL_FREEZE=CUInt64(2048)
-          v52:NilClass = Const Value(nil)
-          StoreField v45, :a@0x1069, v15
-          StoreField v45, :b@0x106a, v52
-          StoreField v45, :c@0x106b, v52
+          v51:CUInt64 = LoadField v46, :RBASIC_FLAGS@0x1068
+          v52:CUInt64 = GuardNoBitsSet v51, RUBY_FL_FREEZE=CUInt64(2048)
+          v53:NilClass = Const Value(nil)
+          StoreField v46, :a@0x1069, v15
+          StoreField v46, :b@0x106a, v53
+          StoreField v46, :c@0x106b, v53
           CheckInterrupts
-          Return v45
+          Return v46
         ");
     }
 
@@ -15071,16 +15013,16 @@ mod hir_opt_tests {
           PatchPoint StableConstantNames(0x1000, C)
           v13:ClassSubclass[C@0x1008] = Const Value(VALUE(0x1008))
           PatchPoint MethodRedefined(C@0x1008, new@0x1009, cme:0x1010)
-          v42:ObjectSubclass[class_exact:C] = ObjectAllocClass C:VALUE(0x1008)
+          v43:ObjectSubclass[class_exact:C] = ObjectAllocClass C:VALUE(0x1008)
           PatchPoint NoSingletonClass(C@0x1008)
           PatchPoint MethodRedefined(C@0x1008, initialize@0x1038, cme:0x1040)
-          v47:CUInt64 = LoadField v42, :RBASIC_FLAGS@0x1068
-          v48:CUInt64 = GuardNoBitsSet v47, RUBY_FL_FREEZE=CUInt64(2048)
-          v49:NilClass = Const Value(nil)
-          StoreField v42, :a@0x1069, v49
-          StoreField v42, :b@0x106a, v49
+          v48:CUInt64 = LoadField v43, :RBASIC_FLAGS@0x1068
+          v49:CUInt64 = GuardNoBitsSet v48, RUBY_FL_FREEZE=CUInt64(2048)
+          v50:NilClass = Const Value(nil)
+          StoreField v43, :a@0x1069, v50
+          StoreField v43, :b@0x106a, v50
           CheckInterrupts
-          Return v42
+          Return v43
         ");
     }
 
@@ -15112,17 +15054,17 @@ mod hir_opt_tests {
           v15:Fixnum[1] = Const Value(1)
           v17:Fixnum[2] = Const Value(2)
           PatchPoint MethodRedefined(C@0x1008, new@0x1009, cme:0x1010)
-          v50:ObjectSubclass[class_exact:C] = ObjectAllocClass C:VALUE(0x1008)
+          v51:ObjectSubclass[class_exact:C] = ObjectAllocClass C:VALUE(0x1008)
           PatchPoint NoSingletonClass(C@0x1008)
           PatchPoint MethodRedefined(C@0x1008, initialize@0x1038, cme:0x1040)
-          v55:CUInt64 = LoadField v50, :RBASIC_FLAGS@0x1068
-          v56:CUInt64 = GuardNoBitsSet v55, RUBY_FL_FREEZE=CUInt64(2048)
-          StoreField v50, :a@0x1069, v15
-          StoreField v50, :b@0x106a, v17
+          v56:CUInt64 = LoadField v51, :RBASIC_FLAGS@0x1068
+          v57:CUInt64 = GuardNoBitsSet v56, RUBY_FL_FREEZE=CUInt64(2048)
+          StoreField v51, :a@0x1069, v15
+          StoreField v51, :b@0x106a, v17
           PatchPoint MethodRedefined(C@0x1008, b@0x106b, cme:0x1070)
-          v66:BasicObject = LoadField v50, :b@0x106a
+          v67:BasicObject = LoadField v51, :b@0x106a
           CheckInterrupts
-          Return v66
+          Return v67
         ");
     }
 
@@ -15151,12 +15093,12 @@ mod hir_opt_tests {
           v17:Fixnum[2] = Const Value(2)
           v19:Fixnum[3] = Const Value(3)
           PatchPoint MethodRedefined(C@0x1008, new@0x1009, cme:0x1010)
-          v51:ObjectSubclass[class_exact:C] = ObjectAllocClass C:VALUE(0x1008)
+          v52:ObjectSubclass[class_exact:C] = ObjectAllocClass C:VALUE(0x1008)
           PatchPoint NoSingletonClass(C@0x1008)
           PatchPoint MethodRedefined(C@0x1008, initialize@0x1038, cme:0x1040)
-          v56:BasicObject = CCallVariadic v51, :Struct#initialize@0x1068, v15, v17, v19
+          v57:BasicObject = CCallVariadic v52, :Struct#initialize@0x1068, v15, v17, v19
           CheckInterrupts
-          Return v51
+          Return v52
         ");
     }
 
@@ -15183,16 +15125,16 @@ mod hir_opt_tests {
           v13:ClassSubclass[C@0x1008] = Const Value(VALUE(0x1008))
           v15:Fixnum[1] = Const Value(1)
           PatchPoint MethodRedefined(C@0x1008, new@0x1009, cme:0x1010)
-          v45:ObjectSubclass[class_exact:C] = ObjectAllocClass C:VALUE(0x1008)
+          v46:ObjectSubclass[class_exact:C] = ObjectAllocClass C:VALUE(0x1008)
           PatchPoint NoSingletonClass(C@0x1008)
           PatchPoint MethodRedefined(C@0x1008, initialize@0x1038, cme:0x1040)
-          v50:CUInt64 = LoadField v45, :RBASIC_FLAGS@0x1068
-          v51:CUInt64 = GuardNoBitsSet v50, RUBY_FL_FREEZE=CUInt64(2048)
-          v52:NilClass = Const Value(nil)
-          StoreField v45, :a@0x1069, v15
-          StoreField v45, :b@0x106a, v52
+          v51:CUInt64 = LoadField v46, :RBASIC_FLAGS@0x1068
+          v52:CUInt64 = GuardNoBitsSet v51, RUBY_FL_FREEZE=CUInt64(2048)
+          v53:NilClass = Const Value(nil)
+          StoreField v46, :a@0x1069, v15
+          StoreField v46, :b@0x106a, v53
           CheckInterrupts
-          Return v45
+          Return v46
         ");
     }
 
@@ -15219,16 +15161,16 @@ mod hir_opt_tests {
           v13:ClassSubclass[C@0x1008] = Const Value(VALUE(0x1008))
           v15:Fixnum[1] = Const Value(1)
           PatchPoint MethodRedefined(C@0x1008, new@0x1009, cme:0x1010)
-          v45:ObjectSubclass[class_exact:C] = ObjectAllocClass C:VALUE(0x1008)
+          v46:ObjectSubclass[class_exact:C] = ObjectAllocClass C:VALUE(0x1008)
           PatchPoint NoSingletonClass(C@0x1008)
           PatchPoint MethodRedefined(C@0x1008, initialize@0x1038, cme:0x1040)
-          v50:CUInt64 = LoadField v45, :RBASIC_FLAGS@0x1068
-          v51:CUInt64 = GuardNoBitsSet v50, RUBY_FL_FREEZE=CUInt64(2048)
-          v52:NilClass = Const Value(nil)
-          StoreField v45, :a@0x1069, v15
-          StoreField v45, :b@0x106a, v52
+          v51:CUInt64 = LoadField v46, :RBASIC_FLAGS@0x1068
+          v52:CUInt64 = GuardNoBitsSet v51, RUBY_FL_FREEZE=CUInt64(2048)
+          v53:NilClass = Const Value(nil)
+          StoreField v46, :a@0x1069, v15
+          StoreField v46, :b@0x106a, v53
           CheckInterrupts
-          Return v45
+          Return v46
         ");
     }
 
@@ -15259,17 +15201,17 @@ mod hir_opt_tests {
           v15:HashExact[VALUE(0x1010)] = Const Value(VALUE(0x1010))
           v16:HashExact = HashDup v15
           PatchPoint MethodRedefined(C@0x1008, new@0x1018, cme:0x1020)
-          v46:ObjectSubclass[class_exact:C] = ObjectAllocClass C:VALUE(0x1008)
+          v47:ObjectSubclass[class_exact:C] = ObjectAllocClass C:VALUE(0x1008)
           PatchPoint NoSingletonClass(C@0x1008)
           PatchPoint MethodRedefined(C@0x1008, initialize@0x1048, cme:0x1050)
-          v51:CUInt64 = LoadField v46, :RBASIC_FLAGS@0x1078
-          v52:CUInt64 = GuardNoBitsSet v51, RUBY_FL_FREEZE=CUInt64(2048)
-          v53:NilClass = Const Value(nil)
-          StoreField v46, :a@0x1079, v16
-          WriteBarrier v46, v16
-          StoreField v46, :b@0x107a, v53
+          v52:CUInt64 = LoadField v47, :RBASIC_FLAGS@0x1078
+          v53:CUInt64 = GuardNoBitsSet v52, RUBY_FL_FREEZE=CUInt64(2048)
+          v54:NilClass = Const Value(nil)
+          StoreField v47, :a@0x1079, v16
+          WriteBarrier v47, v16
+          StoreField v47, :b@0x107a, v54
           CheckInterrupts
-          Return v46
+          Return v47
         ");
     }
 
@@ -15297,17 +15239,17 @@ mod hir_opt_tests {
           v15:HashExact[VALUE(0x1010)] = Const Value(VALUE(0x1010))
           v16:HashExact = HashDup v15
           PatchPoint MethodRedefined(C@0x1008, new@0x1018, cme:0x1020)
-          v46:ObjectSubclass[class_exact:C] = ObjectAllocClass C:VALUE(0x1008)
+          v47:ObjectSubclass[class_exact:C] = ObjectAllocClass C:VALUE(0x1008)
           PatchPoint NoSingletonClass(C@0x1008)
           PatchPoint MethodRedefined(C@0x1008, initialize@0x1048, cme:0x1050)
-          v51:CUInt64 = LoadField v46, :RBASIC_FLAGS@0x1078
-          v52:CUInt64 = GuardNoBitsSet v51, RUBY_FL_FREEZE=CUInt64(2048)
-          v53:NilClass = Const Value(nil)
-          StoreField v46, :a@0x1079, v16
-          WriteBarrier v46, v16
-          StoreField v46, :b@0x107a, v53
+          v52:CUInt64 = LoadField v47, :RBASIC_FLAGS@0x1078
+          v53:CUInt64 = GuardNoBitsSet v52, RUBY_FL_FREEZE=CUInt64(2048)
+          v54:NilClass = Const Value(nil)
+          StoreField v47, :a@0x1079, v16
+          WriteBarrier v47, v16
+          StoreField v47, :b@0x107a, v54
           CheckInterrupts
-          Return v46
+          Return v47
         ");
     }
 
@@ -15333,16 +15275,16 @@ mod hir_opt_tests {
           PatchPoint StableConstantNames(0x1000, C)
           v13:ClassSubclass[C@0x1008] = Const Value(VALUE(0x1008))
           PatchPoint MethodRedefined(C@0x1008, new@0x1009, cme:0x1010)
-          v42:ObjectSubclass[class_exact:C] = ObjectAllocClass C:VALUE(0x1008)
+          v43:ObjectSubclass[class_exact:C] = ObjectAllocClass C:VALUE(0x1008)
           PatchPoint NoSingletonClass(C@0x1008)
           PatchPoint MethodRedefined(C@0x1008, initialize@0x1038, cme:0x1040)
-          v47:CUInt64 = LoadField v42, :RBASIC_FLAGS@0x1068
-          v48:CUInt64 = GuardNoBitsSet v47, RUBY_FL_FREEZE=CUInt64(2048)
-          v49:NilClass = Const Value(nil)
-          StoreField v42, :a@0x1069, v49
-          StoreField v42, :b@0x106a, v49
+          v48:CUInt64 = LoadField v43, :RBASIC_FLAGS@0x1068
+          v49:CUInt64 = GuardNoBitsSet v48, RUBY_FL_FREEZE=CUInt64(2048)
+          v50:NilClass = Const Value(nil)
+          StoreField v43, :a@0x1069, v50
+          StoreField v43, :b@0x106a, v50
           CheckInterrupts
-          Return v42
+          Return v43
         ");
     }
 
@@ -15370,12 +15312,12 @@ mod hir_opt_tests {
           v15:HashExact[VALUE(0x1010)] = Const Value(VALUE(0x1010))
           v16:HashExact = HashDup v15
           PatchPoint MethodRedefined(C@0x1008, new@0x1018, cme:0x1020)
-          v46:ObjectSubclass[class_exact:C] = ObjectAllocClass C:VALUE(0x1008)
+          v47:ObjectSubclass[class_exact:C] = ObjectAllocClass C:VALUE(0x1008)
           PatchPoint NoSingletonClass(C@0x1008)
           PatchPoint MethodRedefined(C@0x1008, initialize@0x1048, cme:0x1050)
-          v51:BasicObject = CCallVariadic v46, :Struct#initialize@0x1078, v16
+          v52:BasicObject = CCallVariadic v47, :Struct#initialize@0x1078, v16
           CheckInterrupts
-          Return v46
+          Return v47
         ");
     }
 
@@ -15402,10 +15344,10 @@ mod hir_opt_tests {
           v13:ClassSubclass[C@0x1008] = Const Value(VALUE(0x1008))
           v15:Fixnum[1] = Const Value(1)
           PatchPoint MethodRedefined(C@0x1008, new@0x1009, cme:0x1010)
-          v45:ObjectSubclass[class_exact:C] = ObjectAllocClass C:VALUE(0x1008)
-          v21:BasicObject = Send v45, :initialize, v15 # SendFallbackReason: Complex argument passing
+          v46:ObjectSubclass[class_exact:C] = ObjectAllocClass C:VALUE(0x1008)
+          v22:BasicObject = Send v46, :initialize, v15 # SendFallbackReason: Complex argument passing
           CheckInterrupts
-          Return v45
+          Return v46
         ");
     }
 
@@ -15433,12 +15375,12 @@ mod hir_opt_tests {
           v15:StringExact[VALUE(0x1010)] = Const Value(VALUE(0x1010))
           v16:StringExact = StringCopy v15
           PatchPoint MethodRedefined(C@0x1008, new@0x1018, cme:0x1020)
-          v46:ObjectSubclass[class_exact:C] = ObjectAllocClass C:VALUE(0x1008)
+          v47:ObjectSubclass[class_exact:C] = ObjectAllocClass C:VALUE(0x1008)
           PatchPoint NoSingletonClass(C@0x1008)
           PatchPoint MethodRedefined(C@0x1008, initialize@0x1048, cme:0x1050)
-          v51:BasicObject = CCallVariadic v46, :Struct#initialize@0x1078, v16
+          v52:BasicObject = CCallVariadic v47, :Struct#initialize@0x1078, v16
           CheckInterrupts
-          Return v46
+          Return v47
         ");
     }
 
@@ -15484,26 +15426,26 @@ mod hir_opt_tests {
           v13:ClassSubclass[D@0x1008] = Const Value(VALUE(0x1008))
           v15:Fixnum[1] = Const Value(1)
           PatchPoint MethodRedefined(D@0x1008, new@0x1009, cme:0x1010)
-          v45:ObjectSubclass[class_exact:D] = ObjectAllocClass D:VALUE(0x1008)
+          v46:ObjectSubclass[class_exact:D] = ObjectAllocClass D:VALUE(0x1008)
           PatchPoint NoSingletonClass(D@0x1008)
           PatchPoint MethodRedefined(D@0x1008, initialize@0x1038, cme:0x1040)
-          PushInlineFrame :initialize, v45 (0x1068), num_args=1
-          v61:Fixnum[2] = Const Value(2)
+          PushInlineFrame :initialize, v46 (0x1068), num_args=1
+          v62:Fixnum[2] = Const Value(2)
           PatchPoint MethodRedefined(Struct@0x1088, initialize@0x1038, cme:0x1090)
-          v75:CPtr = GetEP 0
-          v76:RubyValue = LoadField v75, :VM_ENV_DATA_INDEX_ME_CREF@0x10b8
-          v77:CallableMethodEntry[VALUE(0x1040)] = GuardBitEquals v76, Value(VALUE(0x1040))
-          v78:RubyValue = LoadField v75, :VM_ENV_DATA_INDEX_SPECVAL@0x10b9
-          v79:FalseClass = GuardBitEquals v78, Value(false) recompile
-          v80:CUInt64 = LoadField v45, :RBASIC_FLAGS@0x10ba
-          v81:CUInt64 = GuardNoBitsSet v80, RUBY_FL_FREEZE=CUInt64(2048)
-          v82:NilClass = Const Value(nil)
-          StoreField v45, :a@0x10bb, v15
-          StoreField v45, :b@0x10bc, v61
+          v76:CPtr = GetEP 0
+          v77:RubyValue = LoadField v76, :VM_ENV_DATA_INDEX_ME_CREF@0x10b8
+          v78:CallableMethodEntry[VALUE(0x1040)] = GuardBitEquals v77, Value(VALUE(0x1040))
+          v79:RubyValue = LoadField v76, :VM_ENV_DATA_INDEX_SPECVAL@0x10b9
+          v80:FalseClass = GuardBitEquals v79, Value(false) recompile
+          v81:CUInt64 = LoadField v46, :RBASIC_FLAGS@0x10ba
+          v82:CUInt64 = GuardNoBitsSet v81, RUBY_FL_FREEZE=CUInt64(2048)
+          v83:NilClass = Const Value(nil)
+          StoreField v46, :a@0x10bb, v15
+          StoreField v46, :b@0x10bc, v62
           PatchPoint NoEPEscape(initialize)
           PopInlineFrame
           CheckInterrupts
-          Return v45
+          Return v46
         ");
     }
 
@@ -29868,66 +29810,67 @@ mod hir_opt_tests {
           v15:Fixnum[1] = Const Value(1)
           v17:Fixnum[2] = Const Value(2)
           PatchPoint MethodRedefined(Point@0x1008, new@0x1009, cme:0x1010)
-          v85:ObjectSubclass[class_exact:Point] = ObjectAllocClass Point:VALUE(0x1008)
+          v87:ObjectSubclass[class_exact:Point] = ObjectAllocClass Point:VALUE(0x1008)
           PatchPoint NoSingletonClass(Point@0x1008)
           PatchPoint MethodRedefined(Point@0x1008, initialize@0x1038, cme:0x1040)
-          PushInlineFrame :initialize, v85 (0x1068), num_args=2
-          v116:CShape = LoadField v85, :shape_id@0x1088
-          v117:CShape[0x1089] = GuardBitEquals v116, CShape(0x1089) recompile
-          StoreField v85, :@x@0x108a, v15
-          v120:CShape[0x108b] = Const CShape(0x108b)
-          StoreField v85, :shape_id@0x1088, v120
+          PushInlineFrame :initialize, v87 (0x1068), num_args=2
+          v118:CShape = LoadField v87, :shape_id@0x1088
+          v119:CShape[0x1089] = GuardBitEquals v118, CShape(0x1089) recompile
+          StoreField v87, :@x@0x108a, v15
+          v122:CShape[0x108b] = Const CShape(0x108b)
+          StoreField v87, :shape_id@0x1088, v122
           PatchPoint NoEPEscape(initialize)
-          StoreField v85, :@y@0x108c, v17
-          v134:CShape[0x108d] = Const CShape(0x108d)
-          StoreField v85, :shape_id@0x1088, v134
+          StoreField v87, :@y@0x108c, v17
+          v136:CShape[0x108d] = Const CShape(0x108d)
+          StoreField v87, :shape_id@0x1088, v136
           PopInlineFrame
-          v42:NilClass = Const Value(nil)
-          v45:ClassSubclass[Point@0x1008] = Const Value(VALUE(0x1008))
-          v47:Fixnum[1] = Const Value(1)
-          v49:Fixnum[2] = Const Value(2)
-          v95:ObjectSubclass[class_exact:Point] = ObjectAllocClass Point:VALUE(0x1008)
-          PushInlineFrame :initialize, v95 (0x1068), num_args=2
-          v155:CShape = LoadField v95, :shape_id@0x1088
-          v156:CShape[0x1089] = GuardBitEquals v155, CShape(0x1089) recompile
-          StoreField v95, :@x@0x108a, v47
-          v159:CShape[0x108b] = Const CShape(0x108b)
-          StoreField v95, :shape_id@0x1088, v159
-          StoreField v95, :@y@0x108c, v49
-          v173:CShape[0x108d] = Const CShape(0x108d)
-          StoreField v95, :shape_id@0x1088, v173
+          v43:NilClass = Const Value(nil)
+          v46:ClassSubclass[Point@0x1008] = Const Value(VALUE(0x1008))
+          v48:Fixnum[1] = Const Value(1)
+          v50:Fixnum[2] = Const Value(2)
+          v97:ObjectSubclass[class_exact:Point] = ObjectAllocClass Point:VALUE(0x1008)
+          PushInlineFrame :initialize, v97 (0x1068), num_args=2
+          v157:CShape = LoadField v97, :shape_id@0x1088
+          v158:CShape[0x1089] = GuardBitEquals v157, CShape(0x1089) recompile
+          StoreField v97, :@x@0x108a, v48
+          v161:CShape[0x108b] = Const CShape(0x108b)
+          StoreField v97, :shape_id@0x1088, v161
+          StoreField v97, :@y@0x108c, v50
+          v175:CShape[0x108d] = Const CShape(0x108d)
+          StoreField v97, :shape_id@0x1088, v175
           PopInlineFrame
           PatchPoint MethodRedefined(Point@0x1008, ==@0x108e, cme:0x1090)
-          PushInlineFrame :==, v85 (0x10b8), num_args=1
-          v192:CShape = LoadField v85, :shape_id@0x1088
-          v193:CShape[0x108d] = GuardBitEquals v192, CShape(0x108d) recompile
-          v194:BasicObject = LoadField v85, :@x@0x108a
+          PushInlineFrame :==, v87 (0x10b8), num_args=1
+          v194:CShape = LoadField v87, :shape_id@0x1088
+          v195:CShape[0x108d] = GuardBitEquals v194, CShape(0x108d) recompile
+          v196:BasicObject = LoadField v87, :@x@0x108a
           PatchPoint NoEPEscape(==)
           PatchPoint MethodRedefined(Point@0x1008, x@0x10d8, cme:0x10e0)
           PatchPoint MethodRedefined(Integer@0x1108, ==@0x108e, cme:0x1110)
-          v251:Fixnum = GuardType v194, Fixnum recompile
-          v253:BoolExact = FixnumEq v251, v47
-          v207:FalseClass = RefineType v253, Falsy
-          CondBranchTest v253, bb19(), bb18(v207)
+          v254:Fixnum = GuardType v196, Fixnum recompile
+          v256:BoolExact = FixnumEq v254, v48
+          v209:CBool = Test v256
+          v210:FalseClass = RefineType v256, Falsy
+          CondBranch v209, bb19(), bb18(v210)
         bb19():
-          v213:CShape = LoadField v85, :shape_id@0x1088
-          v214:CShape[0x108d] = GuardBitEquals v213, CShape(0x108d) recompile
-          v215:BasicObject = LoadField v85, :@y@0x108c
+          v216:CShape = LoadField v87, :shape_id@0x1088
+          v217:CShape[0x108d] = GuardBitEquals v216, CShape(0x108d) recompile
+          v218:BasicObject = LoadField v87, :@y@0x108c
           PatchPoint NoEPEscape(==)
           PatchPoint NoSingletonClass(Point@0x1008)
           PatchPoint MethodRedefined(Point@0x1008, y@0x1138, cme:0x1140)
-          v258:CShape = LoadField v95, :shape_id@0x1088
-          v259:CShape[0x108d] = GuardBitEquals v258, CShape(0x108d) recompile
-          v260:BasicObject = LoadField v95, :@y@0x108c
+          v261:CShape = LoadField v97, :shape_id@0x1088
+          v262:CShape[0x108d] = GuardBitEquals v261, CShape(0x108d) recompile
+          v263:BasicObject = LoadField v97, :@y@0x108c
           PatchPoint MethodRedefined(Integer@0x1108, ==@0x108e, cme:0x1110)
-          v263:Fixnum = GuardType v215, Fixnum recompile
-          v264:Fixnum = GuardType v260, Fixnum recompile
-          v265:BoolExact = FixnumEq v263, v264
-          Jump bb18(v265)
-        bb18(v229:BoolExact):
+          v266:Fixnum = GuardType v218, Fixnum recompile
+          v267:Fixnum = GuardType v263, Fixnum recompile
+          v268:BoolExact = FixnumEq v266, v267
+          Jump bb18(v268)
+        bb18(v232:BoolExact):
           PopInlineFrame
           CheckInterrupts
-          Return v229
+          Return v232
         ");
     }
 
