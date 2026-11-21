@@ -6546,7 +6546,10 @@ impl Function {
                 // Apply the cheap optimization heuristics (size, budget, denylist)
                 // before can_inline's more expensive elibility checks. This allows
                 // oversized callees to bail out early. Both guards must pass.
-                if !self.should_inline(iseq, cme, throw_targets.as_ref(), yields_to_throwing_block, insns_at_pass_start) || !Self::can_inline(iseq) {
+                // A literal block's InvokeBlockIseqDirect appears only once its iterator is inlined, so judge
+                // it by `num_instructions` alone instead of charging it for the pass that inlined the iterator.
+                let pass_start = if matches!(inline_call, InlineCall::InvokeBlock { .. }) { 0 } else { insns_at_pass_start };
+                if !self.should_inline(iseq, cme, throw_targets.as_ref(), yields_to_throwing_block, pass_start) || !Self::can_inline(iseq) {
                     search_start = send_pos + 1;
                     continue;
                 }
