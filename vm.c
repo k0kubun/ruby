@@ -710,6 +710,10 @@ static const rb_box_t * current_box_on_cfp(const rb_execution_context_t *ec, con
 
 #include "vm_exec.c"
 
+#if USE_ZJIT
+static VALUE vm_exec_zjit_func(rb_execution_context_t *ec, rb_jit_func_t func);
+#endif
+
 #include "vm_method.c"
 #include "vm_eval.c"
 
@@ -1940,6 +1944,23 @@ invoke_iseq_block_from_c(rb_execution_context_t *ec, const struct rb_captured_bl
     // a single argument for a parameter list like |a, |, so leave that case to vm_yield_setup_args().
     if (flags == 0 && rb_simple_iseq_p(iseq) && argc == ISEQ_BODY(iseq)->param.lead_num &&
         (is_lambda || argc != 1 || ISEQ_BODY(iseq)->param.flags.ambiguous_param0)) {
+#if USE_ZJIT
+        // Enter the block's ZJIT code directly, skipping vm_exec() and jit_exec()
+        const struct rb_iseq_constant_body *body = ISEQ_BODY(iseq);
+        rb_jit_func_t zjit_func = body->jit_entry;
+        if (rb_zjit_entry && zjit_func && me == NULL) {
+            cfp->sp = sp;
+            // Same frame as invoke_block() pushes
+            vm_push_frame_inline(ec, iseq, type | VM_FRAME_FLAG_FINISH, self,
+                                 VM_GUARDED_PREV_EP(captured->ep),
+                                 (VALUE)cref,
+                                 body->iseq_encoded,
+                                 sp + body->param.size,
+                                 body->local_table_size - body->param.size,
+                                 body->stack_max);
+            return vm_exec_zjit_func(ec, zjit_func);
+        }
+#endif
         opt_pc = 0;
     }
     else {
@@ -2906,8 +2927,9 @@ hook_before_rewind(rb_execution_context_t *ec, bool cfp_returning_with_value, in
 
 static inline VALUE
 vm_exec_handle_exception(rb_execution_context_t *ec, enum ruby_tag_type state, VALUE errinfo);
-static inline VALUE
-vm_exec_loop(rb_execution_context_t *ec, enum ruby_tag_type state, struct rb_vm_tag *tag, VALUE result);
+// Always inline this into vm_exec() even though vm_exec_zjit_func() uses it too
+ALWAYS_INLINE(static inline VALUE
+              vm_exec_loop(rb_execution_context_t *ec, enum ruby_tag_type state, struct rb_vm_tag *tag, VALUE result));
 
 // for non-Emscripten Wasm build, use vm_exec with optimized setjmp for runtime performance
 #if defined(__wasm__) && !defined(__EMSCRIPTEN__)
@@ -2979,6 +3001,36 @@ vm_exec(rb_execution_context_t *ec)
     return result;
 }
 RUBY_DEBUG_EXPORT(ruby_debug_vm_exec, vm_exec)
+
+#if USE_ZJIT
+// Like vm_exec(), but enter func as the ZJIT code of the current frame. The caller has checked
+// that func is ISEQ_BODY(CFP_ISEQ(ec->cfp))->jit_entry, which jit_exec() would enter. ZJIT
+// doesn't support WebAssembly, so this doesn't need the wasm path of vm_exec().
+static VALUE
+vm_exec_zjit_func(rb_execution_context_t *ec, rb_jit_func_t func)
+{
+    VALUE result;
+
+    EC_PUSH_TAG(ec);
+
+    _tag.retval = Qnil;
+
+    enum ruby_tag_type state;
+    if ((state = EC_EXEC_TAG()) == TAG_NONE) {
+        if (UNDEF_P(result = ((rb_zjit_func_t)rb_zjit_entry)(ec, ec->cfp, func))) {
+            result = vm_exec_core(ec);
+        }
+        /* fallback to the VM */
+        result = vm_exec_loop(ec, TAG_NONE, &_tag, result);
+    }
+    else {
+        result = vm_exec_loop(ec, state, &_tag, ec->errinfo);
+    }
+
+    EC_POP_TAG();
+    return result;
+}
+#endif
 
 static inline VALUE
 vm_exec_loop(rb_execution_context_t *ec, enum ruby_tag_type state,
