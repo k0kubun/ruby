@@ -225,6 +225,21 @@ vm_call0_body(rb_execution_context_t *ec, struct rb_calling_info *calling, const
                 !(vm_ci_flag(ci) & (VM_CALL_ARGS_SPLAT | VM_CALL_KW_SPLAT | VM_CALL_KWARG)) &&
                 !calling->kw_splat &&
                 (calling->block_handler == VM_BLOCK_HANDLER_NONE || body->param.flags.use_block)) {
+#if USE_ZJIT
+                // Enter the callee's ZJIT code directly, skipping vm_exec() and jit_exec()
+                rb_jit_func_t zjit_func = body->jit_entry;
+                if (rb_zjit_entry && zjit_func && !(vm_ci_flag(ci) & VM_CALL_TAILCALL)) {
+                    // Same frame as vm_call_iseq_setup_normal() pushes, which leaves reg_cfp->sp at the receiver
+                    VALUE *callee_argv = reg_cfp->sp - calling->argc;
+                    reg_cfp->sp = callee_argv - 1;
+                    vm_push_frame_inline(ec, iseq, VM_FRAME_MAGIC_METHOD | VM_ENV_FLAG_LOCAL | VM_FRAME_FLAG_FINISH, calling->recv,
+                                         calling->block_handler, (VALUE)vm_cc_cme(cc),
+                                         body->iseq_encoded, callee_argv + body->param.size,
+                                         body->local_table_size - body->param.size,
+                                         body->stack_max);
+                    return vm_exec_zjit_func(ec, zjit_func);
+                }
+#endif
                 vm_call_iseq_setup_2(ec, reg_cfp, calling, 0, body->param.size, body->local_table_size);
             }
             else if (body->param.flags.forwardable) {
