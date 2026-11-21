@@ -29569,35 +29569,26 @@ mod hir_opt_tests {
         bb3(v9:BasicObject, v10:BasicObject):
           CondBranchHasType v10, ObjectSubclass[class_exact:C], bb5(), bb6()
         bb5():
-          v18:ObjectSubclass[class_exact:C] = RefineType v10, ObjectSubclass[class_exact:C]
           PatchPoint NoSingletonClass(C@0x1008)
           PatchPoint MethodRedefined(C@0x1008, foo@0x1010, cme:0x1018)
-          PushInlineFrame :foo, v18 (0x1040), num_args=0, block=0x1060
           v108:NilClass = Const Value(nil)
-          PopInlineFrame
           Jump bb4(v108)
         bb6():
           CondBranchHasType v10, ObjectSubclass[class_exact:A], bb7(), bb8()
         bb7():
-          v23:ObjectSubclass[class_exact:A] = RefineType v10, ObjectSubclass[class_exact:A]
-          PatchPoint NoSingletonClass(A@0x1080)
-          PatchPoint MethodRedefined(A@0x1080, foo@0x1010, cme:0x1018)
-          PushInlineFrame :foo, v23 (0x1040), num_args=0, block=0x1060
+          PatchPoint NoSingletonClass(A@0x1040)
+          PatchPoint MethodRedefined(A@0x1040, foo@0x1010, cme:0x1018)
           v122:NilClass = Const Value(nil)
-          PopInlineFrame
           Jump bb4(v122)
         bb8():
           CondBranchHasType v10, ObjectSubclass[class_exact:B], bb9(), bb10()
         bb9():
-          v28:ObjectSubclass[class_exact:B] = RefineType v10, ObjectSubclass[class_exact:B]
-          PatchPoint NoSingletonClass(B@0x1088)
-          PatchPoint MethodRedefined(B@0x1088, foo@0x1010, cme:0x1018)
-          PushInlineFrame :foo, v28 (0x1040), num_args=0, block=0x1060
+          PatchPoint NoSingletonClass(B@0x1048)
+          PatchPoint MethodRedefined(B@0x1048, foo@0x1010, cme:0x1018)
           v136:NilClass = Const Value(nil)
-          PopInlineFrame
           Jump bb4(v136)
         bb10():
-          v31:BasicObject = Send v10, 0x1060, :foo # SendFallbackReason: Send: polymorphic fallback
+          v31:BasicObject = Send v10, 0x1050, :foo # SendFallbackReason: Send: polymorphic fallback
           Jump bb4(v31)
         bb4(v15:BasicObject):
           PatchPoint NoEPEscape(test)
