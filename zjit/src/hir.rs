@@ -7722,6 +7722,33 @@ impl Function {
         true
     }
 
+    /// Whether the call at `state`, or an inlined call that encloses it, didn't run while the
+    /// interpreter profiled the ISEQ before this compile. The callee's code would most likely
+    /// never run, so inlining it would only cost compile time and memory.
+    ///
+    /// `yield`s are not judged by their profile: an inlined method's `yield` was profiled with
+    /// the blocks of all its callers, e.g. `Array#each` may have been profiled on empty Arrays.
+    fn is_unprofiled_call_path(&self, state: InsnId, callee_iseq: IseqPtr) -> bool {
+        // With --zjit-call-threshold=1, nothing is profiled.
+        if unsafe { crate::options::rb_zjit_profile_threshold } == 0 {
+            return false;
+        }
+        // These are cheaper to inline than to call. See should_inline().
+        if unsafe { rb_jit_iseq_builtin_attrs(callee_iseq) } & BUILTIN_ATTR_ALWAYS_INLINE != 0 {
+            return false;
+        }
+        let mut frame = Some(state);
+        while let Some(snapshot) = frame {
+            let state = self.frame_state_ref(snapshot);
+            let opcode = unsafe { rb_iseq_bare_opcode_at_pc(state.iseq, state.pc) } as ruby_vminsn_type;
+            if get_or_create_iseq_payload(state.iseq).profile.num_call_samples(state.insn_idx, opcode) == Some(0) {
+                return true;
+            }
+            frame = state.caller;
+        }
+        false
+    }
+
     /// Decide whether an inlinable callee ISEQ is worth inlining into this
     /// function based on heuristics. `throw_targets` is the result of
     /// `inlined_block_throw_targets` for an inlined block, or None.
@@ -7890,6 +7917,11 @@ impl Function {
                 // oversized callees to bail out early. Both guards must pass.
                 // The inliner doesn't know how to yield to a block handler loaded from the frame.
                 let frame_block = matches!(call_block, Some(BlockHandler::FrameBlock(_)));
+                if !frame_block && self.is_unprofiled_call_path(state, iseq) {
+                    incr_counter!(inline_reject_unprofiled);
+                    search_start = send_pos + 1;
+                    continue;
+                }
                 if frame_block || !self.should_inline(iseq, cme, throw_targets.as_ref(), yields_to_throwing_block) || !Self::can_inline(iseq) {
                     search_start = send_pos + 1;
                     continue;
