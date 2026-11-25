@@ -29,6 +29,9 @@ pub struct IseqPayload {
     /// Patch points of folded constant paths hold copies of it, which [`crate::gc`] moves with it.
     /// It's never replaced by another cref.
     pub cref: Option<VALUE>,
+    /// Whether a Symbol block argument in this ISEQ exited because its cref had refinements
+    /// ([`crate::hir::SideExitReason::BlockArgRefinements`]). Its next version leaves such sends dynamic.
+    pub exited_for_block_arg_refinements: bool,
     /// Number of recompile exits before invalidating the current version. See `exit_recompile`.
     pub num_exits_until_invalidate: NumExits,
     /// Cached result of [`crate::codegen::iseq_may_write_block_code`].
@@ -43,6 +46,7 @@ impl IseqPayload {
             was_invalidated_for_singleton_class_creation: false,
             self_is_heap_object: false,
             cref: None,
+            exited_for_block_arg_refinements: false,
             num_exits_until_invalidate: get_option!(num_exits_until_invalidate),
             may_write_block_code: None,
         }
