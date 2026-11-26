@@ -426,6 +426,14 @@ struct iseq_insn_info {
 //  struct succ_index_table index;
 };
 
+// Whether defineclass or a method definition has bound a class body or a method iseq to a cref.
+// An iseq that is bound again, e.g. a class body that runs twice, has no single lexical scope.
+enum rb_iseq_cref_binding {
+    ISEQ_CREF_UNBOUND,
+    ISEQ_CREF_BOUND,
+    ISEQ_CREF_REBOUND,
+};
+
 struct rb_iseq_constant_body {
     unsigned int iseq_size;
     unsigned int stack_max; /* for stack overflow check */
@@ -541,6 +549,7 @@ struct rb_iseq_constant_body {
 
     bool prism : 1; // ISEQ was generated from prism compiler
     bool no_realpath : 1; // location.pathobj names no real file (ex: during eval)
+    BITFIELD(enum rb_iseq_cref_binding, cref_binding, 2);
 
     union {
         iseq_bits_t * list; /* Find references for GC */
