@@ -839,6 +839,10 @@ pub extern "C" fn rb_zjit_stats(_ec: EcPtr, _self: VALUE, target_key: VALUE) -> 
         set_stat_usize!(hash, &counter.name(), unsafe { *counter_ptr(counter) });
     }
 
+    for (i, name) in crate::gc::scan::NAMES.iter().enumerate() {
+        set_stat_usize!(hash, name, unsafe { crate::gc::scan::COUNTERS[i] });
+    }
+
     // Memory usage stats
     let jit_frame_region_bytes = ZJITState::get_jit_frame_allocator().map_or(0, |allocator| allocator.mapped_bytes());
     let code_region_bytes = ZJITState::get_code_block().mapped_region_size();

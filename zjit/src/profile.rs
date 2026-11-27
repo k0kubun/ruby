@@ -512,6 +512,8 @@ impl IseqProfile {
         }
     }
 
+    pub fn num_entries(&self) -> usize { self.entries.len() + self.super_cme.len() }
+
     /// Get a profile entry for the given instruction index (read-only).
     fn entry(&self, insn_idx: YarvInsnIdx) -> Option<&ProfileEntry> {
         let idx = insn_idx as u32;
@@ -545,7 +547,7 @@ impl IseqProfile {
     }
 
     /// Run a given callback with every object in IseqProfile
-    pub fn each_object(&self, callback: impl Fn(VALUE)) {
+    pub fn each_object(&self, mut callback: impl FnMut(VALUE)) {
         for entry in &self.entries {
             for distribution in &entry.opnd_types {
                 for profiled_type in distribution.each_item() {
