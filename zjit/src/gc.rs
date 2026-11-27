@@ -6,6 +6,60 @@ use crate::{cruby::*, state::ZJITState, stats::with_time_stat, virtualmem::CodeP
 use crate::payload::{IseqPayload, IseqVersionRef, get_iseq_payload_ptr};
 use crate::stats::Counter::gc_time_ns;
 
+/// Experiment-only GC scan counters (not for upstream). Index with the constants below.
+pub mod scan {
+    pub const NAMES: &[&str] = &[
+        "gcscan_gcs", "gcscan_major_gcs",
+        "gcscan_major_iseq_marks", "gcscan_minor_iseq_marks",
+        "gcscan_major_prof_vals", "gcscan_minor_prof_vals",
+        "gcscan_major_prof_heap_vals", "gcscan_minor_prof_heap_vals",
+        "gcscan_major_offsets", "gcscan_minor_offsets",
+        "gcscan_root_frames", "gcscan_root_frames_marked", "gcscan_root_ns",
+        "gcscan_major_iseq_mark_ns", "gcscan_minor_iseq_mark_ns",
+        "gcscan_payloads", "gcscan_major_versions", "gcscan_major_compiled_payloads",
+        "gcscan_major_prof_entries",
+    ];
+    pub const GCS: usize = 0;
+    pub const MAJOR_GCS: usize = 1;
+    pub const ISEQ_MARKS: usize = 2;
+    pub const PROF_VALS: usize = 4;
+    pub const PROF_HEAP_VALS: usize = 6;
+    pub const OFFSETS: usize = 8;
+    pub const ROOT_FRAMES: usize = 10;
+    pub const ROOT_FRAMES_MARKED: usize = 11;
+    pub const ROOT_NS: usize = 12;
+    pub const ISEQ_MARK_NS: usize = 13;
+    pub const PAYLOADS: usize = 15;
+    pub const VERSIONS: usize = 16;
+    pub const COMPILED_PAYLOADS: usize = 17;
+    pub const PROF_ENTRIES: usize = 18;
+    pub static mut COUNTERS: [u64; 19] = [0; 19];
+    pub static mut MAJOR: bool = false;
+    /// Bits: 1 = skip profile marks, 2 = skip gc_offsets marks, 4 = skip JITFrame root marks
+    pub static mut SKIP: u32 = 0;
+    static mut MAJOR_BY_SYM: crate::cruby::VALUE = crate::cruby::Qnil;
+    unsafe extern "C" { fn rb_gc_latest_gc_info(key: crate::cruby::VALUE) -> crate::cruby::VALUE; }
+    pub fn incr(idx: usize, n: u64) { unsafe { COUNTERS[idx] += n; } }
+    /// Add to the major or minor variant of a split counter
+    pub fn incr_split(idx: usize, n: u64) { unsafe { COUNTERS[idx + if MAJOR { 0 } else { 1 }] += n; } }
+    pub fn skip(bit: u32) -> bool { unsafe { SKIP & bit != 0 } }
+    pub fn refresh() {
+        unsafe {
+            SKIP = match std::env::var("ZJIT_GC_SKIP") {
+                Ok(v) => (if v.contains("profile") { 1 } else { 0 }) | (if v.contains("offsets") { 2 } else { 0 }) | (if v.contains("frames") { 4 } else { 0 }),
+                Err(_) => 0,
+            };
+            if MAJOR_BY_SYM == crate::cruby::Qnil {
+                MAJOR_BY_SYM = crate::cruby::rust_str_to_sym("major_by");
+            }
+            let major_by = rb_gc_latest_gc_info(MAJOR_BY_SYM);
+            MAJOR = major_by != crate::cruby::Qnil;
+            COUNTERS[GCS] += 1;
+            if MAJOR { COUNTERS[MAJOR_GCS] += 1; }
+        }
+    }
+}
+
 /// GC callback for marking GC objects in the per-ISEQ payload.
 #[unsafe(no_mangle)]
 pub extern "C" fn rb_zjit_iseq_mark(payload: *mut c_void) {
@@ -22,7 +76,15 @@ pub extern "C" fn rb_zjit_iseq_mark(payload: *mut c_void) {
             &*(payload as *const IseqPayload)
         }
     };
+    let start = std::time::Instant::now();
     with_time_stat(gc_time_ns, || iseq_mark(payload));
+    scan::incr_split(scan::ISEQ_MARK_NS, start.elapsed().as_nanos() as u64);
+    scan::incr_split(scan::ISEQ_MARKS, 1);
+    if unsafe { scan::MAJOR } {
+        scan::incr(scan::VERSIONS, payload.versions.len() as u64);
+        if !payload.versions.is_empty() { scan::incr(scan::COMPILED_PAYLOADS, 1); }
+        scan::incr(scan::PROF_ENTRIES, payload.profile.num_entries() as u64);
+    }
 }
 
 /// GC callback for updating GC objects in the per-ISEQ payload.
@@ -59,6 +121,7 @@ pub extern "C" fn rb_zjit_iseq_free(iseq: IseqPtr) {
         return;
     }
 
+    unsafe { scan::COUNTERS[scan::PAYLOADS] -= 1; }
     // Take ownership of the payload and unset it from the ISEQ.
     let payload = unsafe { Box::from_raw(payload_ptr) };
     unsafe { rb_iseq_clear_jit_payload(iseq) };
@@ -115,13 +178,23 @@ pub extern "C" fn rb_zjit_root_update_references() {
 
 fn iseq_mark(payload: &IseqPayload) {
     // Mark objects retained by profiling instructions
+    let mut vals = 0u64;
+    let mut heap_vals = 0u64;
     payload.profile.each_object(|object| {
-        unsafe { rb_gc_mark_movable(object); }
+        vals += 1;
+        if !object.special_const_p() { heap_vals += 1; }
+        if !scan::skip(1) {
+            unsafe { rb_gc_mark_movable(object); }
+        }
     });
+    scan::incr_split(scan::PROF_VALS, vals);
+    scan::incr_split(scan::PROF_HEAP_VALS, heap_vals);
 
     // Mark objects baked in JIT code
     let cb = ZJITState::get_code_block();
     for version in payload.versions.iter() {
+        scan::incr_split(scan::OFFSETS, unsafe { version.as_ref() }.gc_offsets.len() as u64);
+        if scan::skip(2) { continue; }
         for &offset in unsafe { version.as_ref() }.gc_offsets.iter() {
             let value_ptr: *const u8 = offset.raw_ptr(cb);
             // Creating an unaligned pointer is well defined unlike in C.
@@ -252,9 +325,17 @@ pub extern "C" fn rb_zjit_root_mark() {
     if !ZJITState::has_instance() {
         return;
     }
-    // There are far fewer distinct ISEQs than JITFrames, so mark the ISEQs without
-    // loading every JITFrame.
-    ZJITState::get_jit_frame_iseqs().mark();
+    scan::refresh();
+    let start = std::time::Instant::now();
+    let frames = ZJITState::get_jit_frames();
+    scan::incr(scan::ROOT_FRAMES, frames.len() as u64);
+    if !scan::skip(4) {
+        // There are far fewer distinct ISEQs than JITFrames, so mark the ISEQs without
+        // loading every JITFrame.
+        ZJITState::get_jit_frame_iseqs().mark();
+        scan::incr(scan::ROOT_FRAMES_MARKED, ZJITState::get_jit_frame_iseqs().len() as u64);
+    }
+    scan::incr(scan::ROOT_NS, start.elapsed().as_nanos() as u64);
 }
 
 #[cfg(test)]

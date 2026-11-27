@@ -241,6 +241,8 @@ impl JITFrameIseqs {
         }
     }
 
+    pub fn len(&self) -> usize { self.iseqs.len() }
+
     /// Mark every ISEQ
     pub fn mark(&self) {
         for &iseq in self.iseqs.iter() {
