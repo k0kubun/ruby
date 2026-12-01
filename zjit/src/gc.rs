@@ -118,6 +118,11 @@ fn iseq_mark(payload: &IseqPayload) {
         unsafe { rb_gc_mark_movable(object); }
     });
 
+    // Mark the lexical scope. Invariants::update_references() moves its copies in patch points.
+    if let Some(cref) = payload.cref {
+        unsafe { rb_gc_mark_movable(cref); }
+    }
+
     // Mark objects baked in JIT code
     let cb = ZJITState::get_code_block();
     for version in payload.versions.iter() {
@@ -143,6 +148,11 @@ fn iseq_update_references(payload: &mut IseqPayload) {
             *old_object = new_object;
         }
     });
+
+    // Move the lexical scope
+    if let Some(cref) = payload.cref.as_mut() {
+        *cref = unsafe { rb_gc_location(*cref) };
+    }
 
     for &version in payload.versions.iter() {
         iseq_version_update_references(version);
