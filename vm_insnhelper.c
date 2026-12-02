@@ -1664,6 +1664,13 @@ rb_vm_getinstancevariable(const rb_iseq_t *iseq, VALUE obj, ID id, IVC ic)
     return vm_getinstancevariable(iseq, obj, id, ic);
 }
 
+// Build C of the 20359 A/B: ZJIT's attr_reader cache with the interpreter's logic (common-ancestor hint).
+VALUE
+rb_zjit_getivar(VALUE obj, ID id, IVC ic)
+{
+    return vm_getivar(obj, id, NULL, ic, NULL, FALSE, Qnil);
+}
+
 static VALUE
 vm_throw_continue(const rb_execution_context_t *ec, VALUE err)
 {
