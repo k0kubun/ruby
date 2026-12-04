@@ -160,6 +160,9 @@ make_counters! {
         jit_frame_stack_map_bytes,
         skipped_native_stack_full,
         function_stub_hit_without_gc_disable,
+        // Calls through a function stub whose callee couldn't be compiled, run in the interpreter
+        // and returned to the JIT caller. See stub_fallback_for_compile_error().
+        function_stub_interp_after_compile_error,
 
         compile_time_ns,
         profile_time_ns,
