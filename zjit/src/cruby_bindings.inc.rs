@@ -2118,6 +2118,7 @@ pub type rb_iseq_callback = ::std::option::Option<
     unsafe extern "C" fn(arg1: *const rb_iseq_t, arg2: *mut ::std::os::raw::c_void),
 >;
 pub const RUBY_OFFSET_THREAD_RACTOR: zjit_struct_offsets = 24;
+pub const RUBY_OFFSET_SVAR_CREF_OR_ME: zjit_struct_offsets = 8;
 pub type zjit_struct_offsets = u32;
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]

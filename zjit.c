@@ -41,6 +41,7 @@ STATIC_ASSERT(pointer_tagging_scheme, USE_FLONUM);
 
 enum zjit_struct_offsets {
     RUBY_OFFSET_THREAD_RACTOR = offsetof(rb_thread_t, ractor),
+    RUBY_OFFSET_SVAR_CREF_OR_ME = offsetof(struct vm_svar, cref_or_me),
 };
 
 // Struct offsets that cannot be constants in the checked-in bindgen output
