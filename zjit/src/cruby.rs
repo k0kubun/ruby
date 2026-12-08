@@ -1132,14 +1132,11 @@ where
     let mut recursive_lock_level: c_uint = 0;
 
     unsafe { rb_jit_vm_lock_then_barrier(&mut recursive_lock_level, file, line) };
-    // Ensure GC is off while we have the VM lock because:
-    //   1. We create many transient Rust collections that hold VALUEs during compilation.
-    //      It's extremely tricky to properly marked and reference update these, not to
-    //      mention the overhead and ergonomics issues.
-    //   2. If we yield to the GC while compiling, it re-enters our mark and update functions.
-    //      This breaks `&mut` exclusivity since mark functions derive fresh `&mut` from statics
-    //      while there is a stack frame below it that has an overlapping `&mut`. That's UB.
-    let gc_disabled_pre_call = unsafe { rb_gc_disable() }.test();
+    // The GC may run while we hold the lock (e.g. when a C function called during compilation
+    // allocates). Compilation keeps the objects it holds alive and unmoved with
+    // crate::gc::pin_for_compile(), and GC callbacks don't re-protect code pages under us.
+    // See the top of gc.rs.
+    crate::gc::enter_jit_lock();
 
     let ret = match catch_unwind(func) {
         Ok(result) => result,
@@ -1159,12 +1156,8 @@ where
         }
     };
 
-    unsafe {
-        if !gc_disabled_pre_call {
-            rb_gc_enable();
-        }
-        rb_jit_vm_unlock(&mut recursive_lock_level, file, line);
-    };
+    crate::gc::leave_jit_lock();
+    unsafe { rb_jit_vm_unlock(&mut recursive_lock_level, file, line) };
 
     ret
 }

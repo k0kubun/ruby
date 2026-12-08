@@ -1,10 +1,103 @@
 //! This module is responsible for marking/moving objects on GC.
 
-use std::ptr::null;
+use std::collections::HashSet;
+use std::ptr::{addr_of, addr_of_mut, null};
 use std::{ffi::c_void, ops::Range};
 use crate::{cruby::*, state::ZJITState, stats::with_time_stat, virtualmem::CodePtr};
+use crate::hir_type::Type;
 use crate::payload::{IseqPayload, IseqVersionRef, get_iseq_payload_ptr};
 use crate::stats::Counter::gc_time_ns;
+
+// The GC can run while ZJIT holds the VM lock in [with_vm_lock] (in the middle of a compile,
+// for example, when a C function the compiler calls allocates). Two things make that safe:
+//
+// 1. Compile roots. The compiler keeps object references in Rust heap memory: HIR instructions
+//    and types, `ProfileOracle`, LIR operands, and VALUEs already written into code whose
+//    `gc_offsets` are not appended to the payload yet. The GC neither marks nor updates that
+//    memory, so the compiler records every reference it stores there in COMPILE_ROOTS, and
+//    [rb_zjit_root_mark] marks them with `rb_gc_mark`, which keeps them alive *and pins them*.
+//    Rooting alone is not enough: with `rb_gc_mark_movable` compaction could still move an
+//    object and leave the compiler's copy of the reference pointing at a T_MOVED slot.
+//    Native stack temporaries are already safe; CRuby scans the machine stack conservatively
+//    and pins what it finds.
+//
+// 2. Deferred re-protection. A compacting GC rewrites `gc_offsets` between
+//    [rb_zjit_mark_all_writable] and [rb_zjit_mark_all_executable]. The frames below the GC
+//    hold `&mut CodeBlock` and may keep using their own view of `current_write_page`, so
+//    making the page they are writing executable under them could make the next write fault.
+//    While ZJIT holds the lock, code pages stay writable and [with_vm_lock] re-protects them
+//    on release.
+//
+// All of the statics below are only accessed while holding the VM lock, and no reference to
+// them is held across a call that can reach the GC.
+
+/// References held by in-flight compilation. See the comment above. A set, since the
+/// compiler records the same object many times (once per instruction and type that uses it).
+static mut COMPILE_ROOTS: Option<HashSet<VALUE>> = None;
+
+/// Nesting depth of [with_vm_lock].
+static mut JIT_LOCK_DEPTH: usize = 0;
+
+/// Set when a GC asked for code to be made executable while ZJIT held the VM lock.
+static mut EXECUTABLE_OWED: bool = false;
+
+/// Keep `obj` alive and unmoved until ZJIT releases the VM lock. Call this for every object
+/// reference that compilation stores in Rust heap memory.
+pub fn pin_for_compile(obj: VALUE) {
+    if obj.special_const_p() {
+        return;
+    }
+    unsafe { (*addr_of_mut!(COMPILE_ROOTS)).get_or_insert_with(HashSet::new).insert(obj) };
+}
+
+/// [pin_for_compile] for pointers to GC-managed objects such as ISEQs and CMEs.
+pub fn pin_ptr_for_compile<T>(ptr: *const T) {
+    pin_for_compile(VALUE(ptr as usize));
+}
+
+/// [pin_for_compile] for the object a [Type] is specialized to, if any.
+pub fn pin_type_for_compile(ty: Type) {
+    if let Some(obj) = ty.gc_ref() {
+        pin_for_compile(obj);
+    }
+}
+
+/// Called by [with_vm_lock] after acquiring the VM lock.
+pub fn enter_jit_lock() {
+    unsafe { *addr_of_mut!(JIT_LOCK_DEPTH) += 1 };
+}
+
+/// Called by [with_vm_lock] before releasing the VM lock. On the outermost release, nothing
+/// from the compile is in use any more: published code is rooted through the payload.
+pub fn leave_jit_lock() {
+    unsafe {
+        let depth = addr_of_mut!(JIT_LOCK_DEPTH);
+        *depth -= 1;
+        if *depth == 0 {
+            if let Some(roots) = (*addr_of_mut!(COMPILE_ROOTS)).as_mut() {
+                roots.clear();
+            }
+            if *addr_of!(EXECUTABLE_OWED) {
+                *addr_of_mut!(EXECUTABLE_OWED) = false;
+                if ZJITState::has_instance() {
+                    ZJITState::get_code_block().mark_all_executable();
+                }
+            }
+        }
+    }
+}
+
+fn holding_jit_lock() -> bool {
+    unsafe { *addr_of!(JIT_LOCK_DEPTH) > 0 }
+}
+
+fn mark_compile_roots() {
+    let Some(roots) = (unsafe { &*addr_of!(COMPILE_ROOTS) }).as_ref() else { return };
+    for &obj in roots.iter() {
+        // rb_gc_mark() pins, unlike rb_gc_mark_movable().
+        unsafe { rb_gc_mark(obj) };
+    }
+}
 
 /// GC callback for marking GC objects in the per-ISEQ payload.
 #[unsafe(no_mangle)]
@@ -239,12 +332,20 @@ pub extern "C" fn rb_zjit_mark_all_executable() {
     if !ZJITState::has_instance() {
         return;
     }
+    // Don't re-protect pages under a compile or code patch in progress. See the top of this file.
+    if holding_jit_lock() {
+        unsafe { *addr_of_mut!(EXECUTABLE_OWED) = true };
+        return;
+    }
     ZJITState::get_code_block().mark_all_executable();
 }
 
 /// Callback for marking GC objects inside [crate::invariants::Invariants].
 #[unsafe(no_mangle)]
 pub extern "C" fn rb_zjit_root_mark() {
+    // Keep alive and pin objects held by in-flight compilation.
+    mark_compile_roots();
+
     // Mark iseq pointers in all JITFrames. JITFrames that are currently on the
     // stack are also marked via rb_execution_context_mark_ctx, but JITFrames not on
     // the stack still need their iseqs kept alive because JIT code will reuse them.
