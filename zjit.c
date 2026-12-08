@@ -313,6 +313,13 @@ rb_zjit_cached_cme(VALUE recv, VALUE mid_sym)
     return NULL;
 }
 
+// Whether Ruby::Box is enabled. When it is, user code runs in the main box, which is not the root box.
+bool
+rb_zjit_box_enabled_p(void)
+{
+    return rb_box_available();
+}
+
 /* Sets all of the required shape flags for the object including the layout type,
  * the frozen status, and the slot size. Mimics `rb_newobj`.
  */
@@ -476,6 +483,7 @@ rb_zjit_callable_method_entry_is_undefined(const rb_callable_method_entry_t *cme
 }
 
 VALUE rb_vm_get_untagged_block_handler(rb_control_frame_t *reg_cfp);
+rb_cref_t *rb_vm_get_cref(const VALUE *ep);
 bool rb_vm_once_done_value(VALUE once_storage, VALUE *result);
 
 bool
