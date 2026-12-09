@@ -2524,6 +2524,27 @@ fn test_no_compiles_after_oom_when_mem_size_is_reached() {
 }
 
 #[test]
+fn test_constant_state_changed_with_nothing_to_patch_keeps_gc_enabled() {
+    // Called once each here, so compiling them (with the GC disabled) doesn't finish the lazy sweep
+    set_call_threshold(100);
+    assert_snapshot!(inspect(r#"
+        def lazy_sweep_pending?
+          10.times do
+            100_000.times { "x" * 20 }
+            GC.start(immediate_sweep: false)
+            return true if GC.latest_gc_info(:state) == :sweeping
+          end
+          false
+        end
+
+        # Disabling the GC would finish the lazy sweep, which leaves the GC state :none
+        pending = lazy_sweep_pending?
+        Object.const_set(:HookTestConst, 1)
+        [pending, GC.latest_gc_info(:state)]
+    "#), @"[true, :sweeping]");
+}
+
+#[test]
 fn test_no_ep_escape_side_exit_restores_locals_while_oom() {
     // A regression test for stub compilation failures on OOM. At the time of writing, functions
     // patched by NoEPEscape is unsafe to enter (FrameState used without_locals() which doesn't
