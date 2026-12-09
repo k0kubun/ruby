@@ -422,6 +422,25 @@ rb_obj_shape_id(VALUE obj)
     return RBASIC_SHAPE_ID(obj);
 }
 
+// Like rb_obj_shape_id(), but no-alloc and read-only: does *not* create a
+// (writable) box-local classext for a class or module. Used in ZJIT's
+// profiler, which must not allocate.
+shape_id_t
+rb_obj_shape_id_readonly(VALUE obj)
+{
+    RUBY_ASSERT(!RB_SPECIAL_CONST_P(obj));
+    if (BUILTIN_TYPE(obj) == T_CLASS || BUILTIN_TYPE(obj) == T_MODULE) {
+        VALUE fields_obj = RCLASSEXT_FIELDS_OBJ(RCLASS_EXT_READABLE(obj));
+        shape_id_t base = ROOT_SHAPE_ID;
+        if (fields_obj) {
+            base = RBASIC_SHAPE_ID(fields_obj) & ~(SHAPE_ID_LAYOUT_MASK | SHAPE_ID_CAPACITY_MASK);
+        }
+        shape_id_t shape_id = RBASIC_SHAPE_ID(obj);
+        return rb_shape_layout(shape_id) | (shape_id & SHAPE_ID_CAPACITY_MASK) | base;
+    }
+    return RBASIC_SHAPE_ID(obj);
+}
+
 size_t
 rb_shape_depth(shape_id_t shape_id)
 {

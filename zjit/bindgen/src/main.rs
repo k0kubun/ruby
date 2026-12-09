@@ -130,7 +130,9 @@ fn main() {
         // For crashing
         .allowlist_function("rb_bug")
 
-        .allowlist_function("rb_obj_shape_id")
+        // Prefer the _readonly variant of rb_obj_shape_id; we can't allocate in the profiler.
+        .blocklist_function("rb_obj_shape_id")
+        .allowlist_function("rb_obj_shape_id_readonly")
         .allowlist_function("rb_shape_id_offset")
         .allowlist_function("rb_shape_get_iv_index")
         .allowlist_function("rb_shape_transition_add_ivar_no_warnings")
