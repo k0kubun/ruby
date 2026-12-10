@@ -6933,6 +6933,23 @@ fn test_string_ascii_only_unknown_coderange() {
     "#), @"[true, true, false, false, false, true, false]");
 }
 
+#[test]
+fn test_string_setbyte_raise_rescued_in_same_method() {
+    // rb_str_setbyte() warns for a chilled string, and this Warning.warn raises
+    eval(r#"
+        Warning[:deprecated] = true
+        def Warning.warn(msg, **) = raise(ArgumentError, "warned")
+        def test(s)
+          s.setbyte(0, 65)
+          :not_raised
+        rescue ArgumentError => e
+          e.message
+        end
+        test(+"abc")
+    "#);
+    assert_snapshot!(assert_compiles_allowing_exits(r#"test("chilled")"#), @r#""warned""#);
+}
+
 // `ascii_only?` and `valid_encoding?` will force a code range scan if necessary and the code range
 // will be stored in the object header. This test intermingles operations that would invalidate the
 // code range so we ensure we aren't reporting stale values on subsequent calls.
