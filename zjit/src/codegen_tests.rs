@@ -6950,6 +6950,33 @@ fn test_string_setbyte_raise_rescued_in_same_method() {
     assert_snapshot!(assert_compiles_allowing_exits(r#"test("chilled")"#), @r#""warned""#);
 }
 
+#[test]
+fn test_string_setbyte() {
+    eval(r#"
+        def test(s, i, v) = s.setbyte(i, v)
+        test(+"abc", 0, 65)
+    "#);
+    assert_snapshot!(assert_compiles(r#"
+        e = +"hello"
+        r = [test(e, 0, 72), test(e, -1, 0x21), test(e, 1, 0xe9), test(e, 2, 300)]
+        h = "a" * 1000
+        h.ascii_only?
+        r << [test(h, 3, 66), test(h, 999, 67), h.ascii_only?, h[0, 5], h[-1]]
+        r << [test(h, 4, 0xff), h.valid_encoding?, h.ascii_only?, h.getbyte(4)]
+        big = "b" * 2000
+        shared = big[10..] # shares the buffer of big up to its end
+        r << [test(shared, 0, 88), big[10], shared[0]]
+        u = "\u00e9" * 1000
+        u.valid_encoding?
+        r << [test(u, 0, 65), u.valid_encoding?]
+        r << [e, e.valid_encoding?, e.ascii_only?]
+        b = ("z" * 1000).force_encoding(Encoding::BINARY) # unknown coderange
+        r << [test(b, 5, 0xfe), test(b, 6, 0x41), b.getbyte(5), b[6], b.valid_encoding?, b.ascii_only?]
+        w = ("w" * 1000).force_encoding(Encoding::UTF_8) # unknown coderange
+        r << [test(w, 0, 0xff), w.valid_encoding?, w.ascii_only?]
+    "#), @r#"[72, 33, 233, 300, [66, 67, true, "aaaBa", "C"], [255, false, false, 255], [88, "b", "X"], [65, false], ["H\xE9,l!", false, false], [254, 65, 254, "A", true, false], [255, false, false]]"#);
+}
+
 // `ascii_only?` and `valid_encoding?` will force a code range scan if necessary and the code range
 // will be stored in the object header. This test intermingles operations that would invalidate the
 // code range so we ensure we aren't reporting stale values on subsequent calls.

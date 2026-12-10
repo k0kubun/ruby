@@ -4861,11 +4861,81 @@ fn gen_string_byteslice(asm: &mut Assembler, string: Opnd, beg: Opnd, len: Opnd,
     asm_ccall!(asm, rb_str_byte_substr, string, beg, len)
 }
 
+/// Compile String#setbyte with a non-negative in-bounds `index` (CInt64) and a Fixnum `value`.
 fn gen_string_setbyte_fixnum(jit: &mut JITState, asm: &mut Assembler, function: &Function, string: Opnd, index: Opnd, value: Opnd, state: &FrameState) -> Opnd {
+    // STR_DEPENDANT_MASK in string.c (FL_FREEZE | STR_TMPLOCK | STR_CHILLED | STR_SHARED |
+    // STR_NOFREE): the string must be made independent or is not modifiable.
+    const STR_DEPENDANT_MASK: u64 = (RUBY_FL_FREEZE | RUBY_FL_USER7 | RUBY_FL_USER2 | RUBY_FL_USER0 | RUBY_FL_USER18) as u64;
+
+    let hir_block_id = asm.current_block().hir_block_id;
+    let rpo_idx = asm.current_block().rpo_index;
+    let embed_block = asm.new_block(hir_block_id, false, rpo_idx);
+    let heap_block = asm.new_block(hir_block_id, false, rpo_idx);
+    let heap_store_block = asm.new_block(hir_block_id, false, rpo_idx);
+    let slow_block = asm.new_block(hir_block_id, false, rpo_idx);
+    let result_block = asm.new_block(hir_block_id, false, rpo_idx);
+    let edge = |target| Target::Block(Box::new(lir::BranchEdge { target, args: vec![] }));
+
+    // In JIT code, store into an independent string that is embedded, has an unknown coderange, or is
+    // 7-bit and gets an ASCII byte. Call rb_str_setbyte() for anything else.
+    asm_comment!(asm, "String#setbyte");
+    let string = asm.load_mem(string);
+    let index = asm.load_mem(index);
+    let byte = asm.rshift(value, Opnd::UImm(1)); // Untag; the low 8 bits are the byte to store
+    let flags = asm.load(Opnd::mem(VALUE_BITS, string, RUBY_OFFSET_RBASIC_FLAGS));
+    asm.test(flags, Opnd::UImm(STR_DEPENDANT_MASK));
+    asm.jnz(jit, edge(slow_block));
+    asm.test(flags, Opnd::UImm(RSTRING_NOEMBED as u64));
+    asm.jnz(jit, edge(heap_block));
+    asm.jmp(edge(embed_block));
+
+    asm.set_current_block(embed_block);
+    let label = jit.get_label(asm, embed_block, hir_block_id);
+    asm.write_label(label);
+    // Clear the coderange. This stores back the shape ID in the upper bits of the flags as is.
+    let new_flags = asm.and(flags, Opnd::Imm(!(RUBY_ENC_CODERANGE_MASK as i64)));
+    asm.store(Opnd::mem(VALUE_BITS, string, RUBY_OFFSET_RBASIC_FLAGS), new_flags);
+    let ptr = asm.add(string, index);
+    asm.store(Opnd::mem(8, ptr, RUBY_OFFSET_RSTRING_AS_ARY), byte.with_num_bits(8));
+    asm.jmp(edge(result_block));
+
+    asm.set_current_block(heap_block);
+    let label = jit.get_label(asm, heap_block, hir_block_id);
+    asm.write_label(label);
+    // An unknown coderange stays unknown, so the byte can be stored as is. A 7-bit string stays
+    // 7-bit with an ASCII byte. Other cases have to compute or clear the coderange.
+    let coderange = asm.and(flags, Opnd::UImm(RUBY_ENC_CODERANGE_MASK as u64));
+    asm.test(coderange, coderange);
+    asm.jz(jit, edge(heap_store_block));
+    asm.cmp(coderange, Opnd::UImm(RUBY_ENC_CODERANGE_7BIT as u64));
+    asm.jne(jit, edge(slow_block));
+    asm.test(byte, Opnd::UImm(0x80));
+    asm.jnz(jit, edge(slow_block));
+    asm.jmp(edge(heap_store_block));
+
+    asm.set_current_block(heap_store_block);
+    let label = jit.get_label(asm, heap_store_block, hir_block_id);
+    asm.write_label(label);
+    let heap_ptr = asm.load(Opnd::mem(VALUE_BITS, string, RUBY_OFFSET_RSTRING_AS_HEAP_PTR));
+    let ptr = asm.add(heap_ptr, index);
+    asm.store(Opnd::mem(8, ptr, 0), byte.with_num_bits(8));
+    asm.jmp(edge(result_block));
+
+    asm.set_current_block(slow_block);
+    let label = jit.get_label(asm, slow_block, hir_block_id);
+    asm.write_label(label);
     // Types and the index range are guarded in HIR, but rb_str_setbyte() still raises for a locked
     // string and warns (which may call Warning.warn) for a chilled one
     gen_prepare_non_leaf_call(jit, asm, function, state);
-    asm_ccall!(asm, rb_str_setbyte, string, index, value)
+    let boxed_index = asm.lshift(index, Opnd::UImm(1));
+    let boxed_index = asm.or(boxed_index, Opnd::UImm(1));
+    asm_ccall!(asm, rb_str_setbyte, string, boxed_index, value);
+    asm.jmp(edge(result_block));
+
+    asm.set_current_block(result_block);
+    let label = jit.get_label(asm, result_block, hir_block_id);
+    asm.write_label(label);
+    value
 }
 
 fn gen_string_append(jit: &mut JITState, asm: &mut Assembler, function: &Function, string: Opnd, val: Opnd, state: &FrameState) -> Opnd {
