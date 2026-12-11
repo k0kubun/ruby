@@ -1995,6 +1995,10 @@ fn gen_push_inline_frame(
     let stack_size = state.stack().len() - num_args.to_usize() - usize::from(captured.is_none());
     gen_write_jit_frame(asm, state);
     gen_save_sp(asm, stack_size);
+    if captured.is_none() {
+        // Write the receiver like the interpreter, so that the GC doesn't mark a stale value there
+        asm.store(Opnd::mem(64, SP, stack_size as i32 * SIZEOF_VALUE_I32), recv);
+    }
 
     let block_handler = block.map(|bh| gen_block_handler_opnd(asm, bh));
 
@@ -2136,6 +2140,8 @@ fn gen_send_iseq_direct(
     let stack_map = build_stack_map(jit, function, &state.with_stack_size(stack_size));
     let jit_frame = gen_write_jit_frame(asm, state);
     gen_save_sp(asm, stack_size);
+    // Write the receiver like the interpreter, so that the GC doesn't mark a stale value there
+    asm.store(Opnd::mem(64, SP, stack_size as i32 * SIZEOF_VALUE_I32), recv);
 
     asm.stack_map(stack_map, jit_frame, state.depth);
 
@@ -4219,6 +4225,15 @@ fn gen_push_frame(asm: &mut Assembler, argc: usize, state: &FrameState, frame: C
         0
     };
     let ep_offset = state.stack().len() as i32 + local_size - argc as i32 + VM_ENV_DATA_SIZE as i32 - 1;
+    // Fill locals other than arguments with nil like vm_push_frame(), so that the GC doesn't mark
+    // stale values in them. Arguments are written by the callee when it needs them in memory.
+    if local_size > argc as i32 {
+        asm_comment!(asm, "initialize non-argument locals to nil");
+        let locals_offset = ep_offset - (VM_ENV_DATA_SIZE as i32 - 1) - local_size;
+        for local_idx in argc as i32..local_size {
+            asm.store(Opnd::mem(64, SP, (locals_offset + local_idx) * SIZEOF_VALUE_I32), Qnil.into());
+        }
+    }
     // ep[-2]: CME
     asm.store(Opnd::mem(64, SP, (ep_offset - 2) * SIZEOF_VALUE_I32), VALUE::from(frame.cme).into());
     // ep[-1]: specval
@@ -4461,8 +4476,6 @@ c_callable! {
             let argc = iseq_call.argc;
             let num_opts_filled = iseq_call.jit_entry_idx;
 
-            // JIT-to-JIT calls don't eagerly fill nils to non-parameter locals.
-            // If we side-exit from function_stub_hit (before JIT code runs), we need to set them here.
             fn prepare_for_exit(iseq: IseqPtr, cfp: CfpPtr, sp: *mut VALUE, argc: u16, num_opts_filled: u16, compile_error: Option<&CompileError>) {
                 unsafe {
                     // Caller frames are materialized by the materialize_exit trampoline before unwinding native frames.
@@ -4476,8 +4489,6 @@ c_callable! {
                     let params_size = params.size.to_usize();
                     let frame_base = sp.offset(-local_size_and_idx_to_bp_offset(local_size, 0) as isize);
                     let locals = slice::from_raw_parts_mut(frame_base, local_size);
-                    // Fill nils to uninitialized (non-parameter) locals
-                    locals.get_mut(params_size..).unwrap_or_default().fill(Qnil);
 
                     // SendDirect packs args without gaps for unfilled optionals.
                     // When we exit to the interpreter, we need to shift args right

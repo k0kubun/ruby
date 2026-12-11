@@ -632,6 +632,53 @@ fn test_nonparam_local_nil_in_jit_call() {
 }
 
 #[test]
+fn test_gc_does_not_mark_stale_locals_in_jit_call() {
+    assert_snapshot!(inspect(r#"
+        def leak
+          a = Object.new
+          $map[:a] = a
+          [1].each { a }
+          nil
+        end
+
+        def alive_after_gc = (GC.start; $map.key?(:a))
+
+        def callee
+          r = alive_after_gc
+          x = r
+          x
+        end
+
+        def test = (leak; callee)
+
+        $map = ObjectSpace::WeakMap.new
+        [test, test, test]
+    "#), @"[false, false, false]");
+}
+
+#[test]
+fn test_gc_does_not_mark_stale_receiver_slot_in_jit_call() {
+    assert_snapshot!(inspect(r#"
+        def leak
+          a1 = a2 = a3 = nil
+          a = Object.new
+          $map[:a] = a
+          [1].each { a }
+          [a1, a2, a3]
+        end
+
+        def alive_after_gc = (GC.start; $map.key?(:a))
+
+        def callee = alive_after_gc
+
+        def test = (leak; callee)
+
+        $map = ObjectSpace::WeakMap.new
+        [test, test, test]
+    "#), @"[false, false, false]");
+}
+
+#[test]
 fn test_kwargs_with_exit_and_local_invalidation() {
     assert_snapshot!(inspect(r#"
         def a(b:, c:)
