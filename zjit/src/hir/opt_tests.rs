@@ -31800,4 +31800,20 @@ mod hir_opt_tests {
         assert!(hir.contains("rb_zjit_str_start_with"), "{hir}");
         assert!(hir.contains("ArrayShift"), "{hir}");
     }
+
+    #[test]
+    fn test_specialize_megamorphic_send_top_types() {
+        set_call_threshold(12);
+        eval(r#"
+            def test(x) = x.to_s
+            9.times { |i|
+              c = Class.new { define_method(:to_s) { "c#{i}" } }
+              test(c.new)
+            }
+            2.times { test(1) }
+        "#);
+        let hir = hir_string("test");
+        assert!(hir.contains("CondBranchHasType"), "{hir}");
+        assert!(hir.contains("Send: polymorphic fallback"), "{hir}");
+    }
 }
