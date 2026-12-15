@@ -1347,12 +1347,9 @@ fn gen_setivar(jit: &mut JITState, asm: &mut Assembler, function: &Function, rec
     gen_trace_fallback(asm, "setivar");
     // Setting an ivar can raise FrozenError, so we need proper frame state for exception handling.
     gen_prepare_non_leaf_call(jit, asm, function, state);
-    if ic.is_null() {
-        asm_ccall!(asm, rb_ivar_set, recv, id.0.into(), val);
-    } else {
-        let iseq = Opnd::Value(state.iseq.into());
-        asm_ccall!(asm, rb_vm_setinstancevariable, iseq, recv, id.0.into(), val, Opnd::const_ptr(ic));
-    }
+    let ic = if ic.is_null() { new_ivar_cache() } else { ic };
+    let iseq = Opnd::Value(state.iseq.into());
+    asm_ccall!(asm, rb_vm_setinstancevariable, iseq, recv, id.0.into(), val, Opnd::const_ptr(ic));
 }
 
 fn gen_getclassvar(jit: &mut JITState, asm: &mut Assembler, function: &Function, id: ID, ic: *const iseq_inline_cvar_cache_entry, state: &FrameState) -> Opnd {
