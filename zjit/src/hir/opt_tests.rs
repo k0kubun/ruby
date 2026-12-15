@@ -16114,6 +16114,81 @@ mod hir_opt_tests {
     }
 
     #[test]
+    fn test_send_polymorphic_method_entry_check() {
+        set_call_threshold(4);
+        eval("
+            class Base
+              def foo(x) = x + 1
+            end
+            class S0 < Base; end
+            class S1 < Base; end
+            def test(o) = o.foo(1)
+            test(S0.new); test(S1.new); test(S0.new); test(S1.new)
+        ");
+        assert_snapshot!(hir_string("test"), @"
+        fn test@<compiled>:7:
+        bb1():
+          EntryPoint interpreter
+          v1:BasicObject = LoadSelf
+          v2:CPtr = LoadSP
+          v3:BasicObject = LoadField v2, :o@0x1000
+          Jump bb3(v1, v3)
+        bb2():
+          EntryPoint JIT(0)
+          v6:BasicObject = LoadArg :self@0
+          v7:BasicObject = LoadArg :o@1
+          Jump bb3(v6, v7)
+        bb3(v9:BasicObject, v10:BasicObject):
+          v15:Fixnum[1] = Const Value(1)
+          CondBranchHasType v10, ObjectSubclass[class_exact:S0], bb6(), bb7()
+        bb6():
+          v27:ObjectSubclass[class_exact:S0] = RefineType v10, ObjectSubclass[class_exact:S0]
+          PatchPoint NoSingletonClass(S0@0x1008)
+          PatchPoint MethodRedefined(S0@0x1008, foo@0x1010, cme:0x1018)
+          PushInlineFrame :foo, v27 (0x1040), num_args=1
+          v49:Fixnum[1] = Const Value(1)
+          PatchPoint MethodRedefined(Integer@0x1060, +@0x1068, cme:0x1070)
+          v115:Fixnum[2] = Const Value(2)
+          PopInlineFrame
+          Jump bb4(v115)
+        bb7():
+          CondBranchHasType v10, ObjectSubclass[class_exact:S1], bb8(), bb5()
+        bb8():
+          v34:ObjectSubclass[class_exact:S1] = RefineType v10, ObjectSubclass[class_exact:S1]
+          PatchPoint NoSingletonClass(S1@0x1098)
+          PatchPoint MethodRedefined(S1@0x1098, foo@0x1010, cme:0x1018)
+          PushInlineFrame :foo, v34 (0x1040), num_args=1
+          v67:Fixnum[1] = Const Value(1)
+          PatchPoint MethodRedefined(Integer@0x1060, +@0x1068, cme:0x1070)
+          v116:Fixnum[2] = Const Value(2)
+          PopInlineFrame
+          Jump bb4(v116)
+        bb5():
+          PatchPoint MethodRedefined(S0@0x1008, foo@0x1010, cme:0x1018)
+          v87:StaticSymbol[:foo] = Const Value(VALUE(0x10a0))
+          v88:RubyValue = CCall v10, :rb_zjit_cached_cme@0x10a8, v87
+          v89:CallableMethodEntry[VALUE(0x1018)] = Const Value(VALUE(0x1018))
+          v90:CBool = IsBitEqual v88, v89
+          CondBranch v90, bb13(), bb14()
+        bb13():
+          PushInlineFrame :foo, v10 (0x1040), num_args=1
+          v104:Fixnum[1] = Const Value(1)
+          PatchPoint MethodRedefined(Integer@0x1060, +@0x1068, cme:0x1070)
+          v121:Fixnum[2] = Const Value(2)
+          PopInlineFrame
+          Jump bb15(v121)
+        bb14():
+          v94:BasicObject = Send v10, :foo, v15 # SendFallbackReason: Send: receiver class doesn't call the profiled method
+          Jump bb15(v94)
+        bb15(v96:BasicObject):
+          Jump bb4(v96)
+        bb4(v25:BasicObject):
+          PatchPoint NoEPEscape(test)
+          CheckInterrupts
+          Return v25
+        ");
+    }
+
     fn test_array_reverse_is_elidable() {
         eval(r#"
             def test
@@ -22150,8 +22225,41 @@ mod hir_opt_tests {
           PopInlineFrame
           Jump bb4(v74)
         bb5():
-          v40:BasicObject = Send v12, :!=, v13 # SendFallbackReason: Send: polymorphic fallback
-          Jump bb4(v40)
+          PatchPoint MethodRedefined(String@0x1008, !=@0x1010, cme:0x1018)
+          v92:StaticSymbol[:!=] = Const Value(VALUE(0x10d0))
+          v93:RubyValue = CCall v12, :rb_zjit_cached_cme@0x10d8, v92
+          v94:CallableMethodEntry[VALUE(0x1018)] = Const Value(VALUE(0x1018))
+          v95:CBool = IsBitEqual v93, v94
+          CondBranch v95, bb15(), bb16()
+        bb15():
+          PushInlineFrame :!=, v12 (0x1040), num_args=1
+          CondBranchHasType v12, StringExact, bb22(), bb23()
+        bb22():
+          v125:StringExact = RefineType v12, StringExact
+          PatchPoint NoSingletonClass(String@0x1008)
+          PatchPoint MethodRedefined(String@0x1008, ==@0x1060, cme:0x1068)
+          v130:BasicObject = CCallWithFrame v125, :String#==@0x1090, v13
+          Jump bb20(v130)
+        bb23():
+          CondBranchHasType v12, Fixnum, bb25(), bb21()
+        bb25():
+          v133:Fixnum = RefineType v12, Fixnum
+          PatchPoint MethodRedefined(Integer@0x1098, ==@0x1060, cme:0x10a0)
+          v137:BasicObject = CCallWithFrame v133, :Integer#==@0x10c8, v13
+          Jump bb20(v137)
+        bb21():
+          v139:BasicObject = Send v12, :==, v13 # SendFallbackReason: Send: polymorphic fallback
+          Jump bb20(v139)
+        bb20(v123:BasicObject):
+          v113:BoolExact = BoolNegate v123
+          PatchPoint NoEPEscape(!=)
+          PopInlineFrame
+          Jump bb17(v113)
+        bb16():
+          v99:BasicObject = Send v12, :!=, v13 # SendFallbackReason: Send: receiver class doesn't call the profiled method
+          Jump bb17(v99)
+        bb17(v101:BasicObject):
+          Jump bb4(v101)
         bb4(v26:BasicObject):
           CheckInterrupts
           Return v26
@@ -22226,10 +22334,10 @@ mod hir_opt_tests {
           PatchPoint MethodRedefined(NilClass@0x1010, !=@0x1018, cme:0x1020)
           PushInlineFrame :!=, v26 (0x1048), num_args=1
           PatchPoint MethodRedefined(NilClass@0x1010, ==@0x1068, cme:0x1070)
-          v91:TrueClass = Const Value(true)
+          v123:TrueClass = Const Value(true)
           PatchPoint NoEPEscape(!=)
           PopInlineFrame
-          Jump bb4(v91)
+          Jump bb4(v123)
         bb7():
           CondBranchHasType v10, StaticSymbol, bb8(), bb5()
         bb8():
@@ -22244,8 +22352,40 @@ mod hir_opt_tests {
           PopInlineFrame
           Jump bb4(v71)
         bb5():
-          v37:BasicObject = Send v10, :!=, v15 # SendFallbackReason: Send: polymorphic fallback
-          Jump bb4(v37)
+          PatchPoint MethodRedefined(NilClass@0x1010, !=@0x1018, cme:0x1020)
+          v90:StaticSymbol[:!=] = Const Value(VALUE(0x10c8))
+          v91:RubyValue = CCall v10, :rb_zjit_cached_cme@0x10d0, v90
+          v92:CallableMethodEntry[VALUE(0x1020)] = Const Value(VALUE(0x1020))
+          v93:CBool = IsBitEqual v91, v92
+          CondBranch v93, bb13(), bb14()
+        bb13():
+          PushInlineFrame :!=, v10 (0x1048), num_args=1
+          CondBranchHasType v10, NilClass, bb20(), bb21()
+        bb20():
+          PatchPoint MethodRedefined(NilClass@0x1010, ==@0x1068, cme:0x1070)
+          v144:FalseClass = Const Value(false)
+          Jump bb18(v144)
+        bb21():
+          CondBranchHasType v10, StaticSymbol, bb22(), bb19()
+        bb22():
+          v134:StaticSymbol = RefineType v10, StaticSymbol
+          PatchPoint MethodRedefined(Symbol@0x1098, ==@0x1068, cme:0x10a0)
+          v138:CBool = IsBitEqual v134, v15
+          v139:BoolExact = BoxBool v138
+          Jump bb18(v139)
+        bb19():
+          v141:BasicObject = Send v10, :==, v15 # SendFallbackReason: Send: polymorphic fallback
+          Jump bb18(v141)
+        bb18(v124:BasicObject):
+          v111:BoolExact = BoolNegate v124
+          PatchPoint NoEPEscape(!=)
+          PopInlineFrame
+          Jump bb15(v111)
+        bb14():
+          v97:BasicObject = Send v10, :!=, v15 # SendFallbackReason: Send: receiver class doesn't call the profiled method
+          Jump bb15(v97)
+        bb15(v99:BasicObject):
+          Jump bb4(v99)
         bb4(v24:BasicObject):
           CheckInterrupts
           Return v24
@@ -30490,9 +30630,9 @@ mod hir_opt_tests {
           PatchPoint NoSingletonClass(C@0x1008)
           PatchPoint MethodRedefined(C@0x1008, foo@0x1010, cme:0x1018)
           PushInlineFrame :foo, v25 (0x1040), num_args=0, block=0x1060
-          v103:NilClass = Const Value(nil)
+          v114:NilClass = Const Value(nil)
           PopInlineFrame
-          Jump bb4(v103)
+          Jump bb4(v114)
         bb7():
           CondBranchHasType v10, ObjectSubclass[class_exact:A], bb8(), bb9()
         bb8():
@@ -30500,9 +30640,9 @@ mod hir_opt_tests {
           PatchPoint NoSingletonClass(A@0x1080)
           PatchPoint MethodRedefined(A@0x1080, foo@0x1010, cme:0x1018)
           PushInlineFrame :foo, v32 (0x1040), num_args=0, block=0x1060
-          v117:NilClass = Const Value(nil)
+          v128:NilClass = Const Value(nil)
           PopInlineFrame
-          Jump bb4(v117)
+          Jump bb4(v128)
         bb9():
           CondBranchHasType v10, ObjectSubclass[class_exact:B], bb10(), bb5()
         bb10():
@@ -30510,12 +30650,26 @@ mod hir_opt_tests {
           PatchPoint NoSingletonClass(B@0x1088)
           PatchPoint MethodRedefined(B@0x1088, foo@0x1010, cme:0x1018)
           PushInlineFrame :foo, v39 (0x1040), num_args=0, block=0x1060
-          v131:NilClass = Const Value(nil)
+          v142:NilClass = Const Value(nil)
           PopInlineFrame
-          Jump bb4(v131)
+          Jump bb4(v142)
         bb5():
-          v45:BasicObject = Send v10, 0x1060, :foo # SendFallbackReason: Send: polymorphic fallback
-          Jump bb4(v45)
+          PatchPoint MethodRedefined(C@0x1008, foo@0x1010, cme:0x1018)
+          v99:StaticSymbol[:foo] = Const Value(VALUE(0x1090))
+          v100:RubyValue = CCall v10, :rb_zjit_cached_cme@0x1098, v99
+          v101:CallableMethodEntry[VALUE(0x1018)] = Const Value(VALUE(0x1018))
+          v102:CBool = IsBitEqual v100, v101
+          CondBranch v102, bb17(), bb18()
+        bb17():
+          PushInlineFrame :foo, v10 (0x1040), num_args=0, block=0x1060
+          v173:NilClass = Const Value(nil)
+          PopInlineFrame
+          Jump bb19(v173)
+        bb18():
+          v106:BasicObject = Send v10, 0x1060, :foo # SendFallbackReason: Send: receiver class doesn't call the profiled method
+          Jump bb19(v106)
+        bb19(v108:BasicObject):
+          Jump bb4(v108)
         bb4(v23:BasicObject):
           PatchPoint NoEPEscape(test)
           CheckInterrupts
@@ -30565,13 +30719,13 @@ mod hir_opt_tests {
           v58:CInt64 = LoadField v57, :VM_ENV_DATA_INDEX_SPECVAL@0x1080
           v59:CInt64[-4] = Const CInt64(-4)
           v60:CInt64 = IntAnd v58, v59
-          v115:BasicObject = LoadField v60, :captured_self@0x1081
-          PushInlineFrame <block>, v115 (0x1060), captured=v60, num_args=0
-          v108:Fixnum[0] = Const Value(0)
-          SetLocal :obj, l1, EP@3, v108
+          v126:BasicObject = LoadField v60, :captured_self@0x1081
+          PushInlineFrame <block>, v126 (0x1060), captured=v60, num_args=0
+          v119:Fixnum[0] = Const Value(0)
+          SetLocal :obj, l1, EP@3, v119
           PopInlineFrame
           PopInlineFrame
-          Jump bb4(v108)
+          Jump bb4(v119)
         bb7():
           CondBranchHasType v10, ObjectSubclass[class_exact:A], bb8(), bb9()
         bb8():
@@ -30583,13 +30737,13 @@ mod hir_opt_tests {
           v75:CInt64 = LoadField v74, :VM_ENV_DATA_INDEX_SPECVAL@0x1080
           v76:CInt64[-4] = Const CInt64(-4)
           v77:CInt64 = IntAnd v75, v76
-          v132:BasicObject = LoadField v77, :captured_self@0x1081
-          PushInlineFrame <block>, v132 (0x1060), captured=v77, num_args=0
-          v125:Fixnum[0] = Const Value(0)
-          SetLocal :obj, l1, EP@3, v125
+          v143:BasicObject = LoadField v77, :captured_self@0x1081
+          PushInlineFrame <block>, v143 (0x1060), captured=v77, num_args=0
+          v136:Fixnum[0] = Const Value(0)
+          SetLocal :obj, l1, EP@3, v136
           PopInlineFrame
           PopInlineFrame
-          Jump bb4(v125)
+          Jump bb4(v136)
         bb9():
           CondBranchHasType v10, ObjectSubclass[class_exact:B], bb10(), bb5()
         bb10():
@@ -30601,16 +30755,38 @@ mod hir_opt_tests {
           v92:CInt64 = LoadField v91, :VM_ENV_DATA_INDEX_SPECVAL@0x1080
           v93:CInt64[-4] = Const CInt64(-4)
           v94:CInt64 = IntAnd v92, v93
-          v149:BasicObject = LoadField v94, :captured_self@0x1081
-          PushInlineFrame <block>, v149 (0x1060), captured=v94, num_args=0
-          v142:Fixnum[0] = Const Value(0)
-          SetLocal :obj, l1, EP@3, v142
+          v160:BasicObject = LoadField v94, :captured_self@0x1081
+          PushInlineFrame <block>, v160 (0x1060), captured=v94, num_args=0
+          v153:Fixnum[0] = Const Value(0)
+          SetLocal :obj, l1, EP@3, v153
           PopInlineFrame
           PopInlineFrame
-          Jump bb4(v142)
+          Jump bb4(v153)
         bb5():
-          v50:BasicObject = Send v10, 0x1060, :foo # SendFallbackReason: Send: polymorphic fallback
-          Jump bb4(v50)
+          PatchPoint MethodRedefined(C@0x1008, foo@0x1010, cme:0x1018)
+          v104:StaticSymbol[:foo] = Const Value(VALUE(0x1098))
+          v105:RubyValue = CCall v10, :rb_zjit_cached_cme@0x10a0, v104
+          v106:CallableMethodEntry[VALUE(0x1018)] = Const Value(VALUE(0x1018))
+          v107:CBool = IsBitEqual v105, v106
+          CondBranch v107, bb17(), bb18()
+        bb17():
+          PushInlineFrame :foo, v10 (0x1040), num_args=0, block=0x1060
+          v170:CPtr = GetEP 0
+          v171:CInt64 = LoadField v170, :VM_ENV_DATA_INDEX_SPECVAL@0x1080
+          v172:CInt64[-4] = Const CInt64(-4)
+          v173:CInt64 = IntAnd v171, v172
+          v194:BasicObject = LoadField v173, :captured_self@0x1081
+          PushInlineFrame <block>, v194 (0x1060), captured=v173, num_args=0
+          v187:Fixnum[0] = Const Value(0)
+          SetLocal :obj, l1, EP@3, v187
+          PopInlineFrame
+          PopInlineFrame
+          Jump bb19(v187)
+        bb18():
+          v111:BasicObject = Send v10, 0x1060, :foo # SendFallbackReason: Send: receiver class doesn't call the profiled method
+          Jump bb19(v111)
+        bb19(v113:BasicObject):
+          Jump bb4(v113)
         bb4(v28:BasicObject):
           v19:CPtr = LoadSP
           v20:BasicObject = LoadField v19, :obj@0x1000
