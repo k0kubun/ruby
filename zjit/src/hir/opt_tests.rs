@@ -12814,10 +12814,31 @@ mod hir_opt_tests {
           v33:CShape[0x1041] = Const CShape(0x1041)
           v34:CBool = IsBitEqual v32, v33
           CondBranch v34, bb4(), bb5()
+        bb5():
+          v38:CInt64 = LoadField v30, :shape_id@0x1040
+          v39:CInt64[2349334527] = Const CInt64(2349334527)
+          v40:CInt64 = IntAnd v38, v39
+          v41:CInt64[7] = Const CInt64(7)
+          v42:CBool = IsBitEqual v40, v41
+          CondBranch v42, bb7(), bb10()
+        bb7():
+          v44:CInt64[1610612736] = Const CInt64(1610612736)
+          v45:CInt64 = IntAnd v38, v44
+          v46:CInt64[0] = Const CInt64(0)
+          v47:CBool = IsBitEqual v45, v46
+          CondBranch v47, bb4(), bb8()
         bb4():
           StoreField v30, :@foo@0x1042, v17
           Jump bb6()
-        bb5():
+        bb8():
+          v49:CInt64[1073741824] = Const CInt64(1073741824)
+          v50:CBool = IsBitEqual v45, v49
+          CondBranch v50, bb9(), bb10()
+        bb9():
+          v52:IMemo = LoadField v30, :as_heap@0x1042
+          StoreField v52, :@foo@0x1042, v17
+          Jump bb6()
+        bb10():
           SetIvar v30, :@foo, v17
           Jump bb6()
         bb6():

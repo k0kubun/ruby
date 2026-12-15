@@ -2760,6 +2760,30 @@ fn test_send_static_symbol_to_cold_method() {
 }
 
 #[test]
+fn test_attr_writer_existing_ivar_in_other_storage() {
+    eval(r#"
+        class C
+          attr_accessor :a
+          def initialize = (12.times { |i| instance_variable_set(:"@v#{i}", i) }; @a = 0)
+        end
+        def set(obj, v) = (obj.a = v)
+        extended = C.new
+        embedded = C.new
+        grown = C.new
+        10.times { |i| grown.instance_variable_set(:"@w#{i}", i) }
+        larger = C.new
+        with_id = C.new
+        with_id.object_id
+        complex = C.new
+        2000.times { |i| complex.instance_variable_set(:"@c#{i}", i) }
+        3.times { set(embedded, 0) }
+        $objs = [embedded, extended, larger, with_id, complex]
+        def test(v) = $objs.map { |obj| set(obj, v); obj.a }
+    "#);
+    assert_snapshot!(inspect("[test(3), test(4), (set(C.new.freeze, 5) rescue $!.class)]"), @"[[3, 3, 3, 3, 3], [4, 4, 4, 4, 4], FrozenError]");
+}
+
+#[test]
 fn test_send_with_local_written_by_blockiseq() {
     assert_snapshot!(inspect("
         def test

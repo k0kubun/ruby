@@ -7214,11 +7214,13 @@ impl Function {
         Ok(SetIvarSpec { profiled_type, ivar_index, next_shape })
     }
 
-    fn emit_optimized_setivar(&mut self, block: BlockId, self_val: InsnId, id: ID, val: InsnId, spec: SetIvarSpec) {
-        let offset = ROBJECT_OFFSET_AS_ARY + (SIZEOF_VALUE * spec.ivar_index.to_usize()) as i32;
+    /// Store `val` to the ivar at `ivar_index` of a T_OBJECT whose shape has `layout`, with a write barrier.
+    /// Return the object that holds the ivars, and whether it's `self_val` itself (embedded).
+    fn emit_ivar_store(&mut self, block: BlockId, self_val: InsnId, layout: ShapeLayout, ivar_index: attr_index_t, id: ID, val: InsnId) -> (InsnId, bool) {
+        let offset = ROBJECT_OFFSET_AS_ARY + i32::try_from(SIZEOF_VALUE * ivar_index.to_usize()).unwrap();
 
         // See ROBJECT_FIELDS() from include/ruby/internal/core/robject.h
-        let (ivar_storage, embedded) = match spec.profiled_type.shape().layout() {
+        let (ivar_storage, embedded) = match layout {
             ShapeLayout::RObject => { // AKA embedded
                 (self_val, true)
             },
@@ -7233,6 +7235,11 @@ impl Function {
 
         self.push_insn(block, Insn::StoreField { recv: ivar_storage, id: id.into(), offset, val, num_bits: types::BasicObject.num_bits() });
         self.write_barrier(block, ivar_storage, val);
+        (ivar_storage, embedded)
+    }
+
+    fn emit_optimized_setivar(&mut self, block: BlockId, self_val: InsnId, id: ID, val: InsnId, spec: SetIvarSpec) {
+        let (ivar_storage, embedded) = self.emit_ivar_store(block, self_val, spec.profiled_type.shape().layout(), spec.ivar_index, id, val);
         if spec.next_shape != spec.profiled_type.shape() {
             // Write the new shape ID
             let shape_id = self.push_insn(block, Insn::Const { val: Const::CShape(spec.next_shape) });
@@ -7248,8 +7255,8 @@ impl Function {
         }
     }
 
-    /// Set an ivar of an attr_writer's receiver inline when it has the profiled shape. A receiver of another
-    /// shape, e.g. one that already went through the shape transition, takes the generic SetIvar instead.
+    /// Set an ivar of an attr_writer's receiver inline when it has the profiled shape, or only its storage
+    /// differs for an existing ivar. A receiver of another shape takes the generic SetIvar instead.
     fn try_emit_optimized_setivar(&mut self, block: &mut BlockId, self_val: InsnId, id: ID, val: InsnId, profiled_type: ProfiledType, state: InsnId) -> Result<(), Counter> {
         if self.policy.no_side_exits {
             // On the final version, don't add a heap guard without a fallback.
@@ -7269,8 +7276,60 @@ impl Function {
             if_true: BranchEdge { target: fast_block, args: vec![] },
             if_false: BranchEdge { target: generic_block, args: vec![] },
         });
+        let existing_ivar = spec.next_shape == profiled_type.shape();
+        let ivar_index = spec.ivar_index;
         self.emit_optimized_setivar(fast_block, self_val, id, val, spec);
         self.push_insn(fast_block, Insn::Jump(BranchEdge { target: join_block, args: vec![] }));
+
+        // Like rb_setivar_cache_revalidate(), an existing ivar keeps its index in shapes that differ only in
+        // capacity, layout, or object_id, so store it where the receiver's layout keeps ivars.
+        let mut generic_block = generic_block;
+        if existing_ivar {
+            let profiled_shape = profiled_type.shape();
+            let write_mask: u32 = !(SHAPE_ID_CAPACITY_MASK | SHAPE_ID_FL_HAS_OBJECT_ID | SHAPE_ID_LAYOUT_MASK);
+            // Load the shape again as an integer to mask it
+            let shape_offset = unsafe { rb_shape_id_offset() };
+            let shape_bits = self.push_insn(generic_block, Insn::LoadField { recv: self_val, id: FieldName::shape_id, offset: shape_offset, return_type: types::CInt64, num_bits: types::CShape.num_bits() });
+            let write_mask_opnd = self.push_insn(generic_block, Insn::Const { val: Const::CInt64(i64::from(write_mask)) });
+            let masked_shape = self.push_insn(generic_block, Insn::IntAnd { left: shape_bits, right: write_mask_opnd });
+            let expected_masked = self.push_insn(generic_block, Insn::Const { val: Const::CInt64(i64::from(profiled_shape.0 & write_mask)) });
+            let same_ivars = self.push_insn(generic_block, Insn::IsBitEqual { left: masked_shape, right: expected_masked });
+            let layout_block = self.new_block(insn_idx);
+            let other_layout_block = self.new_block(insn_idx);
+            let other_store_block = self.new_block(insn_idx);
+            let fallback_block = self.new_block(insn_idx);
+            self.push_insn(generic_block, Insn::CondBranch {
+                val: same_ivars,
+                if_true: BranchEdge { target: layout_block, args: vec![] },
+                if_false: BranchEdge { target: fallback_block, args: vec![] },
+            });
+
+            let layout_mask = self.push_insn(layout_block, Insn::Const { val: Const::CInt64(i64::from(SHAPE_ID_LAYOUT_MASK)) });
+            let layout = self.push_insn(layout_block, Insn::IntAnd { left: shape_bits, right: layout_mask });
+            let profiled_layout = self.push_insn(layout_block, Insn::Const { val: Const::CInt64(i64::from(profiled_shape.0 & SHAPE_ID_LAYOUT_MASK)) });
+            let same_layout = self.push_insn(layout_block, Insn::IsBitEqual { left: layout, right: profiled_layout });
+            self.push_insn(layout_block, Insn::CondBranch {
+                val: same_layout,
+                if_true: BranchEdge { target: fast_block, args: vec![] },
+                if_false: BranchEdge { target: other_layout_block, args: vec![] },
+            });
+
+            let (other_layout, other_layout_bits) = match profiled_shape.layout() {
+                ShapeLayout::RObject => (ShapeLayout::Extended, SHAPE_ID_LAYOUT_EXTENDED),
+                _ => (ShapeLayout::RObject, SHAPE_ID_LAYOUT_ROBJECT),
+            };
+            let other_layout_bits = self.push_insn(other_layout_block, Insn::Const { val: Const::CInt64(i64::from(other_layout_bits)) });
+            let is_other_layout = self.push_insn(other_layout_block, Insn::IsBitEqual { left: layout, right: other_layout_bits });
+            self.push_insn(other_layout_block, Insn::CondBranch {
+                val: is_other_layout,
+                if_true: BranchEdge { target: other_store_block, args: vec![] },
+                if_false: BranchEdge { target: fallback_block, args: vec![] },
+            });
+
+            self.emit_ivar_store(other_store_block, self_val, other_layout, ivar_index, id, val);
+            self.push_insn(other_store_block, Insn::Jump(BranchEdge { target: join_block, args: vec![] }));
+            generic_block = fallback_block;
+        }
         self.push_insn(generic_block, Insn::SetIvar { self_val, id, ic: std::ptr::null(), val, state });
         self.push_insn(generic_block, Insn::Jump(BranchEdge { target: join_block, args: vec![] }));
         *block = join_block;
