@@ -12639,6 +12639,32 @@ mod hir_opt_tests {
     }
 
     #[test]
+    fn test_attr_accessor_on_static_class_with_polymorphic_shapes() {
+        eval("
+            class Boxed
+              attr_accessor :a, :b
+              def initialize(a)
+                @a = a
+              end
+            end
+            def helper(o, x)
+              o.a = x
+              o.a
+            end
+            def test(flag, x)
+              o = Boxed.new(1)
+              o.b = 0 if flag
+              helper(o, x)
+            end
+            test(true, 10); test(false, 20)
+            test(true, 30); test(false, 40)
+        ");
+        let hir = hir_string("test");
+        assert!(hir.contains("StoreField") && hir.contains("LoadField"), "expected specialized ivar access:\n{hir}");
+        assert!(!hir.contains("SetIvar") && !hir.contains("GetIvar"), "unexpected fallback:\n{hir}");
+    }
+
+    #[test]
     fn test_setivar_shape_guard_recompile() {
         set_max_versions(2);
         set_num_exits_until_invalidate(1);

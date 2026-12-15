@@ -5711,6 +5711,7 @@ impl Function {
             self.push_insn(block, Insn::PatchPoint { invariant: Invariant::MethodRedefined { klass, method: mid, cme: lookup_cme }, state });
 
             let id = unsafe { get_cme_def_body_attr_id(cme) };
+            let insn_idx = self.frame_state_insn_idx(state) as u32;
             let result = match recv_spec {
                 SpecializedReceiver::Speculated { profiled_type } => {
                     recv = self.guard_type_recompile(block, recv, Type::from_profiled_type(profiled_type), state, Recompile);
@@ -5719,11 +5720,11 @@ impl Function {
                             break 'getivar Err(counter);
                         }
                         if self.policy.no_side_exits {
-                            // On the final version, skip GetIvar shape specialization.
-                            // iseq_to_hir already generates polymorphic branches with a
-                            // GetIvar C call fallback for getinstancevariable, so we don't
-                            // need to wrap it again here.
-                            break 'getivar Err(Counter::getivar_fallback_no_side_exits);
+                            let recv = self.guard_heap(block, recv, state);
+                            let (next_block, val) = self.dispatch_getivar(&[profiled_type], block, insn_idx, recv, id, std::ptr::null(), state)
+                                .expect("non-empty profiled_type");
+                            block = next_block;
+                            break 'getivar Ok(val);
                         }
                         if !self.assume_ivar_read_ractor_independent(block, profiled_type.shape(), state) {
                             break 'getivar Err(Counter::getivar_fallback_multi_ractor);
@@ -5745,10 +5746,25 @@ impl Function {
                 }
                 SpecializedReceiver::Guaranteed { shape: None, .. } if self.type_of(recv).is_immediate() => Err(Counter::getivar_fallback_immediate),
                 SpecializedReceiver::Guaranteed { shape: None, .. } => Err(Counter::getivar_fallback_shape_miss),
-                SpecializedReceiver::Static { .. } => {
-                    // No shape information, just static class information
-                    let resolution = self.resolve_receiver_type_from_profile(recv, state);
-                    Err(Self::getivar_fallback_reason(resolution, std::ptr::null()))
+                SpecializedReceiver::Static { class } => {
+                    let summary = self.profile_summary(&self.profiles, recv, state);
+                    let mut shapes: Vec<ProfiledType> = Vec::with_capacity(summary.buckets().len());
+                    for &pt in summary.buckets() {
+                        if !pt.is_empty() && pt.class() == class && Self::can_optimize_getivar(pt).is_ok()
+                            && !shapes.iter().any(|seen| seen.shape() == pt.shape()) {
+                            shapes.push(pt);
+                        }
+                    }
+                    if !shapes.is_empty() {
+                        let recv = self.guard_heap(block, recv, state);
+                        let (next_block, val) = self.dispatch_getivar(&shapes, block, insn_idx, recv, id, std::ptr::null(), state)
+                            .expect("non-empty shapes");
+                        block = next_block;
+                        Ok(val)
+                    } else {
+                        let resolution = self.resolve_receiver_type_from_profile(recv, state);
+                        Err(Self::getivar_fallback_reason(resolution, std::ptr::null()))
+                    }
                 }
             };
             Ok((block, result.unwrap_or_else(|counter| {
@@ -5764,10 +5780,19 @@ impl Function {
             }
             self.push_insn(block, Insn::PatchPoint { invariant: Invariant::MethodRedefined { klass, method: mid, cme: lookup_cme }, state });
             let id = unsafe { get_cme_def_body_attr_id(cme) };
+            let insn_idx = self.frame_state_insn_idx(state) as u32;
             let result = match recv_spec {
                 SpecializedReceiver::Speculated { profiled_type } => {
                     recv = self.guard_type_recompile(block, recv, Type::from_profiled_type(profiled_type), state, Recompile);
-                    self.try_emit_optimized_setivar(block, recv, id, val, profiled_type, state, Some(Recompile))
+                    if self.policy.no_side_exits {
+                        self.prepare_optimized_setivar(id, profiled_type).map(|spec| {
+                            let recv = self.guard_heap(block, recv, state);
+                            block = self.dispatch_setivar(&[spec], None, block, insn_idx, recv, id, std::ptr::null(), val, state)
+                                .expect("non-empty specs");
+                        })
+                    } else {
+                        self.try_emit_optimized_setivar(block, recv, id, val, profiled_type, state, Some(Recompile))
+                    }
                 }
                 SpecializedReceiver::Guaranteed { shape: Some(profiled_type), .. } => {
                     self.prepare_optimized_setivar(id, profiled_type)
@@ -5775,9 +5800,29 @@ impl Function {
                 }
                 SpecializedReceiver::Guaranteed { shape: None, .. } if self.type_of(recv).is_immediate() => Err(Counter::setivar_fallback_immediate),
                 SpecializedReceiver::Guaranteed { shape: None, .. } => Err(Counter::setivar_fallback_shape_miss),
-                SpecializedReceiver::Static { .. } => {
-                    // No shape information, just static class information
-                    self.push_insn(block, Insn::SetIvar { self_val: recv, id, ic: std::ptr::null(), val, state });
+                SpecializedReceiver::Static { class } => {
+                    let summary = self.profile_summary(&self.profiles, recv, state);
+                    let mut seen_shapes = Vec::with_capacity(summary.buckets().len());
+                    let mut specs = Vec::with_capacity(summary.buckets().len());
+                    for &pt in summary.buckets() {
+                        if pt.is_empty() || pt.class() != class || pt.flags().is_immediate() {
+                            continue;
+                        }
+                        if seen_shapes.contains(&pt.shape()) {
+                            continue;
+                        }
+                        seen_shapes.push(pt.shape());
+                        if let Ok(spec) = self.prepare_optimized_setivar(id, pt) {
+                            specs.push(spec);
+                        }
+                    }
+                    if !specs.is_empty() {
+                        let recv = self.guard_heap(block, recv, state);
+                        block = self.dispatch_setivar(&specs, None, block, insn_idx, recv, id, std::ptr::null(), val, state)
+                            .expect("non-empty specs");
+                    } else {
+                        self.push_insn(block, Insn::SetIvar { self_val: recv, id, ic: std::ptr::null(), val, state });
+                    }
                     Ok(())
                 }
             };
@@ -9424,7 +9469,11 @@ impl Function {
         let actual = self.load_shape(block, self_param);
         let last_shape_index = profiles.len() - 1;
         let join_block = self.new_block(insn_idx);
-        let result = has_result.then(|| self.push_insn(join_block, Insn::Param));
+        let result = has_result.then(|| {
+            let param = self.push_insn(join_block, Insn::Param);
+            self.insn_types[param] = types::BasicObject;
+            param
+        });
         for (i, &profile) in profiles.iter().enumerate() {
             let optimized_block = self.new_block(insn_idx);
             if i == last_shape_index {

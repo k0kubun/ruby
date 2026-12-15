@@ -3327,6 +3327,28 @@ fn test_float_mixed_ops_and_compares() {
 }
 
 #[test]
+fn test_attr_accessor_on_static_class_with_polymorphic_shapes() {
+    assert_snapshot!(inspect("
+        class Boxed
+          attr_accessor :a, :b, :c
+          def initialize(a, extra)
+            @a = a
+            @b = 0 if extra
+          end
+          def read_write(x)
+            self.a = x
+            self.a
+          end
+        end
+        o1 = Boxed.new(1, false)
+        o2 = Boxed.new(2, true)
+        o3 = Boxed.new(3, false); o3.c = 9
+        o1.read_write(10); o2.read_write(20)
+        [o1.read_write(100), o2.read_write(200), o3.read_write(300)]
+    "), @"[100, 200, 300]");
+}
+
+#[test]
 fn test_send_symbol_block_arg() {
     assert_snapshot!(inspect("
         def test = [1, 2].map(&:to_s)
