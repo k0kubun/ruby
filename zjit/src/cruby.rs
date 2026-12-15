@@ -1362,8 +1362,12 @@ mod manual_defs {
     pub const RUBY_OFFSET_RBASIC_FLAGS: i32 = 0; // struct RBasic, field "flags"
     pub const RUBY_OFFSET_RBASIC_KLASS: i32 = 8; // struct RBasic, field "klass"
     pub const RUBY_OFFSET_RARRAY_AS_HEAP_LEN: i32 = 16; // struct RArray, subfield "as.heap.len"
+    pub const RUBY_OFFSET_RARRAY_AS_HEAP_AUX_CAPA: i32 = 24; // struct RArray, subfield "as.heap.aux.capa"
     pub const RUBY_OFFSET_RARRAY_AS_HEAP_PTR: i32 = 32; // struct RArray, subfield "as.heap.ptr"
     pub const RUBY_OFFSET_RARRAY_AS_ARY: i32 = 16; // struct RArray, subfield "as.ary"
+    pub const RARRAY_SHARED_ROOT_FLAG: u64 = RUBY_FL_USER12 as u64;
+    pub const RARRAY_EMBED_CAPA_SHIFT: u64 = 32 + 19; // SHAPE_FLAG_SHIFT + SHAPE_ID_CAPACITY_OFFSET
+    pub const RARRAY_EMBED_CAPA_MASK: u64 = (1 << 7) - 1; // (1 << SHAPE_ID_CAPACITY_BITS) - 1
 
     pub const RUBY_OFFSET_RSTRUCT_AS_HEAP_PTR: i32 = 32; // struct RStruct, subfield "as.heap.ptr"
     pub const RUBY_OFFSET_RSTRUCT_FIELDS_OBJ: i32 = 16; // struct RStruct, field "fields_obj"

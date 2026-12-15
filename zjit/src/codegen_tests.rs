@@ -3349,6 +3349,28 @@ fn test_attr_accessor_on_static_class_with_polymorphic_shapes() {
 }
 
 #[test]
+fn test_array_push_inline_fast_path() {
+    assert_snapshot!(inspect("
+        def push_one(a, v) = (a << v; a.size)
+        def map_add(a) = a.map { |x| x + 1 }
+        a = []
+        6.times { |i| push_one(a, i) }
+        old = []
+        3.times { GC.start }
+        push_one(old, +'young1')
+        push_one(old, +'young2')
+        push_one(old, +'young3')
+        push_one(old, +'young4')
+        shared = (0..20).to_a
+        shared.shift
+        push_one(shared, 99)
+        map_add([1, 2, 3]); map_add([1, 2, 3])
+        GC.verify_internal_consistency if GC.respond_to?(:verify_internal_consistency)
+        [a, old, shared.last, map_add([10, 20]), map_add([1, 2, 3, 4, 5])]
+    "), @r#"[[0, 1, 2, 3, 4, 5], ["young1", "young2", "young3", "young4"], 99, [11, 21], [2, 3, 4, 5, 6]]"#);
+}
+
+#[test]
 fn test_send_symbol_block_arg() {
     assert_snapshot!(inspect("
         def test = [1, 2].map(&:to_s)
