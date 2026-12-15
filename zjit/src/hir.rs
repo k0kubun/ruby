@@ -5914,7 +5914,7 @@ impl Function {
         let mut send_frame_state = state;
         let mut stripped_block_arg = false;
         let mut forwarded_block_arg = None;
-        let block_arg_flags = if def_type == VM_METHOD_TYPE_ISEQ {
+        let block_arg_flags = if caller_splat_length.is_some() && (def_type == VM_METHOD_TYPE_ISEQ || def_type == VM_METHOD_TYPE_CFUNC) {
             VM_CALL_ARGS_BLOCKARG | VM_CALL_ARGS_SPLAT
         } else {
             VM_CALL_ARGS_BLOCKARG
@@ -6282,7 +6282,8 @@ impl Function {
                 cd: *const rb_call_data,
                 send_block: Option<BlockHandler>,
                 forwarded_block_arg: Option<InsnId>,
-                args: Vec<InsnId>,
+                caller_splat_length: Option<SplatLength>,
+                mut args: Vec<InsnId>,
                 state: InsnId,
                 direct_state: InsnId,
                 recv_class: VALUE,
@@ -6291,13 +6292,39 @@ impl Function {
                 lookup_cme: *const rb_callable_method_entry_struct,
             ) -> Result<(BlockId, InsnId), SendFallbackReason> {
                 let call_info = unsafe { (*cd).ci };
-                let argc = unsafe { vm_ci_argc(call_info) };
+                let mut argc = unsafe { vm_ci_argc(call_info) };
                 let method_id = unsafe { rb_vm_ci_mid(call_info) };
 
                 let mut ci_flags = unsafe { vm_ci_flag(call_info) };
                 if forwarded_block_arg.is_some() {
                     ci_flags &= !VM_CALL_ARGS_BLOCKARG;
                 }
+                // Expand a caller splat by its profiled length like SendDirect does for ISEQ callees.
+                // The splat array is the last argument since C calls with keywords stay dynamic.
+                let caller_splat = match caller_splat_length {
+                    Some(length) if ci_flags & VM_CALL_ARGS_SPLAT != 0 => {
+                        ci_flags &= !VM_CALL_ARGS_SPLAT;
+                        argc = argc - 1 + length;
+                        args.last().map(|&array| CallerSplat { arg_idx: args.len() - 1, array, length })
+                    }
+                    _ => None,
+                };
+                let original_args_len = args.len();
+                let emit_caller_splat = |fun: &mut Function, block: BlockId, args: &mut Vec<InsnId>| {
+                    let Some(caller_splat) = caller_splat else { return };
+                    fun.emit_caller_splat(block, caller_splat, state);
+                    fun.count(block, Counter::caller_splat_optimized);
+                    let elements: Vec<_> = (0..caller_splat.length).map(|index| {
+                        let index = fun.push_insn(block, Insn::Const { val: Const::CInt64(i64::from(index)) });
+                        fun.push_insn(block, Insn::ArrayAref { array: caller_splat.array, index })
+                    }).collect();
+                    args.splice(caller_splat.arg_idx..=caller_splat.arg_idx, elements);
+                };
+                let replace_splat_state = |fun: &mut Function, block: BlockId, call_state: InsnId, args: &[InsnId]| {
+                    if caller_splat.is_none() { return call_state; }
+                    let new_state = fun.frame_state(call_state).with_replaced_args(args, original_args_len);
+                    fun.push_insn(block, Insn::Snapshot { state: Box::new(new_state) })
+                };
                 if unspecializable_c_call_type(ci_flags) {
                     // Only count features NOT already counted in type_specialize.
                     if !unspecializable_call_type(ci_flags) {
@@ -6357,6 +6384,7 @@ impl Function {
                             // Guard receiver class
                             recv = fun.guard_type_recompile(block, recv, Type::from_profiled_type(profiled_type), state, Recompile);
                         }
+                        emit_caller_splat(fun, block, &mut args);
 
                         // Try inlining the cfunc into HIR. Only inline if we don't have a block argument
                         if !has_block {
@@ -6390,6 +6418,7 @@ impl Function {
                             fun.count_not_inlined_cfunc(block, cme);
                         }
                         let (block, call_block) = emit_call_block(fun, block, send_block);
+                        let direct_state = replace_splat_state(fun, block, direct_state, &args);
                         let ccall = fun.push_insn(block, Insn::CCallWithFrame(Box::new(CCallWithFrameData {
                             cd,
                             cfunc: cfunc_ptr,
@@ -6422,6 +6451,7 @@ impl Function {
                             // Guard receiver class
                             recv = fun.guard_type_recompile(block, recv, Type::from_profiled_type(profiled_type), state, Recompile);
                         }
+                        emit_caller_splat(fun, block, &mut args);
 
                         // Try inlining the cfunc into HIR. Only inline if we don't have a block argument
                         if !has_block {
@@ -6456,6 +6486,7 @@ impl Function {
                         }
 
                         let (block, call_block) = emit_call_block(fun, block, send_block);
+                        let direct_state = replace_splat_state(fun, block, direct_state, &args);
                         let ccall = fun.push_insn(block, Insn::CCallVariadic(Box::new(CCallVariadicData {
                             cfunc: cfunc_ptr,
                             recv,
@@ -6479,7 +6510,7 @@ impl Function {
                 }
             }
 
-            reduce_send_to_ccall(self, block, insn_id, recv, cd, send_block, forwarded_block_arg, args, state, send_frame_state, klass, recv_spec.speculated_type(), cme, lookup_cme)
+            reduce_send_to_ccall(self, block, insn_id, recv, cd, send_block, forwarded_block_arg, caller_splat_length, args, state, send_frame_state, klass, recv_spec.speculated_type(), cme, lookup_cme)
         } else {
             Err(SendNotOptimizedMethodType(MethodType::from(def_type)))
         }
