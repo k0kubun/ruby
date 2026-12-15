@@ -7,6 +7,7 @@
 #include "internal/class.h"
 #include "internal/fixnum.h"
 #include "internal/bignum.h"
+#include "internal/array.h"
 #include "internal/numeric.h"
 #include "internal/gc.h"
 #include "internal/vm.h"
@@ -688,6 +689,15 @@ rb_zjit_fix_sub_flo(VALUE x, VALUE y)
     }
     return LONG2NUM(FIX2LONG(x) - FIX2LONG(y));
 }
+
+STATIC_ASSERT(rarray_heap_capa_offset, offsetof(struct RArray, as.heap.aux.capa) == 24);
+STATIC_ASSERT(rarray_shared_root_flag, RARRAY_SHARED_ROOT_FLAG == RUBY_FL_USER12);
+STATIC_ASSERT(rarray_embed_capa_in_flags,
+    !RBASIC_SHAPE_ID_FIELD &&
+    SHAPE_FLAG_SHIFT == 32 &&
+    SHAPE_ID_CAPACITY_OFFSET == 19 &&
+    SHAPE_ID_CAPACITY_BITS == 7 &&
+    offsetof(struct RArray, as.ary) == sizeof(struct RBasic));
 
 // Primitives used by zjit.rb. Don't put other functions below, which wouldn't use them.
 VALUE rb_zjit_enable(rb_execution_context_t *ec, VALUE self);
