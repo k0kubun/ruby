@@ -13789,7 +13789,7 @@ mod hir_opt_tests {
           StoreField v29, :result@0x1020, v13
           PatchPoint NoSingletonClass(Array@0x1028)
           PatchPoint MethodRedefined(Array@0x1028, zip@0x1030, cme:0x1038)
-          v47:BasicObject = CCallVariadic v19, :Array#zip@0x1060, v25
+          v47:BasicObject = CCallVariadic v19, :Array#zip@0x1060, v25, block=0x1068
           PatchPoint NoEPEscape(test)
           CheckInterrupts
           Return v13
@@ -13880,6 +13880,182 @@ mod hir_opt_tests {
           PatchPoint NoEPEscape(test)
           CheckInterrupts
           Return v76
+        ");
+    }
+
+    #[test]
+    fn test_forward_block_param_proxy_to_cfunc() {
+        eval("
+            def test(h, &block) = h.each(&block)
+            test({a: 1}) { |k, v| v }; test({a: 2}) { |k, v| v }
+        ");
+        assert_snapshot!(hir_string("test"), @"
+        fn test@<compiled>:2:
+        bb1():
+          EntryPoint interpreter
+          v1:BasicObject = LoadSelf
+          v2:CPtr = LoadSP
+          v3:BasicObject = LoadField v2, :h@0x1000
+          v4:BasicObject = LoadField v2, :block@0x1001
+          Jump bb3(v1, v3, v4)
+        bb2():
+          EntryPoint JIT(0)
+          v7:BasicObject = LoadArg :self@0
+          v8:BasicObject = LoadArg :h@1
+          v9:BasicObject = LoadArg :block@2
+          Jump bb3(v7, v8, v9)
+        bb3(v11:BasicObject, v12:BasicObject, v13:BasicObject):
+          v20:CPtr = GetEP 0
+          v21:CUInt64 = LoadField v20, :VM_ENV_DATA_INDEX_FLAGS@0x1002
+          v22:CBool = IsBlockParamModified v21
+          CondBranch v22, bb4(), bb5()
+        bb4():
+          v24:BasicObject = LoadField v20, :block@0x1003
+          Jump bb6(v24, v24)
+        bb5():
+          v26:CInt64 = LoadField v20, :VM_ENV_DATA_INDEX_SPECVAL@0x1004
+          v27:CInt64[1] = Const CInt64(1)
+          v28:CInt64 = IntAnd v26, v27
+          v29:CBool = IsBitEqual v28, v27
+          CondBranch v29, bb7(), bb8()
+        bb7():
+          v31:ObjectSubclass[BlockParamProxy] = Const Value(VALUE(0x1008))
+          Jump bb6(v31, v13)
+        bb8():
+          v33:CInt64[0] = Const CInt64(0)
+          v34:CBool = IsBitEqual v26, v33
+          CondBranch v34, bb9(), bb10()
+        bb9():
+          v36:NilClass = Const Value(nil)
+          Jump bb6(v36, v13)
+        bb10():
+          v38:CInt64[255] = Const CInt64(255)
+          v39:CInt64 = IntAnd v26, v38
+          v40:CInt64[12] = Const CInt64(12)
+          v41:CBool = IsBitEqual v39, v40
+          CondBranch v41, bb11(), bb12()
+        bb12():
+          v43:CUInt64 = LoadField v26, :RBASIC_FLAGS@0x1002
+          v44:CUInt64[31] = Const CUInt64(31)
+          v45:CInt64 = IntAnd v43, v44
+          v46:CUInt64[20] = Const CUInt64(20)
+          v47:CBool = IsBitEqual v45, v46
+          CondBranch v47, bb11(), bb13()
+        bb11():
+          v49:BasicObject = SymToProc :block, l0, EP@3
+          Jump bb6(v49, v49)
+        bb13():
+          v51:BasicObject = LoadField v20, :VM_ENV_DATA_INDEX_SPECVAL@0x1004
+          Jump bb6(v51, v13)
+        bb6(v18:BasicObject, v19:BasicObject):
+          PatchPoint NoSingletonClass(Hash@0x1010)
+          PatchPoint MethodRedefined(Hash@0x1010, each@0x1018, cme:0x1020)
+          v66:HashExact = GuardType v12, HashExact recompile
+          v67:ObjectSubclass[BlockParamProxy] = Const Value(VALUE(0x1008))
+          v68:CBool = IsBitEqual v18, v67
+          CondBranch v68, bb14(), bb15()
+        bb14():
+          v70:CPtr = GetEP 0
+          v71:CInt64 = LoadField v70, :VM_ENV_DATA_INDEX_SPECVAL@0x1004
+          Jump bb16(v71)
+        bb15():
+          v73:NilClass = GuardBitEquals v18, Value(nil) recompile
+          v74:CInt64[0] = Const CInt64(0)
+          Jump bb16(v74)
+        bb16(v76:CInt64):
+          v77:BasicObject = CCallWithFrame v66, :Hash#each@0x1048, block=frame_block:v76
+          PatchPoint NoEPEscape(test)
+          CheckInterrupts
+          Return v77
+        ");
+    }
+
+    #[test]
+    fn test_forward_block_param_proxy_to_variadic_cfunc() {
+        eval("
+            def test(h, k, &block) = h.fetch(k, &block)
+            test({a: 1}, :b) { |k| k }; test({a: 1}, :b) { |k| k }
+        ");
+        assert_snapshot!(hir_string("test"), @"
+        fn test@<compiled>:2:
+        bb1():
+          EntryPoint interpreter
+          v1:BasicObject = LoadSelf
+          v2:CPtr = LoadSP
+          v3:BasicObject = LoadField v2, :h@0x1000
+          v4:BasicObject = LoadField v2, :k@0x1001
+          v5:BasicObject = LoadField v2, :block@0x1002
+          Jump bb3(v1, v3, v4, v5)
+        bb2():
+          EntryPoint JIT(0)
+          v8:BasicObject = LoadArg :self@0
+          v9:BasicObject = LoadArg :h@1
+          v10:BasicObject = LoadArg :k@2
+          v11:BasicObject = LoadArg :block@3
+          Jump bb3(v8, v9, v10, v11)
+        bb3(v13:BasicObject, v14:BasicObject, v15:BasicObject, v16:BasicObject):
+          v24:CPtr = GetEP 0
+          v25:CUInt64 = LoadField v24, :VM_ENV_DATA_INDEX_FLAGS@0x1003
+          v26:CBool = IsBlockParamModified v25
+          CondBranch v26, bb4(), bb5()
+        bb4():
+          v28:BasicObject = LoadField v24, :block@0x1004
+          Jump bb6(v28, v28)
+        bb5():
+          v30:CInt64 = LoadField v24, :VM_ENV_DATA_INDEX_SPECVAL@0x1005
+          v31:CInt64[1] = Const CInt64(1)
+          v32:CInt64 = IntAnd v30, v31
+          v33:CBool = IsBitEqual v32, v31
+          CondBranch v33, bb7(), bb8()
+        bb7():
+          v35:ObjectSubclass[BlockParamProxy] = Const Value(VALUE(0x1008))
+          Jump bb6(v35, v16)
+        bb8():
+          v37:CInt64[0] = Const CInt64(0)
+          v38:CBool = IsBitEqual v30, v37
+          CondBranch v38, bb9(), bb10()
+        bb9():
+          v40:NilClass = Const Value(nil)
+          Jump bb6(v40, v16)
+        bb10():
+          v42:CInt64[255] = Const CInt64(255)
+          v43:CInt64 = IntAnd v30, v42
+          v44:CInt64[12] = Const CInt64(12)
+          v45:CBool = IsBitEqual v43, v44
+          CondBranch v45, bb11(), bb12()
+        bb12():
+          v47:CUInt64 = LoadField v30, :RBASIC_FLAGS@0x1003
+          v48:CUInt64[31] = Const CUInt64(31)
+          v49:CInt64 = IntAnd v47, v48
+          v50:CUInt64[20] = Const CUInt64(20)
+          v51:CBool = IsBitEqual v49, v50
+          CondBranch v51, bb11(), bb13()
+        bb11():
+          v53:BasicObject = SymToProc :block, l0, EP@3
+          Jump bb6(v53, v53)
+        bb13():
+          v55:BasicObject = LoadField v24, :VM_ENV_DATA_INDEX_SPECVAL@0x1005
+          Jump bb6(v55, v16)
+        bb6(v22:BasicObject, v23:BasicObject):
+          PatchPoint NoSingletonClass(Hash@0x1010)
+          PatchPoint MethodRedefined(Hash@0x1010, fetch@0x1018, cme:0x1020)
+          v70:HashExact = GuardType v14, HashExact recompile
+          v71:ObjectSubclass[BlockParamProxy] = Const Value(VALUE(0x1008))
+          v72:CBool = IsBitEqual v22, v71
+          CondBranch v72, bb14(), bb15()
+        bb14():
+          v74:CPtr = GetEP 0
+          v75:CInt64 = LoadField v74, :VM_ENV_DATA_INDEX_SPECVAL@0x1005
+          Jump bb16(v75)
+        bb15():
+          v77:NilClass = GuardBitEquals v22, Value(nil) recompile
+          v78:CInt64[0] = Const CInt64(0)
+          Jump bb16(v78)
+        bb16(v80:CInt64):
+          v81:BasicObject = CCallVariadic v70, :Hash#fetch@0x1048, v15, block=frame_block:v80
+          PatchPoint NoEPEscape(test)
+          CheckInterrupts
+          Return v81
         ");
     }
 

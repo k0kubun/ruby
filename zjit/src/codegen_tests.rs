@@ -3306,6 +3306,35 @@ fn test_forward_modified_block_param() {
 }
 
 #[test]
+fn test_forward_block_param_to_cfunc() {
+    assert_snapshot!(assert_compiles("
+        def test(h, &block) = h.each(&block)
+        sum = 0
+        test({a: 1}) { |_, v| sum += v }
+        test({a: 2}) { |_, v| sum += v }
+        sum
+    "), @"3");
+}
+
+#[test]
+fn test_forward_block_param_to_variadic_cfunc() {
+    assert_snapshot!(inspect("
+        def test(h, key, &block) = h.fetch(key, &block)
+        test({a: 1}, :b) { |k| k }; test({a: 1}, :b) { |k| k }; test({a: 1}, :a)
+        [test({a: 1}, :a) { 0 }, test({a: 1}, :b) { |k| k.to_s }, (test({a: 1}, :b) rescue $!.class)]
+    "), @r#"[1, "b", KeyError]"#);
+}
+
+#[test]
+fn test_forward_block_param_to_cfunc_nil_only() {
+    assert_snapshot!(assert_compiles("
+        def test(h, &block) = h.each(&block)
+        test({a: 1}); test({a: 1})
+        test({a: 1}).class
+    "), @"Enumerator");
+}
+
+#[test]
 fn test_send_symbol_block_arg() {
     assert_snapshot!(inspect("
         def test = [1, 2].map(&:to_s)
