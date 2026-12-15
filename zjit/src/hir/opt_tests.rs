@@ -31745,4 +31745,17 @@ mod hir_opt_tests {
           Return v10
         ");
     }
+
+    #[test]
+    fn test_optimize_string_queries_and_array_shift() {
+        eval(r#"
+            def test(s, a)
+              [s.start_with?("a"), a.shift]
+            end
+            test("abc", [1, 2])
+        "#);
+        let hir = hir_string("test");
+        assert!(hir.contains("rb_zjit_str_start_with"), "{hir}");
+        assert!(hir.contains("ArrayShift"), "{hir}");
+    }
 }
