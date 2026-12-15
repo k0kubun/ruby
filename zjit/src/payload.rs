@@ -61,6 +61,10 @@ pub struct IseqVersion {
 
     /// JIT-to-JIT calls to the ISEQ. The IseqPayload's ISEQ is the callee of it.
     pub incoming: Vec<IseqCallRef>,
+
+    /// Per-call-site receiver class caches written by JIT code. Marked and moved by GC.
+    #[allow(clippy::vec_box)]
+    pub klass_caches: Vec<Box<VALUE>>,
 }
 
 /// We use a raw pointer instead of Rc to save space for refcount
@@ -80,6 +84,7 @@ impl IseqVersion {
             gc_offsets: vec![],
             outgoing: vec![],
             incoming: vec![],
+            klass_caches: vec![],
         };
         let version_ptr = Box::into_raw(Box::new(version));
         NonNull::new(version_ptr).expect("no null from Box")

@@ -277,17 +277,26 @@ rb_zjit_iclass_for_refinement_p(VALUE iclass)
 }
 
 // Return the cached method entry for `mid_sym` on the class of `recv`, or NULL if absent.
-// Never fills the cache, so it never allocates or takes the VM lock.
+// Never fills the cache, so it never allocates or takes the VM lock. `klass_cache` caches
+// the last class that resolved to `expected_cme`; `cache_owner` is the ISEQ that marks it.
 const rb_callable_method_entry_t *
-rb_zjit_cached_cme(VALUE recv, VALUE mid_sym)
+rb_zjit_cached_cme(VALUE recv, VALUE mid_sym, VALUE *klass_cache, VALUE cache_owner, const rb_callable_method_entry_t *expected_cme)
 {
-    ID mid = rb_sym2id(mid_sym);
     VALUE klass = CLASS_OF(recv);
+    if (LIKELY(*klass_cache == klass)) {
+        return expected_cme;
+    }
+
+    ID mid = rb_sym2id(mid_sym);
     VALUE cc_tbl = RUBY_ATOMIC_VALUE_LOAD(RCLASS_WRITABLE_CC_TBL(klass));
     VALUE ccs_data;
     if (cc_tbl && rb_managed_id_table_lookup(cc_tbl, mid, &ccs_data)) {
         const struct rb_class_cc_entries *ccs = (const struct rb_class_cc_entries *)ccs_data;
         if (LIKELY(!METHOD_ENTRY_INVALIDATED(ccs->cme))) {
+            if (ccs->cme == expected_cme) {
+                *klass_cache = klass;
+                RB_OBJ_WRITTEN(cache_owner, Qundef, klass);
+            }
             return ccs->cme;
         }
     }

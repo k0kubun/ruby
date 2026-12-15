@@ -466,6 +466,28 @@ fn test_send_on_method_entry_respects_visibility() {
 }
 
 #[test]
+fn test_send_on_method_entry_cached_class() {
+    assert_snapshot!(inspect("
+        class Base
+          def foo = 1
+        end
+        CLASSES = 6.times.map { Class.new(Base) }
+        def test(o) = o.foo
+        test(CLASSES[0].new); test(CLASSES[1].new)
+        a = CLASSES[2].new
+        b = CLASSES[3].new
+        r = [test(a), test(a), test(b), test(b)]
+        GC.compact if GC.respond_to?(:compact)
+        r << test(b)
+        CLASSES[3].class_eval { def foo = 2 }
+        r << test(b) << test(a)
+        Base.class_eval { def foo = 3 }
+        r << test(a) << test(b)
+    "), @"[1, 1, 1, 1, 1, 2, 1, 3, 2]");
+}
+
+
+#[test]
 fn test_send_cfunc_on_method_entry_for_subclasses() {
     assert_snapshot!(inspect("
         CLASSES = 6.times.map { Class.new }
