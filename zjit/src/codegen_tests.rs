@@ -8471,6 +8471,93 @@ fn test_attr_writer_shape_guard_recompiles() {
 }
 
 #[test]
+fn test_ivar_inline_cache_embedded_and_extended() {
+    set_max_versions(2);
+    set_call_threshold(2);
+    rb_zjit_prepare_options();
+    assert_snapshot!(assert_compiles_allowing_exits(r#"
+        class Box
+          attr_accessor :x, :missing
+          def read_x = @x
+          def read_missing = @missing
+          def write_x(v)
+            @x = v
+          end
+        end
+
+        def make_obj(n, extended: false)
+          o = Box.new
+          if extended
+            20.times { |i| o.instance_variable_set(:"@e#{i}", i) }
+          end
+          o.instance_variable_set(:"@s#{n}", n)
+          o.instance_variable_set(:@x, n * 10)
+          o
+        end
+
+        # Exhaust versions on embedded shapes so final version uses GetIvar/SetIvar fallback.
+        o0 = make_obj(0)
+        o1 = make_obj(1)
+        o2 = make_obj(2)
+        [o0, o0, o1, o1, o2, o2].each do |o|
+          o.read_x; o.read_missing; o.write_x(o.x + 1); o.x = o.x + 1
+        end
+
+        # Embedded hit + frozen read + frozen write (FrozenError) + object_id + undefined ivar.
+        emb = make_obj(3)
+        emb.object_id
+        emb_before = [emb.read_x, emb.read_missing, emb.x]
+        emb.write_x("str_emb")
+        emb.x = "attr_emb"
+        emb_after = [emb.read_x, emb.x]
+        emb.freeze
+        emb_frozen = [
+          emb.read_x,
+          (begin; emb.write_x(1); rescue FrozenError => e; e.class; end),
+          (begin; emb.x = 1; rescue FrozenError => e; e.class; end),
+        ]
+
+        # Extended (20+ ivars, SHAPE_ID_LAYOUT_EXTENDED) hit + heap write barrier + GC + frozen.
+        ext = make_obj(4, extended: true)
+        ext.object_id
+        ext_before = [ext.read_x, ext.read_missing, ext.x]
+        ext.write_x("str_" + "ext")
+        GC.start
+        ext_mid = ext.read_x
+        ext.x = "attr_" + "ext"
+        GC.start
+        ext_after = [ext.read_x, ext.x]
+        ext.freeze
+        ext_frozen = [
+          ext.read_x,
+          (begin; ext.write_x(1); rescue FrozenError => e; e.class; end),
+          (begin; ext.x = 1; rescue FrozenError => e; e.class; end),
+        ]
+
+        # Complex shape (remove_instance_variable) + RTypedData (Time) ivar fallback.
+        cplx = make_obj(5, extended: true)
+        cplx.remove_instance_variable(:@e0)
+        cplx.write_x(555)
+        cplx_res = [cplx.read_x, cplx.read_missing]
+
+        class MyTime < Time
+          def read_t = @t
+          def write_t(v); @t = v; end
+        end
+        t0 = MyTime.now; t0.instance_variable_set(:@a, 1); t0.write_t(1)
+        t1 = MyTime.now; t1.instance_variable_set(:@b, 2); t1.write_t(2)
+        t2 = MyTime.now; t2.instance_variable_set(:@c, 3); t2.write_t(3)
+        [t0, t0, t1, t1, t2, t2].each { |t| t.read_t; t.write_t(t.read_t + 1) }
+        t3 = MyTime.now; t3.instance_variable_set(:@d, 4); t3.write_t(10)
+        t3.write_t(20)
+        t_empty = MyTime.now
+        tdata_res = [t3.read_t, t_empty.read_t]
+
+        [emb_before, emb_after, emb_frozen, ext_before, ext_mid, ext_after, ext_frozen, cplx_res, tdata_res]
+    "#), @r#"[[30, nil, 30], ["attr_emb", "attr_emb"], ["attr_emb", FrozenError, FrozenError], [40, nil, 40], "str_ext", ["attr_ext", "attr_ext"], ["attr_ext", FrozenError, FrozenError], [555, nil], [20, nil]]"#);
+}
+
+#[test]
 fn test_attr_writer_with_keyword_argument() {
     eval("
         class C

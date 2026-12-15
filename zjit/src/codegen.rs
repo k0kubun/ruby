@@ -885,7 +885,7 @@ fn gen_insn(cb: &mut CodeBlock, jit: &mut JITState, asm: &mut Assembler, functio
         Insn::GetConstantPath { ic, state } => gen_get_constant_path(jit, asm, function, *ic, &function.frame_state(*state)),
         Insn::GetClassVar { id, ic, state } => gen_getclassvar(jit, asm, function, *id, *ic, &function.frame_state(*state)),
         Insn::SetClassVar { id, val, ic, state } => no_output!(gen_setclassvar(jit, asm, function, *id, opnd!(val), *ic, &function.frame_state(*state))),
-        Insn::SetIvar { self_val, id, ic, val, state } => no_output!(gen_setivar(jit, asm, function, opnd!(self_val), *id, *ic, opnd!(val), &function.frame_state(*state))),
+        Insn::SetIvar { self_val, id, ic, val, state } => no_output!(gen_setivar(jit, asm, function, *self_val, opnd!(self_val), *id, *ic, *val, opnd!(val), &function.frame_state(*state))),
         Insn::FixnumBitCheck { val, index } => gen_fixnum_bit_check(asm, opnd!(val), *index),
         Insn::SideExit { state, reason, recompile } => no_output!(gen_side_exit(jit, asm, function, reason, *recompile, &function.frame_state(*state))),
         Insn::PutSpecialObject { value_type, state } => gen_putspecialobject(jit, asm, function, *value_type, &function.frame_state(*state)),
@@ -1389,26 +1389,177 @@ fn new_ivar_cache() -> *const iseq_inline_iv_cache_entry {
 
 /// Emit a generic instance variable lookup
 fn gen_getivar(jit: &mut JITState, asm: &mut Assembler, function: &Function, recv_id: InsnId, recv: Opnd, id: ID, ic: *const iseq_inline_iv_cache_entry, state: &FrameState) -> Opnd {
+    let was_null = ic.is_null();
+    // A call to an attr_reader has no inline cache in the ISEQ. rb_ivar_get() would look up the
+    // ivar's index in the shape on every call, so give the call an inline cache of its own.
+    let ic = if was_null { new_ivar_cache() } else { ic };
+    if function.type_of(recv_id).is_subtype(types::HeapBasicObject) && (was_null || ivar_inline_cache_filled(ic)) {
+        return gen_getivar_on_inline_cache(jit, asm, function, recv_id, recv, id, ic, state);
+    }
     gen_trace_fallback(asm, "getivar");
     if function.type_of(recv_id).could_be(types::Module) {
         // Reading a class or module ivar from a non-owner Ractor raises Ractor::IsolationError.
         gen_prepare_non_leaf_call(jit, asm, function, state);
     }
-    // A call to an attr_reader has no inline cache in the ISEQ. rb_ivar_get() would look up the
-    // ivar's index in the shape on every call, so give the call an inline cache of its own.
-    let ic = if ic.is_null() { new_ivar_cache() } else { ic };
     let iseq = Opnd::Value(state.iseq.into());
     asm_ccall!(asm, rb_vm_getinstancevariable, iseq, recv, id.0.into(), Opnd::const_ptr(ic))
 }
 
+/// Return true if the instruction's ivar inline cache has run, so checking the cache in
+/// JIT code may pay off. An unset cache means the instruction is cold, so emit only the C call.
+fn ivar_inline_cache_filled(ic: *const iseq_inline_iv_cache_entry) -> bool {
+    unsafe { (*ic).value != IVAR_CACHE_INIT }
+}
+
+/// Read an ivar of a heap object via the instruction's inline cache, handling both embedded
+/// (SHAPE_ID_LAYOUT_ROBJECT) and extended (SHAPE_ID_LAYOUT_EXTENDED: extended RObject and
+/// RTypedData) layouts. Ignores frozen, object_id, and capacity bits on reads.
+fn gen_getivar_on_inline_cache(jit: &mut JITState, asm: &mut Assembler, function: &Function, recv_id: InsnId, recv: Opnd, id: ID, ic: *const iseq_inline_iv_cache_entry, state: &FrameState) -> Opnd {
+    let hir_block_id = asm.current_block().hir_block_id;
+    let rpo_idx = asm.current_block().rpo_index;
+    let ext_block = asm.new_block(hir_block_id, false, rpo_idx);
+    let load_block = asm.new_block(hir_block_id, false, rpo_idx);
+    let miss_block = asm.new_block(hir_block_id, false, rpo_idx);
+    let result_block = asm.new_block(hir_block_id, false, rpo_idx);
+    let ext_edge = Target::Block(Box::new(lir::BranchEdge { target: ext_block, args: vec![] }));
+    let load_edge = |storage| Target::Block(Box::new(lir::BranchEdge { target: load_block, args: vec![storage] }));
+    let miss_edge = Target::Block(Box::new(lir::BranchEdge { target: miss_block, args: vec![] }));
+    let result_edge = |val| Target::Block(Box::new(lir::BranchEdge { target: result_block, args: vec![val] }));
+
+    asm_comment!(asm, "getivar on inline cache");
+    let recv = asm.load_mem(recv);
+    let raw_shape = asm.load(Opnd::mem(32, recv, unsafe { rb_shape_id_offset() })).with_num_bits(64);
+    // Keep offset, complex, and RCLASS layout bit: rejects COMPLEX, RCLASS, and OTHER layouts
+    // (all have bit 26 or 29 set) while matching both ROBJECT (0) and EXTENDED (bit 30).
+    let read_shape = asm.and(raw_shape, Opnd::UImm((SHAPE_ID_OFFSET_MASK | SHAPE_ID_FL_COMPLEX | SHAPE_ID_LAYOUT_RCLASS) as u64));
+    let ic_ptr = asm.load(Opnd::const_ptr(ic));
+    let cache = asm.load(Opnd::mem(64, ic_ptr, 0));
+    let cached_shape = asm.urshift(cache, Opnd::UImm(32));
+    asm.cmp(read_shape, cached_shape);
+    asm.jne(jit, miss_edge);
+    let index = asm.and(cache, Opnd::UImm(attr_index_t::MAX as u64));
+    asm.cmp(index, Opnd::UImm(ATTR_INDEX_NOT_SET as u64));
+    asm.je(jit, result_edge(Qnil.into()));
+    asm.test(raw_shape, Opnd::UImm(SHAPE_ID_LAYOUT_EXTENDED as u64));
+    asm.jnz(jit, ext_edge);
+    asm.jmp(load_edge(recv));
+
+    asm.set_current_block(ext_block);
+    let label = jit.get_label(asm, ext_block, hir_block_id);
+    asm.write_label(label);
+    let fields_obj = asm.load(Opnd::mem(VALUE_BITS, recv, ROBJECT_OFFSET_AS_HEAP_FIELDS));
+    asm.jmp(load_edge(fields_obj));
+
+    asm.set_current_block(load_block);
+    let label = jit.get_label(asm, load_block, hir_block_id);
+    asm.write_label(label);
+    let storage = asm.new_block_param(VALUE_BITS);
+    asm.current_block().add_parameter(storage);
+    let field_offset = asm.lshift(index, Opnd::UImm(SIZEOF_VALUE.trailing_zeros() as u64));
+    let field_ptr = asm.add(storage, field_offset);
+    let val = asm.load(Opnd::mem(VALUE_BITS, field_ptr, ROBJECT_OFFSET_AS_ARY));
+    asm.jmp(result_edge(val));
+
+    asm.set_current_block(miss_block);
+    let label = jit.get_label(asm, miss_block, hir_block_id);
+    asm.write_label(label);
+    gen_trace_fallback(asm, "getivar");
+    if function.type_of(recv_id).could_be(types::Module) {
+        gen_prepare_non_leaf_call(jit, asm, function, state);
+    }
+    let iseq = Opnd::Value(state.iseq.into());
+    let val = asm_ccall!(asm, rb_vm_getinstancevariable, iseq, recv, id.0.into(), Opnd::const_ptr(ic));
+    asm.jmp(result_edge(val));
+
+    asm.set_current_block(result_block);
+    let label = jit.get_label(asm, result_block, hir_block_id);
+    asm.write_label(label);
+    let param = asm.new_block_param(VALUE_BITS);
+    asm.current_block().add_parameter(param);
+    param
+}
+
 /// Emit an uncached instance variable store
-fn gen_setivar(jit: &mut JITState, asm: &mut Assembler, function: &Function, recv: Opnd, id: ID, ic: *const iseq_inline_iv_cache_entry, val: Opnd, state: &FrameState) {
+fn gen_setivar(jit: &mut JITState, asm: &mut Assembler, function: &Function, recv_id: InsnId, recv: Opnd, id: ID, ic: *const iseq_inline_iv_cache_entry, val_id: InsnId, val: Opnd, state: &FrameState) {
+    let was_null = ic.is_null();
+    let ic = if was_null { new_ivar_cache() } else { ic };
+    if function.type_of(recv_id).is_subtype(types::HeapBasicObject) && (was_null || ivar_inline_cache_filled(ic)) {
+        gen_setivar_on_inline_cache(jit, asm, function, recv, id, ic, val, function.type_of(val_id), state);
+        return;
+    }
     gen_trace_fallback(asm, "setivar");
     // Setting an ivar can raise FrozenError, so we need proper frame state for exception handling.
     gen_prepare_non_leaf_call(jit, asm, function, state);
-    let ic = if ic.is_null() { new_ivar_cache() } else { ic };
     let iseq = Opnd::Value(state.iseq.into());
     asm_ccall!(asm, rb_vm_setinstancevariable, iseq, recv, id.0.into(), val, Opnd::const_ptr(ic));
+}
+
+/// Write an existing ivar of a heap object via the instruction's inline cache, handling both
+/// embedded (SHAPE_ID_LAYOUT_ROBJECT) and extended (SHAPE_ID_LAYOUT_EXTENDED) layouts when
+/// no shape transition is required. Frozen, complex, and other layouts take the miss path.
+fn gen_setivar_on_inline_cache(jit: &mut JITState, asm: &mut Assembler, function: &Function, recv: Opnd, id: ID, ic: *const iseq_inline_iv_cache_entry, val: Opnd, val_type: Type, state: &FrameState) {
+    let hir_block_id = asm.current_block().hir_block_id;
+    let rpo_idx = asm.current_block().rpo_index;
+    let ext_block = asm.new_block(hir_block_id, false, rpo_idx);
+    let store_block = asm.new_block(hir_block_id, false, rpo_idx);
+    let miss_block = asm.new_block(hir_block_id, false, rpo_idx);
+    let result_block = asm.new_block(hir_block_id, false, rpo_idx);
+    let ext_edge = Target::Block(Box::new(lir::BranchEdge { target: ext_block, args: vec![] }));
+    let store_edge = |storage| Target::Block(Box::new(lir::BranchEdge { target: store_block, args: vec![storage] }));
+    let miss_edge = Target::Block(Box::new(lir::BranchEdge { target: miss_block, args: vec![] }));
+    let result_edge = || Target::Block(Box::new(lir::BranchEdge { target: result_block, args: vec![] }));
+
+    asm_comment!(asm, "setivar on inline cache");
+    let recv = asm.load_mem(recv);
+    let raw_shape = asm.load(Opnd::mem(32, recv, unsafe { rb_shape_id_offset() })).with_num_bits(64);
+    // Keep offset, complex, frozen, and RCLASS layout bit: rejects COMPLEX, FROZEN/shareable,
+    // RCLASS, and OTHER layouts while matching both ROBJECT (0) and EXTENDED (bit 30).
+    let write_shape = asm.and(raw_shape, Opnd::UImm((SHAPE_ID_OFFSET_MASK | SHAPE_ID_FL_COMPLEX | SHAPE_ID_FL_FROZEN | SHAPE_ID_LAYOUT_RCLASS) as u64));
+    let ic_ptr = asm.load(Opnd::const_ptr(ic));
+    let cache = asm.load(Opnd::mem(64, ic_ptr, 0));
+    let source_shape = asm.urshift(cache, Opnd::UImm(attr_index_t::BITS as u64));
+    let source_shape = asm.and(source_shape, Opnd::UImm(SHAPE_ID_OFFSET_MASK as u64));
+    asm.cmp(write_shape, source_shape);
+    asm.jne(jit, miss_edge.clone());
+    // Shape transitions and IVAR_CACHE_INIT (high bits all 1) take the miss path.
+    let dest_shape = asm.urshift(cache, Opnd::UImm((attr_index_t::BITS + SHAPE_ID_OFFSET_MASK.count_ones()) as u64));
+    asm.cmp(write_shape, dest_shape);
+    asm.jne(jit, miss_edge);
+    asm.test(raw_shape, Opnd::UImm(SHAPE_ID_LAYOUT_EXTENDED as u64));
+    asm.jnz(jit, ext_edge);
+    asm.jmp(store_edge(recv));
+
+    asm.set_current_block(ext_block);
+    let label = jit.get_label(asm, ext_block, hir_block_id);
+    asm.write_label(label);
+    let fields_obj = asm.load(Opnd::mem(VALUE_BITS, recv, ROBJECT_OFFSET_AS_HEAP_FIELDS));
+    asm.jmp(store_edge(fields_obj));
+
+    asm.set_current_block(store_block);
+    let label = jit.get_label(asm, store_block, hir_block_id);
+    asm.write_label(label);
+    let storage = asm.new_block_param(VALUE_BITS);
+    asm.current_block().add_parameter(storage);
+    let index = asm.and(cache, Opnd::UImm(attr_index_t::MAX as u64));
+    let field_offset = asm.lshift(index, Opnd::UImm(SIZEOF_VALUE.trailing_zeros() as u64));
+    let field_ptr = asm.add(storage, field_offset);
+    asm.store(Opnd::mem(VALUE_BITS, field_ptr, ROBJECT_OFFSET_AS_ARY), val);
+    gen_write_barrier(jit, asm, storage, val, val_type);
+    asm.jmp(result_edge());
+
+    asm.set_current_block(miss_block);
+    let label = jit.get_label(asm, miss_block, hir_block_id);
+    asm.write_label(label);
+    gen_trace_fallback(asm, "setivar");
+    // Setting an ivar can raise FrozenError, so we need proper frame state for exception handling.
+    gen_prepare_non_leaf_call(jit, asm, function, state);
+    let iseq = Opnd::Value(state.iseq.into());
+    asm_ccall!(asm, rb_vm_setinstancevariable, iseq, recv, id.0.into(), val, Opnd::const_ptr(ic));
+    asm.jmp(result_edge());
+
+    asm.set_current_block(result_block);
+    let label = jit.get_label(asm, result_block, hir_block_id);
+    asm.write_label(label);
 }
 
 fn gen_getclassvar(jit: &mut JITState, asm: &mut Assembler, function: &Function, id: ID, ic: *const iseq_inline_cvar_cache_entry, state: &FrameState) -> Opnd {

@@ -656,6 +656,12 @@ STATIC_ASSERT(rarray_embed_capa_in_flags,
     SHAPE_ID_CAPACITY_OFFSET == 19 &&
     SHAPE_ID_CAPACITY_BITS == 7 &&
     offsetof(struct RArray, as.ary) == sizeof(struct RBasic));
+STATIC_ASSERT(ivar_inline_cache_layout,
+    offsetof(rb_getivar_cache, index) == 0 &&
+    offsetof(rb_getivar_cache, shape_offset) == 4 &&
+    ATTR_INDEX_T_NUM_BITS == 8 &&
+    SHAPE_ID_OFFSET_NUM_BITS == 19 &&
+    offsetof(struct RObject, as.extended) == offsetof(struct RTypedData, fields_obj));
 
 // Primitives used by zjit.rb. Don't put other functions below, which wouldn't use them.
 VALUE rb_zjit_enable(rb_execution_context_t *ec, VALUE self);
