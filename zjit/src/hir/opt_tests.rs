@@ -12697,9 +12697,7 @@ mod hir_opt_tests {
     }
 
     #[test]
-    fn test_setivar_shape_guard_attr_writer_no_recompile() {
-        // attr_writer SetIvar has no inline cache and may target a receiver
-        // operand other than CFP self, so don't recompile here yet.
+    fn test_setivar_attr_writer_other_shape_takes_generic_setivar() {
         eval("
             class C
               attr_writer :foo
@@ -12720,7 +12718,7 @@ mod hir_opt_tests {
             d.write(c)  # profile
             d.write(c)  # compile (version 1 with shape guard)
             e = C.new(true)  # same class, different shape
-            100.times { d.write(e) }  # shape guard exits, but no recompile
+            100.times { d.write(e) }  # generic SetIvar, no shape guard exit
         ");
         assert_snapshot!(hir_string_proc("D.new.method(:write)"), @"
         fn write@<compiled>:12:
@@ -12737,33 +12735,19 @@ mod hir_opt_tests {
           Jump bb3(v6, v7)
         bb3(v9:HeapBasicObject, v10:BasicObject):
           v17:Fixnum[5] = Const Value(5)
-          CondBranchHasType v10, ObjectSubclass[class_exact:C], bb6(), bb5()
-        bb6():
-          v31:ObjectSubclass[class_exact:C] = RefineType v10, ObjectSubclass[class_exact:C]
-          v32:CShape = LoadField v31, :shape_id@0x1001
-          v33:CShape[0x1002] = Const CShape(0x1002)
+          PatchPoint MethodRedefined(C@0x1008, foo=@0x1010, cme:0x1018)
+          v30:ObjectSubclass[class_exact:C] = GuardType v10, ObjectSubclass[class_exact:C] recompile
+          v32:CShape = LoadField v30, :shape_id@0x1040
+          v33:CShape[0x1041] = Const CShape(0x1041)
           v34:CBool = IsBitEqual v32, v33
-          CondBranch v34, bb7(), bb8()
-        bb7():
-          PatchPoint MethodRedefined(C@0x1008, foo=@0x1010, cme:0x1018)
-          StoreField v31, :@foo@0x1040, v17
-          Jump bb4(v17)
-        bb8():
-          v40:CShape[0x1041] = Const CShape(0x1041)
-          v41:CBool = IsBitEqual v32, v40
-          CondBranch v41, bb9(), bb10()
-        bb9():
-          PatchPoint MethodRedefined(C@0x1008, foo=@0x1010, cme:0x1018)
-          StoreField v31, :@foo@0x1042, v17
-          Jump bb4(v17)
-        bb10():
-          PatchPoint MethodRedefined(C@0x1008, foo=@0x1010, cme:0x1018)
-          SetIvar v31, :@foo, v17
-          Jump bb4(v17)
+          CondBranch v34, bb4(), bb5()
+        bb4():
+          StoreField v30, :@foo@0x1042, v17
+          Jump bb6()
         bb5():
-          v51:BasicObject = Send v10, :foo=, v17 # SendFallbackReason: Send: polymorphic fallback
-          Jump bb4(v51)
-        bb4(v29:BasicObject):
+          SetIvar v30, :@foo, v17
+          Jump bb6()
+        bb6():
           PatchPoint NoEPEscape(write)
           CheckInterrupts
           Return v17
@@ -14919,10 +14903,18 @@ mod hir_opt_tests {
           PatchPoint MethodRedefined(C@0x1008, foo=@0x1010, cme:0x1018)
           v30:ObjectSubclass[class_exact:C] = GuardType v10, ObjectSubclass[class_exact:C] recompile
           v32:CShape = LoadField v30, :shape_id@0x1040
-          v33:CShape[0x1041] = GuardBitEquals v32, CShape(0x1041)
+          v33:CShape[0x1041] = Const CShape(0x1041)
+          v34:CBool = IsBitEqual v32, v33
+          CondBranch v34, bb4(), bb5()
+        bb4():
           StoreField v30, :@foo@0x1042, v17
-          v35:CShape[0x1043] = Const CShape(0x1043)
-          StoreField v30, :shape_id@0x1040, v35
+          v37:CShape[0x1043] = Const CShape(0x1043)
+          StoreField v30, :shape_id@0x1040, v37
+          Jump bb6()
+        bb5():
+          SetIvar v30, :@foo, v17
+          Jump bb6()
+        bb6():
           PatchPoint NoEPEscape(test)
           CheckInterrupts
           Return v17
@@ -14958,10 +14950,18 @@ mod hir_opt_tests {
           PatchPoint MethodRedefined(C@0x1008, foo=@0x1010, cme:0x1018)
           v30:ObjectSubclass[class_exact:C] = GuardType v10, ObjectSubclass[class_exact:C] recompile
           v32:CShape = LoadField v30, :shape_id@0x1040
-          v33:CShape[0x1041] = GuardBitEquals v32, CShape(0x1041)
+          v33:CShape[0x1041] = Const CShape(0x1041)
+          v34:CBool = IsBitEqual v32, v33
+          CondBranch v34, bb4(), bb5()
+        bb4():
           StoreField v30, :@foo@0x1042, v17
-          v35:CShape[0x1043] = Const CShape(0x1043)
-          StoreField v30, :shape_id@0x1040, v35
+          v37:CShape[0x1043] = Const CShape(0x1043)
+          StoreField v30, :shape_id@0x1040, v37
+          Jump bb6()
+        bb5():
+          SetIvar v30, :@foo, v17
+          Jump bb6()
+        bb6():
           PatchPoint NoEPEscape(test)
           CheckInterrupts
           Return v17

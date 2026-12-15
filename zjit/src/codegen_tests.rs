@@ -2663,6 +2663,20 @@ fn test_protected_send_with_receiver() {
 }
 
 #[test]
+fn test_attr_writer_receivers_of_two_shapes() {
+    eval("
+        class C
+          attr_accessor :a
+          def initialize(pre) = (@a = :pre if pre)
+        end
+        def set(obj, v) = (obj.a = v)
+        def test(n) = n.times.map { |i| o = C.new(i.odd?); set(o, i); o.a }
+        test(4)
+    ");
+    assert_snapshot!(inspect("[test(6), (set(C.new(true).freeze, 1) rescue $!.class)]"), @"[[0, 1, 2, 3, 4, 5], FrozenError]");
+}
+
+#[test]
 fn test_send_with_local_written_by_blockiseq() {
     assert_snapshot!(inspect("
         def test

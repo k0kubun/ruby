@@ -5770,12 +5770,11 @@ impl Function {
             let id = unsafe { get_cme_def_body_attr_id(cme) };
             let result = match recv_spec {
                 SpecializedReceiver::Speculated { profiled_type } => {
-                    // TODO: attr_writer SetIvar has a null inline cache and may target a receiver
-                    // operand other than CFP self. Support it with a reprofile strategy that
-                    // profiles the receiver operand even after the send insn has finished profiling.
+                    // Receivers of other shapes take a generic SetIvar instead of a shape guard exit
                     recv = self.guard_type_recompile(block, recv, Type::from_profiled_type(profiled_type), state, Recompile);
-                    let recompile = None;
-                    self.try_emit_optimized_setivar(block, recv, id, val, profiled_type, state, recompile)
+                    let result = self.try_emit_optimized_setivar(&mut block, recv, id, val, profiled_type, state);
+                    *current_block = block;
+                    result
                 }
                 SpecializedReceiver::Guaranteed { shape: Some(profiled_type), .. } => {
                     self.prepare_optimized_setivar(id, profiled_type)
@@ -7200,16 +7199,32 @@ impl Function {
         }
     }
 
-    fn try_emit_optimized_setivar(&mut self, block: BlockId, self_val: InsnId, id: ID, val: InsnId, profiled_type: ProfiledType, state: InsnId, recompile: Option<Recompile>) -> Result<(), Counter> {
+    /// Set an ivar of an attr_writer's receiver inline when it has the profiled shape. A receiver of another
+    /// shape, e.g. one that already went through the shape transition, takes the generic SetIvar instead.
+    fn try_emit_optimized_setivar(&mut self, block: &mut BlockId, self_val: InsnId, id: ID, val: InsnId, profiled_type: ProfiledType, state: InsnId) -> Result<(), Counter> {
         if self.policy.no_side_exits {
-            // On the final version, don't add a shape guard without a fallback.
+            // On the final version, don't add a heap guard without a fallback.
             return Err(Counter::setivar_fallback_no_side_exits);
         }
         let spec = self.prepare_optimized_setivar(id, profiled_type)?;
-        let self_val = self.guard_heap(block, self_val, state);
-        let shape = self.load_shape(block, self_val);
-        self.guard_shape(block, shape, profiled_type.shape(), state, recompile);
-        self.emit_optimized_setivar(block, self_val, id, val, spec);
+        let self_val = self.guard_heap(*block, self_val, state);
+        let shape = self.load_shape(*block, self_val);
+        let expected_shape = self.push_insn(*block, Insn::Const { val: Const::CShape(profiled_type.shape()) });
+        let is_expected_shape = self.push_insn(*block, Insn::IsBitEqual { left: shape, right: expected_shape });
+        let insn_idx = u32::try_from(self.frame_state_insn_idx(state)).unwrap();
+        let fast_block = self.new_block(insn_idx);
+        let generic_block = self.new_block(insn_idx);
+        let join_block = self.new_block(insn_idx);
+        self.push_insn(*block, Insn::CondBranch {
+            val: is_expected_shape,
+            if_true: BranchEdge { target: fast_block, args: vec![] },
+            if_false: BranchEdge { target: generic_block, args: vec![] },
+        });
+        self.emit_optimized_setivar(fast_block, self_val, id, val, spec);
+        self.push_insn(fast_block, Insn::Jump(BranchEdge { target: join_block, args: vec![] }));
+        self.push_insn(generic_block, Insn::SetIvar { self_val, id, ic: std::ptr::null(), val, state });
+        self.push_insn(generic_block, Insn::Jump(BranchEdge { target: join_block, args: vec![] }));
+        *block = join_block;
         Ok(())
     }
 
