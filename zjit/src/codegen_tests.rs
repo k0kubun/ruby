@@ -466,6 +466,17 @@ fn test_send_on_method_entry_respects_visibility() {
 }
 
 #[test]
+fn test_send_cfunc_on_method_entry_for_subclasses() {
+    assert_snapshot!(inspect("
+        CLASSES = 6.times.map { Class.new }
+        def test(o) = [o.is_a?(Object), o.object_id > 0]
+        CLASSES.each { test(it.new) }
+        CLASSES[2].class_eval { def is_a?(_) = :overridden }
+        CLASSES.map { test(it.new) }
+    "), @"[[true, true], [true, true], [:overridden, true], [true, true], [true, true], [true, true]]");
+}
+
+#[test]
 fn test_send_on_method_entry_after_singleton_method() {
     assert_snapshot!(inspect("
         class Base

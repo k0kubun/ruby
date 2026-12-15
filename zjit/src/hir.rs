@@ -4830,7 +4830,7 @@ impl Function {
 
     /// Specialize a polymorphic or megamorphic send whose profiled receiver classes all resolve
     /// to one method entry by checking the receiver class's cached method entry at runtime.
-    fn try_send_direct_on_method_entry(&mut self, block: BlockId, insn_id: InsnId, summary: &TypeDistributionSummary, state: InsnId) -> Option<BlockId> {
+    fn try_send_direct_on_method_entry(&mut self, block: BlockId, insn_id: InsnId, summary: &TypeDistributionSummary, state: InsnId) -> Option<(BlockId, InsnId)> {
         let send_insn = self.resolve(insn_id).insn(self).clone();
         let Insn::Send { recv, cd, block: send_block, ref args, caller_splat_length: None, reason, .. } = send_insn else {
             return None;
@@ -4848,14 +4848,22 @@ impl Function {
 
         let mid = unsafe { vm_ci_mid(ci) };
         let mut lookup_cme: *const rb_callable_method_entry_t = std::ptr::null();
+        let mut first_class = Qnil;
+        let mut multiple_classes = false;
         for profiled_type in summary.buckets().iter().filter(|pt| !pt.is_empty()) {
-            let cme = unsafe { rb_callable_method_entry(profiled_type.class(), mid) };
+            let klass = profiled_type.class();
+            if first_class == Qnil {
+                first_class = klass;
+            } else if klass != first_class {
+                multiple_classes = true;
+            }
+            let cme = unsafe { rb_callable_method_entry(klass, mid) };
             if cme.is_null() || (!lookup_cme.is_null() && cme != lookup_cme) {
                 return None;
             }
             lookup_cme = cme;
         }
-        if lookup_cme.is_null() {
+        if lookup_cme.is_null() || !multiple_classes {
             return None;
         }
         match (unsafe { METHOD_ENTRY_VISI(lookup_cme) }, flags & VM_CALL_FCALL != 0) {
@@ -4869,6 +4877,7 @@ impl Function {
         enum Target {
             Iseq(IseqPtr, SendDirectCall),
             Ivar(ID),
+            Cfunc,
         }
         let target = match unsafe { get_cme_def_type(cme) } {
             VM_METHOD_TYPE_ISEQ => {
@@ -4894,6 +4903,13 @@ impl Function {
                 Target::Iseq(iseq, call)
             }
             VM_METHOD_TYPE_IVAR if !has_block && args.is_empty() => Target::Ivar(unsafe { get_cme_def_body_attr_id(cme) }),
+            VM_METHOD_TYPE_CFUNC if !unspecializable_c_call_type(flags) && !unsafe { rb_zjit_method_tracing_currently_enabled() } => {
+                let cfunc_argc = unsafe { get_mct_argc(get_cme_def_body_cfunc(cme)) };
+                if cfunc_argc != -1 && usize::try_from(cfunc_argc) != Ok(args.len()) {
+                    return None;
+                }
+                Target::Cfunc
+            }
             _ => return None,
         };
 
@@ -4938,6 +4954,7 @@ impl Function {
                 })))
             }
             Target::Ivar(id) => self.push_insn(call_block, Insn::GetIvar { self_val: recv, id, ic: std::ptr::null(), state }),
+            Target::Cfunc => self.emit_cfunc_call_on_method_entry(call_block, recv, cd, cme, send_block, args, state),
         };
         self.push_insn(call_block, Insn::Jump(BranchEdge { target: join_block, args: vec![result] }));
 
@@ -4951,7 +4968,51 @@ impl Function {
         let result = self.push_insn(join_block, Insn::Param);
         self.insn_types[result] = types::BasicObject;
         self.make_equal_to(insn_id, result);
-        Some(join_block)
+        Some((join_block, result))
+    }
+
+    /// Call the C method `cme` for a receiver whose class is only known to resolve to it.
+    fn emit_cfunc_call_on_method_entry(&mut self, block: BlockId, recv: InsnId, cd: *const rb_call_data, cme: *const rb_callable_method_entry_t, send_block: Option<BlockHandler>, args: &[InsnId], state: InsnId) -> InsnId {
+        let cfunc = unsafe { get_cme_def_body_cfunc(cme) };
+        let cfunc_argc = unsafe { get_mct_argc(cfunc) };
+        let cfunc_ptr = unsafe { get_mct_func(cfunc) }.cast();
+        let name = unsafe { (*cme).called_id };
+        let props = ZJITState::get_method_annotations().get_cfunc_properties(cme).unwrap_or_default();
+        let no_block = send_block.is_none();
+        let elidable = no_block && props.elidable;
+        let owner = unsafe { (*cme).owner };
+        self.push_insn(block, Insn::PatchPoint { invariant: Invariant::NoTracePoint, state });
+        if no_block {
+            let tmp_block = self.new_block(u32::MAX);
+            let inline_recv = if unsafe { RB_TYPE_P(owner, RUBY_T_CLASS) } {
+                self.push_insn(tmp_block, Insn::RefineType { val: recv, new_type: Type::from_class_inexact(owner) })
+            } else {
+                recv
+            };
+            if let Some(replacement) = (props.inline)(self, tmp_block, inline_recv, args, state) {
+                let insns = std::mem::take(&mut self.blocks[tmp_block].insns);
+                self.blocks[block].insns.extend(insns);
+                self.remove_block(tmp_block);
+                if self.type_of(replacement).bit_equal(types::Any) {
+                    self.insn_types[replacement] = self.infer_type(replacement);
+                }
+                return replacement;
+            }
+            self.remove_block(tmp_block);
+            if props.leaf && props.no_gc {
+                let ccall = self.push_insn(block, Insn::CCall { cfunc: cfunc_ptr, recv, args: args.to_vec(), name, owner, return_type: props.return_type, elidable });
+                self.insn_types[ccall] = self.infer_type(ccall);
+                return ccall;
+            }
+        }
+        let call = if cfunc_argc == -1 {
+            Insn::CCallVariadic(Box::new(CCallVariadicData { cfunc: cfunc_ptr, recv, args: args.to_vec(), cme, name, state, exit_state: state, return_type: props.return_type, elidable, block: send_block }))
+        } else {
+            Insn::CCallWithFrame(Box::new(CCallWithFrameData { cd, cfunc: cfunc_ptr, recv, args: args.to_vec(), cme, name, state, exit_state: state, return_type: props.return_type, elidable, block: send_block }))
+        };
+        let ccall = self.push_insn(block, call);
+        self.insn_types[ccall] = self.infer_type(ccall);
+        ccall
     }
 
     fn profile_summary(&self, profiles: &ProfileOracle, recv: InsnId, state: InsnId) -> TypeDistributionSummary {
@@ -5508,9 +5569,19 @@ impl Function {
                 }
             }
         }
-        // In the fallthrough case, do a generic interpreter send and then join.
-        let fallback_send = self.push_insn_typed(fallback_block, Insn::Send { recv, cd, block: send_block, args, caller_splat_length, state, reason: SendPolymorphicFallback });
-        self.push_insn(fallback_block, Insn::Jump(BranchEdge { target: join_block, args: vec![fallback_send] }));
+        // In the fallthrough case, try a method-entry check before falling back to a generic send.
+        let fallback_send = self.new_insn(Insn::Send { recv, cd, block: send_block, args, caller_splat_length, state, reason: SendPolymorphicFallback });
+        self.insn_types[fallback_send] = self.infer_type(fallback_send);
+        let fallback_handled = self.polymorphic_summary(&self.profiles, recv, state)
+            .and_then(|summary| self.try_send_direct_on_method_entry(fallback_block, fallback_send, &summary, state))
+            .map(|(next_block, result)| {
+                self.push_insn(next_block, Insn::Jump(BranchEdge { target: join_block, args: vec![result] }));
+            })
+            .is_some();
+        if !fallback_handled {
+            self.push_insn_id(fallback_block, fallback_send);
+            self.push_insn(fallback_block, Insn::Jump(BranchEdge { target: join_block, args: vec![fallback_send] }));
+        }
         self.make_equal_to(insn_id, join_param);
         join_block
     }
@@ -6379,15 +6450,6 @@ impl Function {
                 let resolved = self.resolve(insn_id);
                 match resolved.insn(self) {
                     &Insn::Send { recv, cd, state, reason, .. } => {
-                        // The fallback of a polymorphic dispatch sees receiver classes outside the profile.
-                        if reason == SendPolymorphicFallback {
-                            if let Some(summary) = self.polymorphic_summary(&self.profiles, recv, state) {
-                                if let Some(next_block) = self.try_send_direct_on_method_entry(block, insn_id, &summary, state) {
-                                    block = next_block;
-                                    continue;
-                                }
-                            }
-                        }
                         let can_dispatch = matches!(reason, Uncategorized(_));
                         let class_statically_known = self.type_of(recv).runtime_exact_ruby_class().is_some();
                         // Don't do polymorphic dispatch if we already know the class statically; fall through.
@@ -6419,7 +6481,7 @@ impl Function {
                             | ReceiverTypeResolution::Megamorphic
                             | ReceiverTypeResolution::Polymorphic) => {
                                 let summary = self.profile_summary(&self.profiles, recv, state);
-                                if let Some(next_block) = self.try_send_direct_on_method_entry(block, insn_id, &summary, state) {
+                                if let Some((next_block, _)) = self.try_send_direct_on_method_entry(block, insn_id, &summary, state) {
                                     block = next_block;
                                     continue;
                                 }
