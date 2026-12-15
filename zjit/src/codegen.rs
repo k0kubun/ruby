@@ -921,7 +921,8 @@ fn gen_insn(cb: &mut CodeBlock, jit: &mut JITState, asm: &mut Assembler, functio
         Insn::ArrayPackBuffer { elements, fmt, buffer, state } => gen_array_pack_buffer(jit, asm, function, opnds!(elements), opnd!(fmt), (*buffer).map(|buffer| opnd!(buffer)), &function.frame_state(*state)),
         &Insn::DupArrayInclude { ary, target, state } => gen_dup_array_include(jit, asm, function, ary, opnd!(target), &function.frame_state(state)),
         Insn::ArrayHash { elements, state } => gen_opt_newarray_hash(jit, asm, function, opnds!(elements), &function.frame_state(*state)),
-        &Insn::IsA { val, class } => gen_is_a(jit, asm, opnd!(val), opnd!(class)),
+        &Insn::IsA { val, class } => gen_is_a(jit, asm, opnd!(val), opnd!(class), function.type_of(val).is_subtype(types::HeapBasicObject)),
+        &Insn::IsInstanceOf { val, class } => gen_is_instance_of(jit, asm, opnd!(val), opnd!(class), function.type_of(val).is_subtype(types::HeapBasicObject)),
         &Insn::ArrayMax { ref elements, state } => gen_array_max(jit, asm, function, opnds!(elements), &function.frame_state(state)),
         &Insn::ArrayMin { ref elements, state } => gen_array_min(jit, asm, function, opnds!(elements), &function.frame_state(state)),
         &Insn::Throw { throw_state, val, state } => no_output!(gen_throw(jit, asm, function, throw_state, opnd!(val), &function.frame_state(state))),
@@ -2835,7 +2836,7 @@ fn gen_dup_array_include(
     )
 }
 
-fn gen_is_a(jit: &mut JITState, asm: &mut Assembler, obj: Opnd, class: Opnd) -> lir::Opnd {
+fn gen_is_a(jit: &mut JITState, asm: &mut Assembler, obj: Opnd, class: Opnd, obj_is_heap: bool) -> lir::Opnd {
     // nil, true, and false are the only instances of their classes.
     let special_const = match class {
         Opnd::Value(value) if value == unsafe { rb_cNilClass } => Some((Qnil, "nil")),
@@ -2875,28 +2876,30 @@ fn gen_is_a(jit: &mut JITState, asm: &mut Assembler, obj: Opnd, class: Opnd) -> 
 
         let val = asm.load_mem(obj);
 
-        // Same checks as gen_guard_type
-        if let Some(immediate) = immediate {
-            if immediate.is_subtype(types::Fixnum) {
-                asm.test(val, Opnd::UImm(RUBY_FIXNUM_FLAG as u64));
-                asm.jnz(jit, result_edge(Qtrue.into()));
-            } else if immediate.is_subtype(types::Flonum) {
-                let masked = asm.and(val, Opnd::UImm(RUBY_FLONUM_MASK as u64));
-                asm.cmp(masked, Opnd::UImm(RUBY_FLONUM_FLAG as u64));
-                asm.je(jit, result_edge(Qtrue.into()));
-            } else {
-                asm.cmp(val.with_num_bits(8), Opnd::UImm(RUBY_SYMBOL_FLAG as u64));
-                asm.je(jit, result_edge(Qtrue.into()));
+        if !obj_is_heap {
+            // Same checks as gen_guard_type
+            if let Some(immediate) = immediate {
+                if immediate.is_subtype(types::Fixnum) {
+                    asm.test(val, Opnd::UImm(RUBY_FIXNUM_FLAG as u64));
+                    asm.jnz(jit, result_edge(Qtrue.into()));
+                } else if immediate.is_subtype(types::Flonum) {
+                    let masked = asm.and(val, Opnd::UImm(RUBY_FLONUM_MASK as u64));
+                    asm.cmp(masked, Opnd::UImm(RUBY_FLONUM_FLAG as u64));
+                    asm.je(jit, result_edge(Qtrue.into()));
+                } else {
+                    asm.cmp(val.with_num_bits(8), Opnd::UImm(RUBY_SYMBOL_FLAG as u64));
+                    asm.je(jit, result_edge(Qtrue.into()));
+                }
             }
+
+            // Other immediates -> definitely not the class
+            asm.test(val, Opnd::UImm(RUBY_IMMEDIATE_MASK as u64));
+            asm.jnz(jit, result_edge(Qfalse.into()));
+
+            // Qfalse -> definitely not the class
+            asm.cmp(val, Qfalse.into());
+            asm.je(jit, result_edge(Qfalse.into()));
         }
-
-        // Other immediates -> definitely not the class
-        asm.test(val, Opnd::UImm(RUBY_IMMEDIATE_MASK as u64));
-        asm.jnz(jit, result_edge(Qfalse.into()));
-
-        // Qfalse -> definitely not the class
-        asm.cmp(val, Qfalse.into());
-        asm.je(jit, result_edge(Qfalse.into()));
 
         // Heap object -> check builtin type
         let flags = asm.load(Opnd::mem(VALUE_BITS, val, RUBY_OFFSET_RBASIC_FLAGS));
@@ -2912,9 +2915,144 @@ fn gen_is_a(jit: &mut JITState, asm: &mut Assembler, obj: Opnd, class: Opnd) -> 
         let param = asm.new_block_param(VALUE_BITS);
         asm.current_block().add_parameter(param);
         param
+    } else if let Opnd::Value(target_class) = class {
+        if unsafe { RB_TYPE_P(target_class, RUBY_T_CLASS) } {
+            if target_class == unsafe { rb_cBasicObject } {
+                return Qtrue.into();
+            }
+            let target_depth = unsafe { rb_zjit_class_superclass_depth(target_class) };
+            let is_numeric = target_class == unsafe { rb_cNumeric };
+            // Exclude uninitialized Class.allocate (depth 0).
+            let imm_result = if target_depth == 0 {
+                None
+            } else if target_class == unsafe { rb_cObject } {
+                Some(Qtrue)
+            } else {
+                debug_assert!(is_numeric || !unsafe { rb_obj_is_kind_of(VALUE::fixnum_from_usize(0), target_class) }.test());
+                Some(Qfalse)
+            };
+            if let Some(imm_result) = imm_result {
+                asm_comment!(asm, "IsA via superclass display");
+                let hir_block_id = asm.current_block().hir_block_id;
+                let rpo_idx = asm.current_block().rpo_index;
+                let result_block = asm.new_block(hir_block_id, false, rpo_idx);
+                let result_edge = |v| Target::Block(Box::new(lir::BranchEdge {
+                    target: result_block,
+                    args: vec![v],
+                }));
+
+                let val = asm.load_mem(obj);
+                if !obj_is_heap {
+                    if is_numeric {
+                        // Fixnum (bit 0 = 1) and Flonum (bits 0..1 = 2) are the only immediate Numerics.
+                        asm.test(val, Opnd::UImm((RUBY_FIXNUM_FLAG | RUBY_FLONUM_FLAG) as u64));
+                        asm.jnz(jit, result_edge(Qtrue.into()));
+                    }
+                    asm.test(val, Opnd::UImm(RUBY_IMMEDIATE_MASK as u64));
+                    asm.jnz(jit, result_edge(imm_result.into()));
+                    asm.cmp(val, Qfalse.into());
+                    asm.je(jit, result_edge(imm_result.into()));
+                }
+
+                // Exact class match first, then O(1) superclass display check (class_search_class_ancestor).
+                let klass = asm.load(Opnd::mem(VALUE_BITS, val, RUBY_OFFSET_RBASIC_KLASS));
+                let target_reg = asm.load(class);
+                asm.cmp(klass, target_reg);
+                asm.je(jit, result_edge(Qtrue.into()));
+
+                let depth_offset = unsafe { rb_zjit_runtime_offsets.rclass_superclass_depth };
+                let superclasses_offset = unsafe { rb_zjit_runtime_offsets.rclass_superclasses };
+                let klass_depth = asm.load(Opnd::mem(16, klass, depth_offset));
+                asm.cmp(klass_depth, Opnd::UImm(target_depth as u64));
+                asm.jbe(jit, result_edge(Qfalse.into()));
+
+                let superclasses = asm.load(Opnd::mem(VALUE_BITS, klass, superclasses_offset));
+                let ancestor = asm.load(Opnd::mem(VALUE_BITS, superclasses, (target_depth as i32) * SIZEOF_VALUE_I32));
+                asm.cmp(ancestor, target_reg);
+                let result = asm.csel_e(Qtrue.into(), Qfalse.into());
+                asm.jmp(result_edge(result));
+
+                asm.set_current_block(result_block);
+                let label = jit.get_label(asm, result_block, hir_block_id);
+                asm.write_label(label);
+                let param = asm.new_block_param(VALUE_BITS);
+                asm.current_block().add_parameter(param);
+                return param;
+            }
+        }
+        asm_ccall!(asm, rb_obj_is_kind_of, obj, class)
     } else {
         asm_ccall!(asm, rb_obj_is_kind_of, obj, class)
     }
+}
+
+fn gen_is_instance_of(jit: &mut JITState, asm: &mut Assembler, obj: Opnd, class: Opnd, obj_is_heap: bool) -> lir::Opnd {
+    let special_const = match class {
+        Opnd::Value(value) if value == unsafe { rb_cNilClass } => Some((Qnil, "nil")),
+        Opnd::Value(value) if value == unsafe { rb_cTrueClass } => Some((Qtrue, "true")),
+        Opnd::Value(value) if value == unsafe { rb_cFalseClass } => Some((Qfalse, "false")),
+        _ => None,
+    };
+    if let Some((special_const, name)) = special_const {
+        asm_comment!(asm, "IsInstanceOf by matching {name}");
+        let val = asm.load_mem(obj);
+        asm.cmp(val, special_const.into());
+        return asm.csel_e(Qtrue.into(), Qfalse.into());
+    }
+
+    if let Opnd::Value(target_class) = class {
+        if !unsafe { RB_TYPE_P(target_class, RUBY_T_CLASS) } || target_class.is_singleton_class() {
+            return Qfalse.into();
+        }
+        asm_comment!(asm, "IsInstanceOf for constant class");
+        let hir_block_id = asm.current_block().hir_block_id;
+        let rpo_idx = asm.current_block().rpo_index;
+        let result_block = asm.new_block(hir_block_id, false, rpo_idx);
+        let result_edge = |v| Target::Block(Box::new(lir::BranchEdge {
+            target: result_block,
+            args: vec![v],
+        }));
+
+        let val = asm.load_mem(obj);
+        if !obj_is_heap {
+            if target_class == unsafe { rb_cInteger } {
+                asm.test(val, Opnd::UImm(RUBY_FIXNUM_FLAG as u64));
+                asm.jnz(jit, result_edge(Qtrue.into()));
+            } else if target_class == unsafe { rb_cFloat } {
+                let masked = asm.and(val, Opnd::UImm(RUBY_FLONUM_MASK as u64));
+                asm.cmp(masked, Opnd::UImm(RUBY_FLONUM_FLAG as u64));
+                asm.je(jit, result_edge(Qtrue.into()));
+            } else if target_class == unsafe { rb_cSymbol } {
+                asm.cmp(val.with_num_bits(8), Opnd::UImm(RUBY_SYMBOL_FLAG as u64));
+                asm.je(jit, result_edge(Qtrue.into()));
+            }
+            asm.test(val, Opnd::UImm(RUBY_IMMEDIATE_MASK as u64));
+            asm.jnz(jit, result_edge(Qfalse.into()));
+            asm.cmp(val, Qfalse.into());
+            asm.je(jit, result_edge(Qfalse.into()));
+        }
+
+        // Fast path: exact class match -> true; non-singleton mismatch -> false;
+        // singleton class mismatch -> rb_obj_is_instance_of() resolves real class.
+        let klass = asm.load(Opnd::mem(VALUE_BITS, val, RUBY_OFFSET_RBASIC_KLASS));
+        let target_reg = asm.load(class);
+        asm.cmp(klass, target_reg);
+        asm.je(jit, result_edge(Qtrue.into()));
+        let flags = asm.load(Opnd::mem(VALUE_BITS, klass, RUBY_OFFSET_RBASIC_FLAGS));
+        asm.test(flags, Opnd::UImm(RUBY_FL_SINGLETON as u64));
+        asm.jz(jit, result_edge(Qfalse.into()));
+        let slow_res = asm_ccall!(asm, rb_obj_is_instance_of, val, target_reg);
+        asm.jmp(result_edge(slow_res));
+
+        asm.set_current_block(result_block);
+        let label = jit.get_label(asm, result_block, hir_block_id);
+        asm.write_label(label);
+        let param = asm.new_block_param(VALUE_BITS);
+        asm.current_block().add_parameter(param);
+        return param;
+    }
+
+    asm_ccall!(asm, rb_obj_is_instance_of, obj, class)
 }
 
 /// Compile a new hash instruction

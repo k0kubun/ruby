@@ -1236,6 +1236,9 @@ pub enum Insn {
     /// Return Qtrue if `val` is an instance of `class`, else Qfalse.
     /// Equivalent to `class_search_ancestor(CLASS_OF(val), class)`.
     IsA { val: InsnId, class: InsnId },
+    /// Return Qtrue if `val` is a direct instance of `class` (a Class or Module), else Qfalse.
+    /// Equivalent to `rb_obj_is_instance_of(val, class)`.
+    IsInstanceOf { val: InsnId, class: InsnId },
     /// `case`/`when`/`rescue` match check for `pattern` against `target`.
     CheckMatch { target: InsnId, pattern: InsnId, flag: u32, state: InsnId },
 
@@ -1878,7 +1881,7 @@ macro_rules! for_each_operand_impl {
                 $visit_one!(*recv);
                 $visit_one!(*index);
             }
-            Insn::IsA { val, class } => {
+            Insn::IsA { val, class } | Insn::IsInstanceOf { val, class } => {
                 $visit_one!(*val);
                 $visit_one!(*class);
             }
@@ -2026,8 +2029,8 @@ impl Insn {
             Insn::GetConstantPath { .. } => effects::Any,
             Insn::IsBlockGiven { .. } => effects::Empty,
             Insn::FixnumBitCheck { .. } => effects::Empty,
-            // IsA needs to read the class of the value and traverse the class hierarchy, which we model as reading from Memory.
-            Insn::IsA { .. } => Effect::read_write(abstract_heaps::Memory, abstract_heaps::Empty),
+            // IsA/IsInstanceOf read the class of the value and traverse the class hierarchy.
+            Insn::IsA { .. } | Insn::IsInstanceOf { .. } => Effect::read_write(abstract_heaps::Memory, abstract_heaps::Empty),
             Insn::GetGlobal { .. } => effects::Any,
             Insn::SetGlobal { .. } => effects::Any,
             Insn::GetIvar { .. } => effects::Any,
@@ -2746,6 +2749,7 @@ impl<'a> std::fmt::Display for InsnPrinter<'a> {
             Insn::IncrCounter(counter) => write!(f, "IncrCounter {counter:?}"),
             Insn::CheckInterrupts { .. } => write!(f, "CheckInterrupts"),
             Insn::IsA { val, class } => write!(f, "IsA {val}, {class}"),
+            Insn::IsInstanceOf { val, class } => write!(f, "IsInstanceOf {val}, {class}"),
             Insn::BreakPoint => write!(f, "BreakPoint"),
             Insn::Unreachable => write!(f, "Unreachable"),
         }
@@ -4153,7 +4157,7 @@ impl Function {
             // The type of Snapshot doesn't really matter; it's never materialized. It's used only
             // as a reference for FrameState, which we use to generate side-exit code.
             Insn::Snapshot { .. } => types::Any,
-            Insn::IsA { .. } => types::BoolExact,
+            Insn::IsA { .. } | Insn::IsInstanceOf { .. } => types::BoolExact,
         }
     }
 
@@ -7918,6 +7922,23 @@ impl Function {
                             insn_id
                         }
                     }
+                    &Insn::IsInstanceOf { val, class } => 'is_instance_of: {
+                        let Some(class_value) = self.type_of(class).ruby_object() else {
+                            break 'is_instance_of insn_id;
+                        };
+                        if !unsafe { RB_TYPE_P(class_value, RUBY_T_CLASS) } || class_value.is_singleton_class() {
+                            break 'is_instance_of self.new_insn(Insn::Const { val: Const::Value(Qfalse) });
+                        }
+                        let val_type = self.type_of(val);
+                        if let Some(val_class) = val_type.runtime_exact_ruby_class() {
+                            let matched = unsafe { rb_class_real(val_class) } == class_value;
+                            self.new_insn(Insn::Const { val: Const::Value(if matched { Qtrue } else { Qfalse }) })
+                        } else if !val_type.could_be(Type::from_class_inexact(class_value)) {
+                            self.new_insn(Insn::Const { val: Const::Value(Qfalse) })
+                        } else {
+                            insn_id
+                        }
+                    }
                     &Insn::StringEqual { left, right } => {
                         // If both operands resolve to the same SSA value,
                         // String#== is guaranteed to be true.
@@ -9397,7 +9418,7 @@ impl Function {
             Insn::LoadFixnum { ptr, .. } => {
                 self.assert_subtype(insn_id, ptr, types::CPtr)
             },
-            Insn::IsA { val, class } => {
+            Insn::IsA { val, class } | Insn::IsInstanceOf { val, class } => {
                 self.assert_subtype(insn_id, val, types::BasicObject)?;
                 self.assert_subtype(insn_id, class, types::Class)
             }

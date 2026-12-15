@@ -2106,6 +2106,8 @@ pub type zjit_struct_offsets = u32;
 pub struct rb_zjit_runtime_offsets {
     pub ractor_newobj_cache: i32,
     pub ractor_objspace: i32,
+    pub rclass_superclass_depth: i32,
+    pub rclass_superclasses: i32,
 }
 pub const RSTRUCT_EMBED_LEN_MASK: ruby_rstruct_flags = 1040384;
 pub const RSTRUCT_EMBED_LEN_SHIFT: ruby_rstruct_flags = 13;
@@ -2263,6 +2265,7 @@ unsafe extern "C" {
         klass: VALUE,
     ) -> VALUE;
     pub fn rb_any_to_s(obj: VALUE) -> VALUE;
+    pub fn rb_obj_is_instance_of(obj: VALUE, klass: VALUE) -> VALUE;
     pub fn rb_obj_is_kind_of(obj: VALUE, klass: VALUE) -> VALUE;
     pub fn rb_obj_alloc(klass: VALUE) -> VALUE;
     pub fn rb_obj_frozen_p(obj: VALUE) -> VALUE;
@@ -2520,6 +2523,7 @@ unsafe extern "C" {
     pub fn rb_zjit_float_gt(x: VALUE, y: VALUE) -> VALUE;
     pub fn rb_zjit_float_ge(x: VALUE, y: VALUE) -> VALUE;
     pub fn rb_zjit_fix_sub_flo(x: VALUE, y: VALUE) -> VALUE;
+    pub fn rb_zjit_class_superclass_depth(klass: VALUE) -> u16;
     pub fn rb_iseq_encoded_size(iseq: *const rb_iseq_t) -> ::std::os::raw::c_uint;
     pub fn rb_iseq_pc_at_idx(iseq: *const rb_iseq_t, insn_idx: u32) -> *mut VALUE;
     pub fn rb_iseq_opcode_at_pc(iseq: *const rb_iseq_t, pc: *const VALUE) -> ::std::os::raw::c_int;

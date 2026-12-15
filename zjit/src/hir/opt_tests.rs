@@ -22400,6 +22400,22 @@ mod hir_opt_tests {
     }
 
     #[test]
+    fn test_specialize_instance_of_class() {
+        set_call_threshold(4);
+        eval(r#"
+            class Base; end
+            class Sub < Base; end
+            def test(o, other) = [o.instance_of?(Base), o.instance_of?(other.class)]
+            test(Base.new, Base.new)
+            test(Sub.new, Sub.new)
+        "#);
+        let hir = hir_string("test");
+        assert!(hir.contains("Const Value(false)"), "expected folded false in HIR:\n{hir}");
+        assert!(hir.contains("Const Value(true)"), "expected folded true in HIR:\n{hir}");
+        assert!(hir.contains("IsInstanceOf "), "expected IsInstanceOf in HIR:\n{hir}");
+    }
+
+    #[test]
     fn test_specialize_is_a_class_polymorphic() {
         set_call_threshold(4);
         eval(r#"

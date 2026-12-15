@@ -54,10 +54,14 @@ enum zjit_struct_offsets {
 struct rb_zjit_runtime_offsets {
     int32_t ractor_newobj_cache;
     int32_t ractor_objspace;
+    int32_t rclass_superclass_depth;
+    int32_t rclass_superclasses;
 };
 const struct rb_zjit_runtime_offsets rb_zjit_runtime_offsets = {
     .ractor_newobj_cache = offsetof(rb_ractor_t, newobj_cache),
     .ractor_objspace = offsetof(rb_ractor_t, objspace),
+    .rclass_superclass_depth = offsetof(struct RClass_and_rb_classext_t, classext.superclass_depth),
+    .rclass_superclasses = offsetof(struct RClass_and_rb_classext_t, classext.superclasses),
 };
 
 // Special JITFrame used by all C method calls. We don't control the native
@@ -636,6 +640,12 @@ rb_zjit_fix_sub_flo(VALUE x, VALUE y)
         return DBL2NUM((double)FIX2LONG(x) - RFLOAT_VALUE(y));
     }
     return LONG2NUM(FIX2LONG(x) - FIX2LONG(y));
+}
+
+uint16_t
+rb_zjit_class_superclass_depth(VALUE klass)
+{
+    return RCLASS_SUPERCLASS_DEPTH(klass);
 }
 
 STATIC_ASSERT(rarray_heap_capa_offset, offsetof(struct RArray, as.heap.aux.capa) == 24);

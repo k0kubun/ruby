@@ -3412,6 +3412,73 @@ fn test_array_push_inline_fast_path() {
 }
 
 #[test]
+fn test_is_a_superclass_display() {
+    assert_snapshot!(inspect("
+        class IsABase; end
+        class IsASub < IsABase; end
+        class IsAGrand < IsASub; end
+        class IsAOther; end
+        class IsABasic < BasicObject; end
+        def is_base(x) = x.is_a?(IsABase)
+        def eqq_base(x) = IsABase === x
+        def eqq_obj(x) = Object === x
+        def eqq_basic(x) = BasicObject === x
+        def eqq_basic_sub(x) = IsABasic === x
+        def eqq_numeric(x) = Numeric === x
+        b = IsABase.new; s = IsASub.new; g = IsAGrand.new; o = IsAOther.new; bo = IsABasic.new
+        s_sing = IsASub.new; s_sing.singleton_class
+        o_sing = IsAOther.new; o_sing.singleton_class
+        2.times { is_base(b); eqq_base(b); eqq_obj(b); eqq_basic(b); eqq_basic_sub(bo); eqq_numeric(1) }
+        [
+          [b, s, g, s_sing, o, o_sing, 1, 1.5, :a, nil, true, false].map { is_base(it) },
+          [b, s, g, s_sing, o, o_sing, bo, 1, 1.5, :a, nil, true, false].map { eqq_base(it) },
+          [b, bo, 1, 1.5, :a, nil, true, false].map { eqq_obj(it) },
+          [b, bo, 1, nil, false].map { eqq_basic(it) },
+          [bo, b, 1, nil].map { eqq_basic_sub(it) },
+          [1, 1.5, 1 << 80, 1e308, Rational(1, 2), :a, nil, true, false, b].map { eqq_numeric(it) },
+        ]
+    "), @"[[true, true, true, true, false, false, false, false, false, false, false, false], [true, true, true, true, false, false, false, false, false, false, false, false, false], [true, false, true, true, true, true, true, true], [true, true, true, true, true], [true, false, false, false], [true, true, true, true, true, false, false, false, false, false]]");
+}
+
+#[test]
+fn test_instance_of_inline() {
+    assert_snapshot!(inspect(r#"
+        class IoBase; end
+        class IoSub < IoBase; end
+        module IoMod; end
+        def io_base(x) = x.instance_of?(IoBase)
+        def io_str(x) = x.instance_of?(String)
+        def io_int(x) = x.instance_of?(Integer)
+        def io_flt(x) = x.instance_of?(Float)
+        def io_sym(x) = x.instance_of?(Symbol)
+        def io_nil(x) = x.instance_of?(NilClass)
+        def io_cls(x) = x.instance_of?(Class)
+        def io_mod(x) = x.instance_of?(IoMod)
+        def io_dyn(x, c) = x.instance_of?(c)
+        b = IoBase.new; s = IoSub.new
+        b_sing = IoBase.new; b_sing.singleton_class
+        s_sing = IoSub.new; s_sing.singleton_class
+        str = +"hi"; str_sing = +"hi"; str_sing.singleton_class
+        dyn_sym = ("dyn_sym_" + Process.pid.to_s).to_sym
+        [b, s].each do |v|
+          io_base(v); io_str(v); io_int(v); io_flt(v); io_sym(v); io_nil(v); io_cls(v); io_mod(v)
+          io_dyn(v, IoBase); io_dyn(v, IoMod)
+        end
+        [
+          [b, s, b_sing, s_sing, 1, nil, false].map { io_base(it) },
+          [str, str_sing, b, 1, nil].map { io_str(it) },
+          [1, 1 << 80, 1.5, nil].map { io_int(it) },
+          [1.5, 1e308, 1, nil].map { io_flt(it) },
+          [:a, dyn_sym, str, nil].map { io_sym(it) },
+          [nil, false, true, 0].map { io_nil(it) },
+          [String, IoBase, b].map { io_cls(it) },
+          [b, IoMod].map { io_mod(it) },
+          [io_dyn(b, IoBase), io_dyn(s, IoBase), io_dyn(b_sing, IoBase), io_dyn(b, IoMod), (io_dyn(b, 123) rescue $!.class)],
+        ]
+    "#), @"[[true, false, true, false, false, false, false], [true, true, false, false, false], [true, true, false, false], [true, true, false, false], [true, true, false, false], [true, false, false, false], [true, true, false], [false, false], [true, false, true, false, TypeError]]");
+}
+
+#[test]
 fn test_send_symbol_block_arg() {
     assert_snapshot!(inspect("
         def test = [1, 2].map(&:to_s)
