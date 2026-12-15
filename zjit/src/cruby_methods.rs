@@ -300,6 +300,10 @@ pub fn init() -> Annotations {
     annotate!(rb_cFloat, "-", inline_float_minus);
     annotate!(rb_cFloat, "*", inline_float_mul);
     annotate!(rb_cFloat, "/", inline_float_div);
+    annotate!(rb_cFloat, "<", inline_float_lt);
+    annotate!(rb_cFloat, "<=", inline_float_le);
+    annotate!(rb_cFloat, ">", inline_float_gt);
+    annotate!(rb_cFloat, ">=", inline_float_ge);
     annotate!(rb_cFloat, "to_i", inline_float_to_i);
     annotate!(rb_cFloat, "to_int", inline_float_to_i);
     annotate!(rb_cFloat, "==", inline_float_eq);
@@ -912,16 +916,12 @@ fn try_inline_float_op(fun: &mut hir::Function, block: hir::BlockId, f: &dyn Fn(
     if !unsafe { rb_BASIC_OP_UNREDEFINED_P(bop, FLOAT_REDEFINED_OP_FLAG) } {
         return None;
     }
-    // Receiver must be Flonum (cheap tag check: (val & 3) == 2).
-    // The other operand can be Flonum or Fixnum since rb_float_plus/minus/mul/div
-    // handle both via fast paths (FIXNUM_P check + cast to double).
-    // HeapFloat falls back to CCallWithFrame via the default Send path.
-    if fun.likely_a(recv, types::Flonum, state)
-        && (fun.likely_a(other, types::Flonum, state) || fun.likely_a(other, types::Fixnum, state))
-    {
+    // Receiver must be Flonum; rhs can be Flonum or Fixnum (single `test val, 3` guard)
+    // since rb_float_plus/minus/mul/div and rb_zjit_float_{lt,le,gt,ge} handle both.
+    let flonum_or_fixnum = types::Flonum.union(types::Fixnum);
+    if fun.likely_a(recv, types::Flonum, state) && fun.likely_a(other, flonum_or_fixnum, state) {
         let recv = coerce_float_op_operand(fun, block, recv, types::Flonum, state);
-        let other_type = if fun.likely_a(other, types::Flonum, state) { types::Flonum } else { types::Fixnum };
-        let other = coerce_float_op_operand(fun, block, other, other_type, state);
+        let other = coerce_float_op_operand(fun, block, other, flonum_or_fixnum, state);
         return Some(fun.push_insn(block, f(recv, other)));
     }
     None
@@ -953,6 +953,38 @@ fn inline_float_mul(fun: &mut hir::Function, block: hir::BlockId, recv: hir::Ins
 fn inline_float_div(fun: &mut hir::Function, block: hir::BlockId, recv: hir::InsnId, args: &[hir::InsnId], state: hir::InsnId) -> Option<hir::InsnId> {
     let &[other] = args else { return None; };
     try_inline_float_op(fun, block, &|recv, other| hir::Insn::FloatDiv { recv, other, state }, BOP_DIV, recv, other, state)
+}
+
+fn float_cmp_ccall(cfunc: *const u8, name: ID, recv: hir::InsnId, other: hir::InsnId) -> hir::Insn {
+    hir::Insn::CCall {
+        cfunc,
+        recv,
+        args: vec![other],
+        name,
+        owner: unsafe { rb_cFloat },
+        return_type: types::BoolExact,
+        elidable: true,
+    }
+}
+
+fn inline_float_lt(fun: &mut hir::Function, block: hir::BlockId, recv: hir::InsnId, args: &[hir::InsnId], state: hir::InsnId) -> Option<hir::InsnId> {
+    let &[other] = args else { return None; };
+    try_inline_float_op(fun, block, &|r, o| float_cmp_ccall(rb_zjit_float_lt as _, ID!(rb_zjit_float_lt), r, o), BOP_LT, recv, other, state)
+}
+
+fn inline_float_le(fun: &mut hir::Function, block: hir::BlockId, recv: hir::InsnId, args: &[hir::InsnId], state: hir::InsnId) -> Option<hir::InsnId> {
+    let &[other] = args else { return None; };
+    try_inline_float_op(fun, block, &|r, o| float_cmp_ccall(rb_zjit_float_le as _, ID!(rb_zjit_float_le), r, o), BOP_LE, recv, other, state)
+}
+
+fn inline_float_gt(fun: &mut hir::Function, block: hir::BlockId, recv: hir::InsnId, args: &[hir::InsnId], state: hir::InsnId) -> Option<hir::InsnId> {
+    let &[other] = args else { return None; };
+    try_inline_float_op(fun, block, &|r, o| float_cmp_ccall(rb_zjit_float_gt as _, ID!(rb_zjit_float_gt), r, o), BOP_GT, recv, other, state)
+}
+
+fn inline_float_ge(fun: &mut hir::Function, block: hir::BlockId, recv: hir::InsnId, args: &[hir::InsnId], state: hir::InsnId) -> Option<hir::InsnId> {
+    let &[other] = args else { return None; };
+    try_inline_float_op(fun, block, &|r, o| float_cmp_ccall(rb_zjit_float_ge as _, ID!(rb_zjit_float_ge), r, o), BOP_GE, recv, other, state)
 }
 
 fn inline_float_to_i(fun: &mut hir::Function, block: hir::BlockId, recv: hir::InsnId, args: &[hir::InsnId], state: hir::InsnId) -> Option<hir::InsnId> {
@@ -1026,19 +1058,39 @@ fn inline_integer_eq(fun: &mut hir::Function, block: hir::BlockId, recv: hir::In
     None
 }
 
+fn try_inline_fixnum_flonum_op(fun: &mut hir::Function, block: hir::BlockId, f: &dyn Fn(hir::InsnId, hir::InsnId) -> hir::Insn, recv: hir::InsnId, other: hir::InsnId, state: hir::InsnId) -> Option<hir::InsnId> {
+    if fun.likely_a(recv, types::Fixnum, state) && fun.likely_a(other, types::Flonum, state) {
+        let recv = coerce_float_op_operand(fun, block, recv, types::Fixnum, state);
+        let other = coerce_float_op_operand(fun, block, other, types::Flonum, state);
+        return Some(fun.push_insn(block, f(recv, other)));
+    }
+    None
+}
+
 fn inline_integer_plus(fun: &mut hir::Function, block: hir::BlockId, recv: hir::InsnId, args: &[hir::InsnId], state: hir::InsnId) -> Option<hir::InsnId> {
     let &[other] = args else { return None; };
     try_inline_fixnum_op(fun, block, &|left, right| hir::Insn::FixnumAdd { left, right, state }, BOP_PLUS, recv, other, state)
+        .or_else(|| try_inline_fixnum_flonum_op(fun, block, &|r, o| hir::Insn::FloatAdd { recv: o, other: r, state }, recv, other, state))
 }
 
 fn inline_integer_minus(fun: &mut hir::Function, block: hir::BlockId, recv: hir::InsnId, args: &[hir::InsnId], state: hir::InsnId) -> Option<hir::InsnId> {
     let &[other] = args else { return None; };
     try_inline_fixnum_op(fun, block, &|left, right| hir::Insn::FixnumSub { left, right, state }, BOP_MINUS, recv, other, state)
+        .or_else(|| {
+            let flonum_or_fixnum = types::Flonum.union(types::Fixnum);
+            if fun.likely_a(recv, types::Fixnum, state) && fun.likely_a(other, flonum_or_fixnum, state) {
+                let recv = coerce_float_op_operand(fun, block, recv, types::Fixnum, state);
+                let other = coerce_float_op_operand(fun, block, other, flonum_or_fixnum, state);
+                return Some(fun.push_insn(block, hir::Insn::FloatSub { recv, other, state }));
+            }
+            None
+        })
 }
 
 fn inline_integer_mult(fun: &mut hir::Function, block: hir::BlockId, recv: hir::InsnId, args: &[hir::InsnId], state: hir::InsnId) -> Option<hir::InsnId> {
     let &[other] = args else { return None; };
     try_inline_fixnum_op(fun, block, &|left, right| hir::Insn::FixnumMult { left, right, state }, BOP_MULT, recv, other, state)
+        .or_else(|| try_inline_fixnum_flonum_op(fun, block, &|r, o| hir::Insn::FloatMul { recv: o, other: r, state }, recv, other, state))
 }
 
 fn inline_integer_div(fun: &mut hir::Function, block: hir::BlockId, recv: hir::InsnId, args: &[hir::InsnId], state: hir::InsnId) -> Option<hir::InsnId> {
@@ -1079,21 +1131,25 @@ fn inline_integer_anybits_p(fun: &mut hir::Function, block: hir::BlockId, recv: 
 fn inline_integer_gt(fun: &mut hir::Function, block: hir::BlockId, recv: hir::InsnId, args: &[hir::InsnId], state: hir::InsnId) -> Option<hir::InsnId> {
     let &[other] = args else { return None; };
     try_inline_fixnum_op(fun, block, &|left, right| hir::Insn::FixnumGt { left, right }, BOP_GT, recv, other, state)
+        .or_else(|| try_inline_fixnum_flonum_op(fun, block, &|r, o| float_cmp_ccall(rb_zjit_float_lt as _, ID!(rb_zjit_float_lt), o, r), recv, other, state))
 }
 
 fn inline_integer_ge(fun: &mut hir::Function, block: hir::BlockId, recv: hir::InsnId, args: &[hir::InsnId], state: hir::InsnId) -> Option<hir::InsnId> {
     let &[other] = args else { return None; };
     try_inline_fixnum_op(fun, block, &|left, right| hir::Insn::FixnumGe { left, right }, BOP_GE, recv, other, state)
+        .or_else(|| try_inline_fixnum_flonum_op(fun, block, &|r, o| float_cmp_ccall(rb_zjit_float_le as _, ID!(rb_zjit_float_le), o, r), recv, other, state))
 }
 
 fn inline_integer_lt(fun: &mut hir::Function, block: hir::BlockId, recv: hir::InsnId, args: &[hir::InsnId], state: hir::InsnId) -> Option<hir::InsnId> {
     let &[other] = args else { return None; };
     try_inline_fixnum_op(fun, block, &|left, right| hir::Insn::FixnumLt { left, right }, BOP_LT, recv, other, state)
+        .or_else(|| try_inline_fixnum_flonum_op(fun, block, &|r, o| float_cmp_ccall(rb_zjit_float_gt as _, ID!(rb_zjit_float_gt), o, r), recv, other, state))
 }
 
 fn inline_integer_le(fun: &mut hir::Function, block: hir::BlockId, recv: hir::InsnId, args: &[hir::InsnId], state: hir::InsnId) -> Option<hir::InsnId> {
     let &[other] = args else { return None; };
     try_inline_fixnum_op(fun, block, &|left, right| hir::Insn::FixnumLe { left, right }, BOP_LE, recv, other, state)
+        .or_else(|| try_inline_fixnum_flonum_op(fun, block, &|r, o| float_cmp_ccall(rb_zjit_float_ge as _, ID!(rb_zjit_float_ge), o, r), recv, other, state))
 }
 
 fn inline_integer_lshift(fun: &mut hir::Function, block: hir::BlockId, recv: hir::InsnId, args: &[hir::InsnId], state: hir::InsnId) -> Option<hir::InsnId> {

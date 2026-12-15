@@ -2521,6 +2521,11 @@ unsafe extern "C" {
     pub fn rb_zjit_sym_start_with(sym: VALUE, prefix: VALUE) -> VALUE;
     pub fn rb_zjit_sym_end_with(sym: VALUE, suffix: VALUE) -> VALUE;
     pub fn rb_zjit_str_include(str_: VALUE, substr: VALUE) -> VALUE;
+    pub fn rb_zjit_float_lt(x: VALUE, y: VALUE) -> VALUE;
+    pub fn rb_zjit_float_le(x: VALUE, y: VALUE) -> VALUE;
+    pub fn rb_zjit_float_gt(x: VALUE, y: VALUE) -> VALUE;
+    pub fn rb_zjit_float_ge(x: VALUE, y: VALUE) -> VALUE;
+    pub fn rb_zjit_fix_sub_flo(x: VALUE, y: VALUE) -> VALUE;
     pub fn rb_iseq_encoded_size(iseq: *const rb_iseq_t) -> ::std::os::raw::c_uint;
     pub fn rb_iseq_pc_at_idx(iseq: *const rb_iseq_t, insn_idx: u32) -> *mut VALUE;
     pub fn rb_iseq_opcode_at_pc(iseq: *const rb_iseq_t, pc: *const VALUE) -> ::std::os::raw::c_int;

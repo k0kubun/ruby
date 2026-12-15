@@ -4100,7 +4100,13 @@ impl Function {
             }
             Insn::FixnumMod  { .. } => types::Fixnum,
             Insn::FloatAdd   { .. } => types::Float,
-            Insn::FloatSub   { .. } => types::Float,
+            Insn::FloatSub   { recv, other, .. } => {
+                if self.type_of(*recv).is_subtype(types::Fixnum) && !self.type_of(*other).is_subtype(types::Flonum) {
+                    types::Float.union(types::Integer)
+                } else {
+                    types::Float
+                }
+            }
             Insn::FloatMul   { .. } => types::Float,
             Insn::FloatDiv   { .. } => types::Float,
             Insn::FloatToInt { .. } => types::Integer,
@@ -9291,13 +9297,20 @@ impl Function {
                 self.assert_subtype(insn_id, high, fixnum_or_nil)
             }
             Insn::FloatAdd { recv, other, .. }
-            | Insn::FloatSub { recv, other, .. }
             | Insn::FloatMul { recv, other, .. }
             | Insn::FloatDiv { recv, other, .. }
             => {
                 self.assert_subtype(insn_id, recv, types::Flonum)?;
                 // other can be Flonum or Fixnum (rb_float_plus etc. handle both)
                 self.assert_subtype(insn_id, other, types::Flonum.union(types::Fixnum))
+            }
+            Insn::FloatSub { recv, other, .. } => {
+                if self.type_of(recv).is_subtype(types::Fixnum) {
+                    self.assert_subtype(insn_id, other, types::Flonum.union(types::Fixnum))
+                } else {
+                    self.assert_subtype(insn_id, recv, types::Flonum)?;
+                    self.assert_subtype(insn_id, other, types::Flonum.union(types::Fixnum))
+                }
             }
             Insn::FloatToInt { recv, .. } => {
                 self.assert_subtype(insn_id, recv, types::Flonum)

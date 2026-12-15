@@ -1949,6 +1949,10 @@ pub(crate) mod ids {
         name: rb_zjit_sym_start_with
         name: rb_zjit_sym_end_with
         name: rb_zjit_str_include
+        name: rb_zjit_float_lt
+        name: rb_zjit_float_le
+        name: rb_zjit_float_gt
+        name: rb_zjit_float_ge
         name: rb_ivar_get_at_no_ractor_check
         name: rb_jit_io_buffer_readable_ptr
         name: rb_jit_ruby2_keywords_splat_p
