@@ -14072,6 +14072,117 @@ mod hir_opt_tests {
     }
 
     #[test]
+    fn test_send_constant_method_name() {
+        eval("
+            class C
+              def target(x) = x + 1
+              def test(x) = send(:target, x)
+            end
+            c = C.new
+            c.test(1)
+            c.test(2)
+        ");
+        assert_snapshot!(hir_string_proc("C.new.method(:test)"), @"
+        fn test@<compiled>:4:
+        bb1():
+          EntryPoint interpreter
+          v1:HeapBasicObject = LoadSelf
+          v2:CPtr = LoadSP
+          v3:BasicObject = LoadField v2, :x@0x1000
+          Jump bb3(v1, v3)
+        bb2():
+          EntryPoint JIT(0)
+          v6:HeapBasicObject = LoadArg :self@0
+          v7:BasicObject = LoadArg :x@1
+          Jump bb3(v6, v7)
+        bb3(v9:HeapBasicObject, v10:BasicObject):
+          v15:StaticSymbol[:target] = Const Value(VALUE(0x1008))
+          PatchPoint NoSingletonClass(C@0x1010)
+          PatchPoint MethodRedefined(C@0x1010, send@0x1018, cme:0x1020)
+          v28:ObjectSubclass[class_exact:C] = GuardType v9, ObjectSubclass[class_exact:C] recompile
+          PatchPoint MethodRedefined(C@0x1010, target@0x1048, cme:0x1050)
+          PushInlineFrame :target, v28 (0x1078), num_args=1
+          v39:Fixnum[1] = Const Value(1)
+          PatchPoint MethodRedefined(Integer@0x1098, +@0x10a0, cme:0x10a8)
+          v52:Fixnum = GuardType v10, Fixnum recompile
+          v53:Fixnum = FixnumAdd v52, v39
+          PopInlineFrame
+          PatchPoint NoEPEscape(test)
+          CheckInterrupts
+          Return v53
+        ");
+    }
+
+    #[test]
+    fn test_send_profiled_method_names() {
+        set_call_threshold(3);
+        eval("
+            class C
+              def a(x) = x + 1
+              def b(x) = x + 2
+              def test(name, x) = send(name, x)
+            end
+            c = C.new
+            c.test(:a, 1)
+            c.test(:b, 2)
+            c.test(:a, 3)
+        ");
+        assert_snapshot!(hir_string_proc("C.new.method(:test)"), @"
+        fn test@<compiled>:5:
+        bb1():
+          EntryPoint interpreter
+          v1:HeapBasicObject = LoadSelf
+          v2:CPtr = LoadSP
+          v3:BasicObject = LoadField v2, :name@0x1000
+          v4:BasicObject = LoadField v2, :x@0x1001
+          Jump bb3(v1, v3, v4)
+        bb2():
+          EntryPoint JIT(0)
+          v7:HeapBasicObject = LoadArg :self@0
+          v8:BasicObject = LoadArg :name@1
+          v9:BasicObject = LoadArg :x@2
+          Jump bb3(v7, v8, v9)
+        bb3(v11:HeapBasicObject, v12:BasicObject, v13:BasicObject):
+          PatchPoint NoSingletonClass(C@0x1008)
+          PatchPoint MethodRedefined(C@0x1008, send@0x1010, cme:0x1018)
+          v30:ObjectSubclass[class_exact:C] = GuardType v11, ObjectSubclass[class_exact:C] recompile
+          v32:StaticSymbol[:b] = Const Value(VALUE(0x1040))
+          v33:CBool = IsBitEqual v12, v32
+          CondBranch v33, bb5(), bb6()
+        bb5():
+          PatchPoint MethodRedefined(C@0x1008, b@0x1048, cme:0x1050)
+          PushInlineFrame :b, v30 (0x1078), num_args=1
+          v54:Fixnum[2] = Const Value(2)
+          PatchPoint MethodRedefined(Integer@0x1098, +@0x10a0, cme:0x10a8)
+          v85:Fixnum = GuardType v13, Fixnum recompile
+          v86:Fixnum = FixnumAdd v85, v54
+          PopInlineFrame
+          Jump bb4(v86)
+        bb6():
+          v38:StaticSymbol[:a] = Const Value(VALUE(0x10d0))
+          v39:CBool = IsBitEqual v12, v38
+          CondBranch v39, bb7(), bb8()
+        bb7():
+          PatchPoint MethodRedefined(C@0x1008, a@0x10d8, cme:0x10e0)
+          PushInlineFrame :a, v30 (0x1108), num_args=1
+          v72:Fixnum[1] = Const Value(1)
+          PatchPoint MethodRedefined(Integer@0x1098, +@0x10a0, cme:0x10a8)
+          v89:Fixnum = GuardType v13, Fixnum recompile
+          v90:Fixnum = FixnumAdd v89, v72
+          PopInlineFrame
+          Jump bb4(v90)
+        bb8():
+          v44:BasicObject = Send v30, :send, v12, v13 # SendFallbackReason: Send: send name is not a profiled method name
+          Jump bb4(v44)
+        bb4(v46:BasicObject):
+          PatchPoint NoEPEscape(test)
+          CheckInterrupts
+          Return v46
+        ");
+    }
+
+
+    #[test]
     fn test_do_not_optimize_send_with_block_forwarding() {
         eval(r#"
             def test(&block) = [].map(&block)
