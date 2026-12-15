@@ -24525,7 +24525,7 @@ mod hir_opt_tests {
     }
 
     #[test]
-    fn dont_optimize_call_to_protected_method_iseq() {
+    fn guard_call_to_protected_method_iseq() {
         eval(r#"
             class C
               protected def secret = 42
@@ -24548,9 +24548,15 @@ mod hir_opt_tests {
           PatchPoint SingleRactorMode
           PatchPoint StableConstantNames(0x1000, Obj)
           v12:ObjectSubclass[VALUE(0x1008)] = Const Value(VALUE(0x1008))
-          v14:BasicObject = Send v12, :secret # SendFallbackReason: Send: method private or protected and no FCALL
+          PatchPoint NoSingletonClass(C@0x1010)
+          PatchPoint MethodRedefined(C@0x1010, secret@0x1018, cme:0x1020)
+          v24:BasicObject = LoadSelf
+          v25:ClassSubclass[C@0x1010] = Const Value(VALUE(0x1010))
+          v26:BoolExact = IsA v24, v25
+          v27:TrueClass = GuardBitEquals v26, Value(true)
+          v28:Fixnum[42] = Const Value(42)
           CheckInterrupts
-          Return v14
+          Return v28
         ");
     }
 

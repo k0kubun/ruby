@@ -3479,6 +3479,37 @@ fn test_instance_of_inline() {
 }
 
 #[test]
+fn test_protected_send_guard() {
+    assert_snapshot!(inspect("
+        module ProtMod
+          def call_prot(other) = [other.prot_iseq, other.prot_attr]
+          protected
+          def prot_mod_m = :mod
+        end
+        class ProtBase
+          include ProtMod
+          def initialize(v) = @prot_attr = v
+          def call_mod(other) = other.prot_mod_m
+          protected
+          def prot_iseq = :base
+          attr_accessor :prot_attr
+        end
+        class ProtSub < ProtBase; end
+        class ProtStranger
+          include ProtMod
+        end
+        b = ProtBase.new(10); s = ProtSub.new(20); st = ProtStranger.new
+        2.times { b.call_prot(s); b.call_mod(s) }
+        [
+          b.call_prot(s),
+          s.call_prot(b),
+          b.call_mod(s),
+          (st.call_prot(b) rescue $!.class),
+        ]
+    "), @"[[:base, 20], [:base, 10], :mod, NoMethodError]");
+}
+
+#[test]
 fn test_send_symbol_block_arg() {
     assert_snapshot!(inspect("
         def test = [1, 2].map(&:to_s)

@@ -654,6 +654,7 @@ pub enum SideExitReason {
     GuardGreaterEq,
     GuardIOBufferReadable,
     GuardSuperMethodEntry,
+    ProtectedCheckFailed,
     PatchPoint(Invariant),
     CalleeSideExit,
     Interrupt,
@@ -1233,8 +1234,8 @@ pub enum Insn {
     /// Test the bit at index of val, a Fixnum.
     /// Return Qtrue if the bit is set, else Qfalse.
     FixnumBitCheck { val: InsnId, index: u8 },
-    /// Return Qtrue if `val` is an instance of `class`, else Qfalse.
-    /// Equivalent to `class_search_ancestor(CLASS_OF(val), class)`.
+    /// Return Qtrue if `val` is kind_of? `class` (a Class or Module), else Qfalse.
+    /// Equivalent to `rb_obj_is_kind_of(val, class)`.
     IsA { val: InsnId, class: InsnId },
     /// Return Qtrue if `val` is a direct instance of `class` (a Class or Module), else Qfalse.
     /// Equivalent to `rb_obj_is_instance_of(val, class)`.
@@ -5487,6 +5488,23 @@ impl Function {
         (join_block, block_handler)
     }
 
+    /// Check protected visibility only after committing to an optimized send.
+    fn guard_protected_send(&mut self, block: BlockId, defined_class: Option<VALUE>, state: InsnId) {
+        let Some(defined_class) = defined_class else { return };
+        let caller_self = self.load_self(block);
+        // IsA constants cannot be internal ICLASS objects.
+        let defined_class = if defined_class.builtin_type() == RUBY_T_ICLASS { defined_class.class_of() } else { defined_class };
+        let class = self.push_insn(block, Insn::Const { val: Const::Value(defined_class) });
+        let allowed = self.push_insn(block, Insn::IsA { val: caller_self, class });
+        self.push_insn(block, Insn::GuardBitEquals {
+            val: allowed,
+            expected: Const::Value(Qtrue),
+            reason: Box::new(SideExitReason::ProtectedCheckFailed),
+            state,
+            recompile: None,
+        });
+    }
+
     fn type_specialize_send(&mut self, mut block: BlockId, insn_id: InsnId, recv_spec: SpecializedReceiver, method: ResolvedMethod) -> Result<(BlockId, InsnId), SendFallbackReason> {
         let (mut recv, cd, state, send_block, caller_splat_length, mut args) = match self.resolve(insn_id).insn(self) {
             &Insn::Send { recv, cd, state, block, caller_splat_length, ref args, .. } => (recv, cd, state, block, caller_splat_length, args.to_vec()),
@@ -5501,12 +5519,19 @@ impl Function {
         let mid = unsafe { vm_ci_mid(ci) };
         let ResolvedMethod { lookup_cme, cme, def_type } = method;
         let visibility = unsafe { METHOD_ENTRY_VISI(lookup_cme) };
-        match (visibility, flags & VM_CALL_FCALL != 0) {
-            (METHOD_VISI_PUBLIC, _) => {}
-            (METHOD_VISI_PRIVATE, true) => {}
-            (METHOD_VISI_PROTECTED, true) => {}
+        let protected_class = match (visibility, flags & VM_CALL_FCALL != 0) {
+            (METHOD_VISI_PUBLIC, _) => None,
+            (METHOD_VISI_PRIVATE, true) => None,
+            (METHOD_VISI_PROTECTED, true) => None,
+            (METHOD_VISI_PROTECTED, false) if self.frame_depth(state) == 0 && !matches!(unsafe { get_cme_def_type(lookup_cme) }, VM_METHOD_TYPE_REFINED | VM_METHOD_TYPE_ALIAS) => {
+                // The VM checks the actual caller self, not the receiver or
+                // the ISEQ owner. Inlined frames need an SSA self operand;
+                // keep those calls dynamic rather than load the outer self.
+                // Protected aliases and refinements stay dynamic as well.
+                Some(unsafe { (*lookup_cme).defined_class })
+            }
             _ => return Err(SendNotOptimizedNeedPermission),
-        }
+        };
 
         // Check if we can optimize `foo(&block)` to a direct send: either `block` is
         // nil (strip it and send without a block), `block` is monomorphically an
@@ -5667,6 +5692,7 @@ impl Function {
             if let Some(profiled_type) = recv_spec.speculated_type() {
                 recv = self.guard_type_recompile(block, recv, Type::from_profiled_type(profiled_type), state, Recompile);
             }
+            self.guard_protected_send(block, protected_class, state);
 
             if let Some(block_arg) = forwarded_block_arg {
                 let (join_block, block_handler) = self.emit_forwarded_block_handler(block, block_arg, state);
@@ -5711,6 +5737,7 @@ impl Function {
             if let Some(profiled_type) = recv_spec.speculated_type() {
                 recv = self.guard_type_recompile(block, recv, Type::from_profiled_type(profiled_type), state, Recompile);
             }
+            self.guard_protected_send(block, protected_class, state);
 
             let SendDirectArgs { state: send_state, args: send_args, jit_entry_idx } =
                 self.emit_send_direct_args(block, call, &args, send_frame_state, state);
@@ -5726,9 +5753,12 @@ impl Function {
 
             let id = unsafe { get_cme_def_body_attr_id(cme) };
             let insn_idx = self.frame_state_insn_idx(state) as u32;
+            if let SpecializedReceiver::Speculated { profiled_type } = recv_spec {
+                recv = self.guard_type_recompile(block, recv, Type::from_profiled_type(profiled_type), state, Recompile);
+            }
+            self.guard_protected_send(block, protected_class, state);
             let result = match recv_spec {
                 SpecializedReceiver::Speculated { profiled_type } => {
-                    recv = self.guard_type_recompile(block, recv, Type::from_profiled_type(profiled_type), state, Recompile);
                     'getivar: {
                         if let Err(counter) = Self::can_optimize_getivar(profiled_type) {
                             break 'getivar Err(counter);
@@ -5795,9 +5825,12 @@ impl Function {
             self.push_insn(block, Insn::PatchPoint { invariant: Invariant::MethodRedefined { klass, method: mid, cme: lookup_cme }, state });
             let id = unsafe { get_cme_def_body_attr_id(cme) };
             let insn_idx = self.frame_state_insn_idx(state) as u32;
+            if let SpecializedReceiver::Speculated { profiled_type } = recv_spec {
+                recv = self.guard_type_recompile(block, recv, Type::from_profiled_type(profiled_type), state, Recompile);
+            }
+            self.guard_protected_send(block, protected_class, state);
             let result = match recv_spec {
                 SpecializedReceiver::Speculated { profiled_type } => {
-                    recv = self.guard_type_recompile(block, recv, Type::from_profiled_type(profiled_type), state, Recompile);
                     if self.policy.no_side_exits {
                         self.prepare_optimized_setivar(id, profiled_type).map(|spec| {
                             let recv = self.guard_heap(block, recv, state);
@@ -5863,6 +5896,7 @@ impl Function {
                     if let Some(profiled_type) = recv_spec.speculated_type() {
                         recv = self.guard_type_recompile(block, recv, Type::from_profiled_type(profiled_type), state, Recompile);
                     }
+                    self.guard_protected_send(block, protected_class, state);
                     Ok((block, self.push_insn(block, Insn::InvokeProc { recv, args: args.clone(), state })))
                 }
                 (OptimizedMethodType::StructAref, &[]) | (OptimizedMethodType::StructAset, &[_]) => {
@@ -5893,6 +5927,7 @@ impl Function {
                     if let Some(profiled_type) = recv_spec.speculated_type() {
                         recv = self.guard_type_recompile(block, recv, Type::from_profiled_type(profiled_type), state, Recompile);
                     }
+                    self.guard_protected_send(block, protected_class, state);
                     // All structs from the same Struct class should have the same
                     // length. So if our recv is embedded all runtime
                     // structs of the same class should be as well, and the same is
@@ -5937,6 +5972,7 @@ impl Function {
                 speculated_type: Option<ProfiledType>,
                 cme: *const rb_callable_method_entry_struct,
                 lookup_cme: *const rb_callable_method_entry_struct,
+                protected_class: Option<VALUE>,
             ) -> Result<(BlockId, InsnId), SendFallbackReason> {
                 let call_info = unsafe { (*cd).ci };
                 let argc = unsafe { vm_ci_argc(call_info) };
@@ -5999,6 +6035,7 @@ impl Function {
                             // Guard receiver class
                             recv = fun.guard_type_recompile(block, recv, Type::from_profiled_type(profiled_type), state, Recompile);
                         }
+                        fun.guard_protected_send(block, protected_class, state);
 
                         // Try inlining the cfunc into HIR. Only inline if we don't have a block argument
                         if blockiseq.is_none() {
@@ -6062,6 +6099,7 @@ impl Function {
                             // Guard receiver class
                             recv = fun.guard_type_recompile(block, recv, Type::from_profiled_type(profiled_type), state, Recompile);
                         }
+                        fun.guard_protected_send(block, protected_class, state);
 
                         // Try inlining the cfunc into HIR. Only inline if we don't have a block argument
                         if blockiseq.is_none() {
@@ -6117,7 +6155,7 @@ impl Function {
                 }
             }
 
-            reduce_send_to_ccall(self, block, insn_id, recv, cd, send_block, args, state, klass, recv_spec.speculated_type(), cme, lookup_cme)
+            reduce_send_to_ccall(self, block, insn_id, recv, cd, send_block, args, state, klass, recv_spec.speculated_type(), cme, lookup_cme, protected_class)
         } else {
             Err(SendNotOptimizedMethodType(MethodType::from(def_type)))
         }
@@ -9420,7 +9458,7 @@ impl Function {
             },
             Insn::IsA { val, class } | Insn::IsInstanceOf { val, class } => {
                 self.assert_subtype(insn_id, val, types::BasicObject)?;
-                self.assert_subtype(insn_id, class, types::Class)
+                self.assert_subtype(insn_id, class, types::Class.union(types::Module))
             }
             Insn::RefineType { .. } => Ok(()),
             Insn::CondBranchHasType(ref insn) => self.assert_subtype(insn_id, insn.val, types::BasicObject),
