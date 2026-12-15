@@ -6,6 +6,7 @@
 #include "internal/compile.h"
 #include "internal/class.h"
 #include "internal/fixnum.h"
+#include "internal/bignum.h"
 #include "internal/numeric.h"
 #include "internal/gc.h"
 #include "internal/vm.h"
@@ -584,6 +585,57 @@ VALUE rb_false_to_s(VALUE obj);
 VALUE rb_int_to_s(int argc, VALUE *argv, VALUE x);
 VALUE rb_fix_to_s(VALUE x);
 VALUE rb_mod_to_s(VALUE klass);
+
+// Leaf Float comparisons for Flonum x (Flonum | Fixnum), matching flo_{lt,le,gt,ge} including
+// exact 63-bit Fixnum comparisons and NaN handling.
+VALUE
+rb_zjit_float_lt(VALUE x, VALUE y)
+{
+    if (LIKELY(FLONUM_P(y))) {
+        return RBOOL(RFLOAT_VALUE(x) < RFLOAT_VALUE(y));
+    }
+    VALUE rel = rb_integer_float_cmp(y, x);
+    return RBOOL(FIXNUM_P(rel) && FIX2LONG(rel) > 0);
+}
+
+VALUE
+rb_zjit_float_le(VALUE x, VALUE y)
+{
+    if (LIKELY(FLONUM_P(y))) {
+        return RBOOL(RFLOAT_VALUE(x) <= RFLOAT_VALUE(y));
+    }
+    VALUE rel = rb_integer_float_cmp(y, x);
+    return RBOOL(FIXNUM_P(rel) && FIX2LONG(rel) >= 0);
+}
+
+VALUE
+rb_zjit_float_gt(VALUE x, VALUE y)
+{
+    if (LIKELY(FLONUM_P(y))) {
+        return RBOOL(RFLOAT_VALUE(x) > RFLOAT_VALUE(y));
+    }
+    VALUE rel = rb_integer_float_cmp(y, x);
+    return RBOOL(FIXNUM_P(rel) && FIX2LONG(rel) < 0);
+}
+
+VALUE
+rb_zjit_float_ge(VALUE x, VALUE y)
+{
+    if (LIKELY(FLONUM_P(y))) {
+        return RBOOL(RFLOAT_VALUE(x) >= RFLOAT_VALUE(y));
+    }
+    VALUE rel = rb_integer_float_cmp(y, x);
+    return RBOOL(FIXNUM_P(rel) && FIX2LONG(rel) <= 0);
+}
+
+VALUE
+rb_zjit_fix_sub_flo(VALUE x, VALUE y)
+{
+    if (LIKELY(FLONUM_P(y))) {
+        return DBL2NUM((double)FIX2LONG(x) - RFLOAT_VALUE(y));
+    }
+    return LONG2NUM(FIX2LONG(x) - FIX2LONG(y));
+}
 
 // Primitives used by zjit.rb. Don't put other functions below, which wouldn't use them.
 VALUE rb_zjit_enable(rb_execution_context_t *ec, VALUE self);

@@ -3308,6 +3308,25 @@ fn test_forward_modified_block_param() {
 }
 
 #[test]
+fn test_float_mixed_ops_and_compares() {
+    assert_snapshot!(inspect("
+        def fadd(a, b) = a + b
+        def fcmp(a, b) = [a < b, a <= b, a > b, a >= b]
+        def imix(a, b) = [a + b, a - b, a * b, a < b, a <= b, a > b, a >= b]
+        fadd(1.5, 2.5); fadd(1.5, 2)
+        fcmp(1.5, 2.5); fcmp(1.5, 2)
+        imix(5, 2.5); imix(6, 2.5)
+        big = (1 << 54) + 1
+        big_f = (1 << 54).to_f
+        [
+          fadd(1.5, 2), fadd(1.5, 2.5), fadd(1.5, 1e308),
+          fcmp(big_f, big), fcmp(Float::NAN, 1), fcmp(1.5, Float::NAN),
+          imix(5, 2.5), imix(big, big_f)[3..], imix(1, Float::NAN)[3..]
+        ]
+    "), @"[3.5, 4.0, 1.0e+308, [true, true, false, false], [false, false, false, false], [false, false, false, false], [7.5, 2.5, 12.5, false, false, true, true], [false, false, true, true], [false, false, false, false]]");
+}
+
+#[test]
 fn test_send_symbol_block_arg() {
     assert_snapshot!(inspect("
         def test = [1, 2].map(&:to_s)

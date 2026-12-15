@@ -812,7 +812,7 @@ fn gen_insn(cb: &mut CodeBlock, jit: &mut JITState, asm: &mut Assembler, functio
         Insn::FixnumMult { left, right, state } => gen_fixnum_mult(jit, asm, function, opnd!(left), opnd!(right), &function.frame_state(*state)),
         Insn::FixnumDiv { left, right, state } => gen_fixnum_div(jit, asm, function, opnd!(left), opnd!(right), &function.frame_state(*state)),
         Insn::FloatAdd { recv, other, state } => gen_float_add(asm, opnd!(recv), opnd!(other), &function.frame_state(*state)),
-        Insn::FloatSub { recv, other, state } => gen_float_sub(asm, opnd!(recv), opnd!(other), &function.frame_state(*state)),
+        Insn::FloatSub { recv, other, state } => gen_float_sub(asm, function.type_of(*recv).is_subtype(types::Fixnum), opnd!(recv), opnd!(other), &function.frame_state(*state)),
         Insn::FloatMul { recv, other, state } => gen_float_mul(asm, opnd!(recv), opnd!(other), &function.frame_state(*state)),
         Insn::FloatDiv { recv, other, state } => gen_float_div(asm, opnd!(recv), opnd!(other), &function.frame_state(*state)),
         Insn::FloatToInt { recv, state } => gen_float_to_int(asm, opnd!(recv), &function.frame_state(*state)),
@@ -3137,10 +3137,14 @@ fn gen_float_add(asm: &mut Assembler, recv: lir::Opnd, other: lir::Opnd, state: 
     asm_ccall!(asm, rb_float_plus, recv, other)
 }
 
-/// Compile Float - Float
-fn gen_float_sub(asm: &mut Assembler, recv: lir::Opnd, other: lir::Opnd, state: &FrameState) -> lir::Opnd {
+/// Compile Float - (Float | Fixnum) or Fixnum - Float
+fn gen_float_sub(asm: &mut Assembler, fixnum_recv: bool, recv: lir::Opnd, other: lir::Opnd, state: &FrameState) -> lir::Opnd {
     gen_prepare_leaf_call_with_gc(asm, state);
-    asm_ccall!(asm, rb_float_minus, recv, other)
+    if fixnum_recv {
+        asm_ccall!(asm, rb_zjit_fix_sub_flo, recv, other)
+    } else {
+        asm_ccall!(asm, rb_float_minus, recv, other)
+    }
 }
 
 /// Compile Float * Float
@@ -3431,6 +3435,21 @@ fn gen_guard_type(jit: &mut JITState, asm: &mut Assembler, function: &Function, 
     } else if guard_type.is_subtype(types::FalseClass) {
         asm.cmp(val, Qfalse.into());
         asm.jne(jit, side_exit_with_recompile(jit, function, state, GuardType(guard_type), recompile));
+    } else if guard_type.bit_equal(types::Flonum.union(types::Fixnum)) {
+        // On 64-bit CRuby with Flonum, only Fixnum (bit 0) and Flonum (bits 1:0 == 2) have
+        // non-zero low 2 bits; every other immediate and heap pointer has low 2 bits == 0.
+        const {
+            assert!(RUBY_FLONUM_MASK == 0x03);
+            assert!(RUBY_FIXNUM_FLAG == 0x01);
+            assert!(RUBY_FLONUM_FLAG == 0x02);
+            assert!((RUBY_Qfalse & 0x03) == 0);
+            assert!((RUBY_Qnil & 0x03) == 0);
+            assert!((RUBY_Qtrue & 0x03) == 0);
+            assert!((RUBY_Qundef & 0x03) == 0);
+            assert!((RUBY_SYMBOL_FLAG & 0x03) == 0);
+        }
+        asm.test(val, Opnd::UImm((RUBY_FIXNUM_FLAG | RUBY_FLONUM_FLAG) as u64));
+        asm.jz(jit, side_exit_with_recompile(jit, function, state, GuardType(guard_type), recompile));
     } else if guard_type.is_immediate() {
         // All immediate types' guard should have been handled above
         panic!("unexpected immediate guard type: {guard_type}");

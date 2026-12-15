@@ -27338,6 +27338,28 @@ mod hir_opt_tests {
         ");
     }
     #[test]
+    fn test_float_mixed_ops_and_compares() {
+        eval("
+            def fadd(a, b) = a + b
+            def flt(a, b) = a < b
+            def isub(a, b) = a - b
+            def ilt(a, b) = a < b
+            fadd(1.5, 2.5); fadd(1.5, 2)
+            flt(1.5, 2.5); flt(1.5, 2)
+            isub(3, 1.5); isub(4, 1.5)
+            ilt(3, 1.5); ilt(4, 1.5)
+        ");
+        let h_fadd = hir_string("fadd");
+        assert!(h_fadd.contains("GuardType") && h_fadd.contains("Flonum|Fixnum") && h_fadd.contains("FloatAdd"), "{h_fadd}");
+        let h_flt = hir_string("flt");
+        assert!(h_flt.contains("rb_zjit_float_lt") && h_flt.contains("Flonum|Fixnum"), "{h_flt}");
+        let h_isub = hir_string("isub");
+        assert!(h_isub.contains("FloatSub"), "{h_isub}");
+        let h_ilt = hir_string("ilt");
+        assert!(h_ilt.contains("rb_zjit_float_gt"), "{h_ilt}");
+    }
+
+    #[test]
     fn test_float_add_inline() {
         eval(r#"
             def test(a, b) = a + b
@@ -27361,7 +27383,7 @@ mod hir_opt_tests {
         bb3(v11:BasicObject, v12:BasicObject, v13:BasicObject):
           PatchPoint MethodRedefined(Float@0x1008, +@0x1010, cme:0x1018)
           v28:Flonum = GuardType v12, Flonum recompile
-          v29:Flonum = GuardType v13, Flonum recompile
+          v29:Flonum|Fixnum = GuardType v13, Flonum|Fixnum recompile
           v30:Float = FloatAdd v28, v29
           CheckInterrupts
           Return v30
@@ -27392,7 +27414,7 @@ mod hir_opt_tests {
         bb3(v11:BasicObject, v12:BasicObject, v13:BasicObject):
           PatchPoint MethodRedefined(Float@0x1008, *@0x1010, cme:0x1018)
           v28:Flonum = GuardType v12, Flonum recompile
-          v29:Flonum = GuardType v13, Flonum recompile
+          v29:Flonum|Fixnum = GuardType v13, Flonum|Fixnum recompile
           v30:Float = FloatMul v28, v29
           CheckInterrupts
           Return v30
@@ -27423,7 +27445,7 @@ mod hir_opt_tests {
         bb3(v11:BasicObject, v12:BasicObject, v13:BasicObject):
           PatchPoint MethodRedefined(Float@0x1008, -@0x1010, cme:0x1018)
           v28:Flonum = GuardType v12, Flonum recompile
-          v29:Flonum = GuardType v13, Flonum recompile
+          v29:Flonum|Fixnum = GuardType v13, Flonum|Fixnum recompile
           v30:Float = FloatSub v28, v29
           CheckInterrupts
           Return v30
@@ -27454,7 +27476,7 @@ mod hir_opt_tests {
         bb3(v11:BasicObject, v12:BasicObject, v13:BasicObject):
           PatchPoint MethodRedefined(Float@0x1008, /@0x1010, cme:0x1018)
           v30:Flonum = GuardType v12, Flonum recompile
-          v31:Flonum = GuardType v13, Flonum recompile
+          v31:Flonum|Fixnum = GuardType v13, Flonum|Fixnum recompile
           v32:Float = FloatDiv v30, v31
           PatchPoint NoEPEscape(test)
           CheckInterrupts
@@ -27515,7 +27537,7 @@ mod hir_opt_tests {
         bb3(v11:BasicObject, v12:BasicObject, v13:BasicObject):
           PatchPoint MethodRedefined(Float@0x1008, *@0x1010, cme:0x1018)
           v28:Flonum = GuardType v12, Flonum recompile
-          v29:Fixnum = GuardType v13, Fixnum recompile
+          v29:Flonum|Fixnum = GuardType v13, Flonum|Fixnum recompile
           v30:Float = FloatMul v28, v29
           CheckInterrupts
           Return v30
@@ -27559,7 +27581,7 @@ mod hir_opt_tests {
         bb3(v11:BasicObject, v12:BasicObject, v13:BasicObject):
           PatchPoint MethodRedefined(Float@0x1008, *@0x1010, cme:0x1018)
           v28:Flonum = GuardType v12, Flonum recompile
-          v29:Flonum = GuardType v13, Flonum recompile
+          v29:Flonum|Fixnum = GuardType v13, Flonum|Fixnum recompile
           v30:Float = FloatMul v28, v29
           CheckInterrupts
           Return v30
@@ -27626,7 +27648,7 @@ mod hir_opt_tests {
         bb3(v11:BasicObject, v12:BasicObject, v13:BasicObject):
           PatchPoint MethodRedefined(Float@0x1008, *@0x1010, cme:0x1018)
           v28:Flonum = GuardType v12, Flonum recompile
-          v29:Flonum = GuardType v13, Flonum recompile
+          v29:Flonum|Fixnum = GuardType v13, Flonum|Fixnum recompile
           v30:Float = FloatMul v28, v29
           CheckInterrupts
           Return v30
@@ -27657,7 +27679,7 @@ mod hir_opt_tests {
         bb9():
           v35:Flonum = RefineType v12, Flonum
           PatchPoint MethodRedefined(Float@0x1008, *@0x1010, cme:0x1018)
-          v39:Flonum = GuardType v13, Flonum recompile
+          v39:Flonum|Fixnum = GuardType v13, Flonum|Fixnum recompile
           v40:Float = FloatMul v35, v39
           Jump bb4(v40)
         bb5():

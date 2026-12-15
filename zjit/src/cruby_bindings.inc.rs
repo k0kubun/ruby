@@ -2515,6 +2515,11 @@ unsafe extern "C" {
     pub fn rb_int_to_s(argc: ::std::os::raw::c_int, argv: *mut VALUE, x: VALUE) -> VALUE;
     pub fn rb_fix_to_s(x: VALUE) -> VALUE;
     pub fn rb_mod_to_s(klass: VALUE) -> VALUE;
+    pub fn rb_zjit_float_lt(x: VALUE, y: VALUE) -> VALUE;
+    pub fn rb_zjit_float_le(x: VALUE, y: VALUE) -> VALUE;
+    pub fn rb_zjit_float_gt(x: VALUE, y: VALUE) -> VALUE;
+    pub fn rb_zjit_float_ge(x: VALUE, y: VALUE) -> VALUE;
+    pub fn rb_zjit_fix_sub_flo(x: VALUE, y: VALUE) -> VALUE;
     pub fn rb_iseq_encoded_size(iseq: *const rb_iseq_t) -> ::std::os::raw::c_uint;
     pub fn rb_iseq_pc_at_idx(iseq: *const rb_iseq_t, insn_idx: u32) -> *mut VALUE;
     pub fn rb_iseq_opcode_at_pc(iseq: *const rb_iseq_t, pc: *const VALUE) -> ::std::os::raw::c_int;
