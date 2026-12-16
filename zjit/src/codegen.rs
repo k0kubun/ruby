@@ -534,6 +534,20 @@ fn gen_function(cb: &mut CodeBlock, iseq: IseqPtr, version: IseqVersionRef, func
                 iseq_get_location(iseq, block.insn_idx),
             );
 
+            // Outline pure polymorphic fallback Send blocks when they do not dominate their join.
+            if !function.is_entry_block(block_id) {
+                let (mut has_cold_send, mut jump_target) = (false, None);
+                let all_cold_safe = block.insns().all(|&id| match function.find_ref(id) {
+                    Insn::Send { reason: SendFallbackReason::SendPolymorphicFallback, .. } => { has_cold_send = true; true }
+                    Insn::Jump(edge) => { jump_target = Some(edge.target); true }
+                    Insn::Snapshot { .. } | Insn::Comment { .. } | Insn::IncrCounter { .. } => true,
+                    _ => false,
+                });
+                if has_cold_send && all_cold_safe && jump_target.is_some_and(|t| !jit.dominators.is_dominated_by(t, block_id)) {
+                    asm.current_block().is_cold = true;
+                }
+            }
+
             // Compile all parameters
             for (idx, &insn_id) in block.params().enumerate() {
                 let insn_id = function.find_id(insn_id);
@@ -1560,7 +1574,7 @@ fn gen_array_push(jit: &mut JITState, asm: &mut Assembler, function: &Function, 
     let rpo_idx = asm.current_block().rpo_index;
     let embed_block = asm.new_block(hir_block_id, false, rpo_idx);
     let wb_block = asm.new_block(hir_block_id, false, rpo_idx);
-    let slow_block = asm.new_block(hir_block_id, false, rpo_idx);
+    let slow_block = asm.new_cold_block(hir_block_id, rpo_idx);
     let done_block = asm.new_block(hir_block_id, false, rpo_idx);
     let edge = |target| Target::Block(Box::new(lir::BranchEdge { target, args: vec![] }));
 
@@ -1690,11 +1704,13 @@ fn gen_write_barrier(jit: &mut JITState, asm: &mut Assembler, recv: Opnd, val: O
         asm_comment!(asm, "Write barrier");
         let recv = asm.load_mem(recv);
 
-        // Create a result block that all paths converge to
+        // Create join and cold slow-path blocks so the young-object fast path falls through.
         let hir_block_id = asm.current_block().hir_block_id;
         let rpo_idx = asm.current_block().rpo_index;
         let result_block = asm.new_block(hir_block_id, false, rpo_idx);
+        let wb_block = asm.new_cold_block(hir_block_id, rpo_idx);
         let result_edge = Target::Block(Box::new(lir::BranchEdge { target: result_block, args: vec![] }));
+        let wb_edge = Target::Block(Box::new(lir::BranchEdge { target: wb_block, args: vec![] }));
 
         // If non-false immediate, don't fire write barrier
         asm.test(val, Opnd::UImm(RUBY_IMMEDIATE_MASK as u64));
@@ -1724,10 +1740,16 @@ fn gen_write_barrier(jit: &mut JITState, asm: &mut Assembler, recv: Opnd, val: O
             let marking = asm.and(marking, 0xFF.into());
             let needs_wb = asm.or(old_or_shareable, marking);
             asm.test(needs_wb, needs_wb);
-            asm.jz(jit, result_edge.clone());
+            asm.jnz(jit, wb_edge);
+            asm.jmp(result_edge.clone());
+        } else {
+            asm.jmp(wb_edge);
         }
 
-        // Heap object; fire the write barrier
+        // Cold slow path: heap object needs write barrier.
+        asm.set_current_block(wb_block);
+        let wb_label = jit.get_label(asm, wb_block, hir_block_id);
+        asm.write_label(wb_label);
         asm_ccall!(asm, rb_gc_writebarrier, recv, val);
         asm.jmp(result_edge);
 

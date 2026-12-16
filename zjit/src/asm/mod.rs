@@ -74,6 +74,18 @@ pub struct CodeBlock {
     // Current writing position
     write_pos: usize,
 
+    // Inactive region write cursor when hot/cold outlining is enabled (cold cursor while inline, hot cursor while outlined).
+    other_pos: Option<usize>,
+
+    // Offset where the cold outlined region starts, if outlining is enabled.
+    cold_start: Option<usize>,
+
+    // Exclusive upper bound for sequential writes in the active region.
+    write_limit: usize,
+
+    // True while emitting into the cold outlined region.
+    in_outlined: bool,
+
     // Table of registered label addresses
     label_addrs: Vec<usize>,
 
@@ -98,11 +110,18 @@ pub struct CodeBlock {
 impl CodeBlock {
     /// Make a new CodeBlock
     pub fn new(mem_block: Rc<RefCell<VirtualMem>>, keep_comments: bool) -> Self {
-        let mem_size = mem_block.borrow().virtual_region_size();
+        let (mem_size, cold_start) = {
+            let mem = mem_block.borrow();
+            (mem.virtual_region_size(), mem.cold_start_offset())
+        };
         Self {
             mem_block,
             mem_size,
             write_pos: 0,
+            other_pos: cold_start,
+            cold_start,
+            write_limit: cold_start.unwrap_or(mem_size),
+            in_outlined: false,
             label_addrs: Vec::new(),
             label_names: Vec::new(),
             label_refs: Vec::new(),
@@ -110,6 +129,45 @@ impl CodeBlock {
             asm_comments: BTreeMap::new(),
             dropped_bytes: false,
         }
+    }
+
+    /// True if this CodeBlock has a separate cold outlined region.
+    #[allow(dead_code)]
+    pub fn has_outlined(&self) -> bool {
+        self.cold_start.is_some()
+    }
+
+    /// Switch emission to the cold outlined region if enabled (idempotent).
+    pub fn switch_to_outlined(&mut self) {
+        if !self.in_outlined {
+            if let Some(cold_pos) = self.other_pos {
+                self.other_pos = Some(self.write_pos);
+                self.write_pos = cold_pos;
+                self.write_limit = self.mem_size;
+                self.in_outlined = true;
+            }
+        }
+    }
+
+    /// Return emission to the hot inline region if currently outlined.
+    pub fn end_outlined(&mut self) {
+        if self.in_outlined {
+            let hot_pos = self.other_pos.expect("in_outlined requires hot cursor");
+            self.other_pos = Some(self.write_pos);
+            self.write_pos = hot_pos;
+            self.write_limit = self.cold_start.unwrap_or(self.mem_size);
+            self.in_outlined = false;
+        }
+    }
+
+    /// Exclusive upper bound of the sub-region containing `pos`.
+    fn region_limit_for(&self, pos: usize) -> usize {
+        self.cold_start.filter(|&c| pos < c).unwrap_or(self.mem_size)
+    }
+
+    /// Current write pointer of the cold outlined region, if outlining is enabled.
+    pub fn get_outlined_ptr(&self) -> Option<CodePtr> {
+        (if self.in_outlined { Some(self.write_pos) } else { self.other_pos }).map(|p| self.get_ptr(p))
     }
 
     /// Size of the region in bytes that we have allocated physical memory for.
@@ -166,8 +224,10 @@ impl CodeBlock {
     pub fn with_write_ptr(&mut self, code_ptr: CodePtr, callback: impl Fn(&mut CodeBlock)) -> Range<CodePtr> {
         // Temporarily update the write_pos. Ignore the dropped_bytes flag at the old address.
         let old_write_pos = self.write_pos;
+        let old_write_limit = self.write_limit;
         let old_dropped_bytes = self.dropped_bytes;
         self.set_write_ptr(code_ptr);
+        self.write_limit = self.region_limit_for(self.write_pos);
         self.dropped_bytes = false;
 
         // Invoke the callback
@@ -179,6 +239,7 @@ impl CodeBlock {
         // Restore the original write_pos and dropped_bytes flag.
         self.dropped_bytes = old_dropped_bytes;
         self.write_pos = old_write_pos;
+        self.write_limit = old_write_limit;
         ret
     }
 
@@ -189,8 +250,11 @@ impl CodeBlock {
 
     /// Write a single byte at the current position.
     pub fn write_byte(&mut self, byte: u8) {
+        if self.write_pos >= self.write_limit {
+            self.dropped_bytes = true;
+            return;
+        }
         let write_ptr = self.get_write_ptr();
-        // TODO: check has_capacity()
         if self.mem_block.borrow_mut().write_byte(write_ptr, byte).is_ok() {
             self.write_pos += 1;
         } else {
@@ -281,6 +345,7 @@ impl CodeBlock {
     // Link internal label references
     pub fn link_labels(&mut self) -> Result<(), ()> {
         let orig_pos = self.write_pos;
+        let orig_limit = self.write_limit;
         let mut link_result = Ok(());
 
         // For each label reference
@@ -293,6 +358,7 @@ impl CodeBlock {
             assert!(label_addr < self.mem_size);
 
             self.write_pos = ref_pos;
+            self.write_limit = self.region_limit_for(ref_pos);
             let encode_result = (label_ref.encode.as_ref())(self, (ref_pos + label_ref.num_bytes) as i64, label_addr as i64);
             link_result = link_result.and(encode_result);
 
@@ -304,6 +370,7 @@ impl CodeBlock {
         }
 
         self.write_pos = orig_pos;
+        self.write_limit = orig_limit;
 
         // Clear the label positions and references
         self.label_addrs.clear();
@@ -524,5 +591,39 @@ mod tests
             cb.link_labels().unwrap();
         }
         assert!(cb.has_dropped_bytes(), "the reservation must discover the unmappable page");
+    }
+
+    #[test]
+    fn test_hot_and_cold_split_exhaustion_and_patching() {
+        let ps = usize::try_from(unsafe { crate::cruby::rb_jit_get_page_size() }).unwrap();
+        let make_cb = || {
+            let vm = VirtualMem::alloc_with_cold_split(4 * ps);
+            (vm.cold_start_offset().unwrap(), CodeBlock::new(Rc::new(RefCell::new(vm)), false))
+        };
+        let (cold_start, mut cb) = make_cb();
+        cb.switch_to_outlined();
+        let cold_ptr = cb.get_write_ptr();
+        cb.write_bytes(&[0xCC, 0xDD, 0xEE, 0xFF]);
+        cb.end_outlined();
+        let hot_ptr = cb.get_write_ptr();
+        for _ in 0..cold_start { cb.write_byte(0x90); }
+        assert!(!cb.has_dropped_bytes() && cb.get_write_pos() == cold_start);
+        cb.write_byte(0x11);
+        assert!(cb.has_dropped_bytes() && cb.get_write_pos() == cold_start);
+        assert_eq!(unsafe { std::slice::from_raw_parts(cold_ptr.raw_ptr(&cb), 4) }, &[0xCC, 0xDD, 0xEE, 0xFF]);
+        cb.with_write_ptr(hot_ptr, |cb| cb.write_byte(0x42));
+        cb.with_write_ptr(cold_ptr, |cb| cb.write_byte(0x24));
+        assert_eq!((unsafe { *hot_ptr.raw_ptr(&cb) }, unsafe { *cold_ptr.raw_ptr(&cb) }), (0x42, 0x24));
+
+        let (cs2, mut cb2) = make_cb();
+        let hot_ptr2 = cb2.get_write_ptr();
+        cb2.write_bytes(&[0xAA, 0xBB]);
+        cb2.switch_to_outlined();
+        for _ in 0..(4 * ps - cs2 - ps) { cb2.write_byte(0x77); }
+        assert!(!cb2.has_dropped_bytes());
+        cb2.write_byte(0x88);
+        assert!(cb2.has_dropped_bytes());
+        cb2.end_outlined();
+        assert_eq!(unsafe { std::slice::from_raw_parts(hot_ptr2.raw_ptr(&cb2), 2) }, &[0xAA, 0xBB]);
     }
 }

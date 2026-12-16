@@ -12697,3 +12697,15 @@ fn test_send_kw_splat_to_kwrest_with_non_hash() {
     "), @"[{y: 2}, {}, {x: 1}]");
 }
 
+#[test]
+fn test_outlined_cold_blocks_and_side_exits() {
+    assert_snapshot!(inspect(r#"
+        def work(arr, x)
+          arr << x
+          x == :exit ? x.to_s : arr.size
+        end
+        old = []
+        3.times { GC.start }
+        [work(old, +"a"), work(old, +"b"), work(old, :exit), old.size]
+    "#), @r#"[1, 2, "exit", 3]"#);
+}
