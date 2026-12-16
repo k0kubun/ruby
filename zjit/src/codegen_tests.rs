@@ -12726,3 +12726,14 @@ fn test_string_setbyte_chilled_literal() {
         $labels
     "#), @r#"["String#setbyte", "Object#set_b"]"#);
 }
+
+#[test]
+fn test_send_cfunc_polymorphic_method_entry_check() {
+    assert_snapshot!(inspect(r#"
+        subs = (0..9).map { Class.new }
+        def run(o) = o.frozen?
+        2.times { subs.each { |c| run(c.new) } }
+        override = Class.new { def frozen? = :custom }
+        [run(subs[0].new), run(subs[0].new.freeze), run(Class.new.new.freeze), run(override.new)]
+    "#), @"[false, true, true, :custom]");
+}
