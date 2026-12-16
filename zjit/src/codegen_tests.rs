@@ -12498,3 +12498,35 @@ fn test_string_and_regexp_match_p() {
     "#), @"[true, false, true, true, false, true, false, false, ArgumentError]");
 }
 
+#[test]
+fn test_inline_nested_yield_return_and_break() {
+    assert_snapshot!(inspect("
+        def each_two(a) = (yield a[0]; yield a[1])
+        def find_match(a) = each_two(a) { |x| yield x }
+        def test_return(a, t) = (find_match(a) { |x| return x * 10 if x == t }; :miss)
+        def test_break(a, t) = find_match(a) { |x| break x * 10 if x == t }
+        def test_ensure(a, log)
+          find_match(a) { |x| return x if x == 2 }
+        ensure
+          log << :ensured
+        end
+        def caller_of_return(a, t) = test_return(a, t)
+        def mid_ensure(a, log)
+          each_two(a) { |x| begin; yield x; ensure; log << x; end }
+        end
+        def test_mid_ensure(a, log) = mid_ensure(a, log) { |x| return x * 3 if x == 2 }
+        def walk(n) = n <= 0 ? nil : (yield n; walk(n - 1) { |x| yield x })
+        def test_recursive(n) = walk(n) { |x| return x if x == 1 }
+        def escape_nested(a) = each_two(a) { |x| binding; yield x }
+        def test_escape(a) = escape_nested(a) { |x| return x * 5 if x == 2 }
+        def two_level(xs, ys) = xs.each { |x| ys.each { |y| yield x, y } }
+        def test_two_level(xs, ys) = two_level(xs, ys) { |x, y| return x + y if x == 2 && y == 20 }
+        log = []; mid_log = []
+        [
+          test_return([1, 2], 2), test_return([1, 2], 3), test_break([1, 2], 2),
+          caller_of_return([1, 2], 2), test_ensure([1, 2], log), log,
+          test_mid_ensure([1, 2], mid_log), mid_log,
+          test_recursive(3), test_escape([1, 2]), test_two_level([1, 2], [10, 20]),
+        ]
+    "), @"[20, :miss, 20, 20, 2, [:ensured], 6, [1, 2], 1, 10, 22]");
+}

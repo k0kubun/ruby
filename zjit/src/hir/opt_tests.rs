@@ -31548,4 +31548,70 @@ mod hir_opt_tests {
         assert!(hir.contains("Const Value(false)"), "expected nil match? folded to false in HIR:\n{hir}");
     }
 
+    #[test]
+    fn test_inline_nested_yield_turns_return_and_break_into_jumps() {
+        eval(r"
+            def each_two(a) = (yield a[0]; yield a[1])
+            def find_match(a) = each_two(a) { |x| yield x }
+            def test_return(a, t)
+              find_match(a) { |x| return x * 10 if x == t }
+              :miss
+            end
+            def test_break(a, t)
+              find_match(a) { |x| break x * 10 if x == t }
+            end
+            test_return([1, 2], 2)
+            test_break([1, 2], 2)
+        ");
+        for name in ["test_return", "test_break"] {
+            let hir = hir_string(name);
+            assert!(!hir.contains("Throw "), "expected no Throw in {name}:\n{hir}");
+            assert!(!hir.contains("InvokeBlock"), "expected nested yield inlined in {name}:\n{hir}");
+        }
+    }
+
+    #[test]
+    fn test_inline_nested_yield_return_stays_throw_when_frame_in_between_traced() {
+        eval(r"
+            def yielder2 = (yield; :after2)
+            def outer = (yielder2 { yield; :inner }; :outer_after)
+            def test(x) = (outer { return x * 2 }; :no)
+            TracePoint.new(:return) {}.enable(target: method(:yielder2))
+            test(3)
+        ");
+        let hir = hir_string("test");
+        assert!(hir.contains("Throw "), "expected Throw when middle frame is traced:\n{hir}");
+    }
+
+    #[test]
+    fn test_inline_nested_yield_recursive_iterator_terminates() {
+        eval(r"
+            def walk(n)
+              return if n <= 0
+              yield n
+              walk(n - 1) { |x| yield x }
+            end
+            def test(n) = walk(n) { |x| return x if x == 1 }
+            test(3)
+        ");
+        let hir = hir_string("test");
+        assert!(hir.contains("SendDirect "), "expected recursive walk call to stay SendDirect:\n{hir}");
+    }
+
+    #[test]
+    fn test_inline_nested_yield_two_level_and_wide_branching() {
+        eval(r"
+            def two_level(xs, ys) = xs.each { |x| ys.each { |y| yield x, y } }
+            def test_two(xs, ys) = two_level(xs, ys) { |x, y| return x + y if x == 2 && y == 20 }
+            test_two([1, 2], [10, 20])
+            def w4(x) = yield(x)
+            def w3(x) = (yield(x); x < 0 ? w4(x) { |v| yield v } : w4(x) { |v| yield v })
+            def w2(x) = (yield(x); x < 0 ? w3(x) { |v| yield v } : w3(x) { |v| yield v })
+            def w1(x) = (yield(x); x < 0 ? w2(x) { |v| yield v } : w2(x) { |v| yield v })
+            def test_wide(x) = w1(x) { |v| return v if v == 1 }
+            test_wide(1); test_wide(1)
+        ");
+        assert!(!hir_string("test_two").contains("Throw "));
+        assert!(hir_string("test_wide").contains("Return "));
+    }
 }
