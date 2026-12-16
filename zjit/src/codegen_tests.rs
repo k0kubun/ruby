@@ -12746,3 +12746,19 @@ fn test_getivar_megamorphic_object_and_class_shapes() {
         ]
     "#), @"[[0, nil, 20, nil, 40, nil, 60, nil, 80, nil, 100, nil], [0, nil, 20, nil, 40, nil, 60, nil, 80, nil, 100, nil], [true, false, true, false, true, false, true, false, true, false, true, false], [0, nil, nil, 300, nil, nil, 600, nil, nil, 900, nil, nil], [true, false, false, true, false, false, true, false, false, true, false, false]]");
 }
+
+#[test]
+fn test_send_polymorphic_method_entry_check() {
+    assert_snapshot!(inspect(r#"
+        class Base; attr_reader :v; def initialize(v) = @v = v; def f(x) = @v + x; end
+        subs = (0..9).map { Class.new(Base) }
+        def run(o, x) = o.f(x) + o.v
+        2.times { subs.each_with_index { |c, i| run(c.new(i), 1) } }
+        ov = Class.new(Base) { def f(x) = @v * 10 + x }
+        class EarlyA; def g = yield; end; class EarlyB; def g = yield; end; class EarlyC; def g = 42; end
+        def early(o, flag) = [o.g { return :early }, (while flag; flag = false; end)]
+        a, b, c = EarlyA.new, EarlyB.new, EarlyC.new
+        3.times { early(a, false); early(b, false) }
+        [run(subs[0].new(3), 4), run(Class.new(Base).new(5), 2), run(ov.new(3), 4), early(c, true)]
+    "#), @"[10, 12, 37, [42, nil]]");
+}

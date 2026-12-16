@@ -555,7 +555,7 @@ fn gen_function(cb: &mut CodeBlock, iseq: IseqPtr, version: IseqVersionRef, func
             if !function.is_entry_block(block_id) {
                 let (mut has_cold_send, mut jump_target) = (false, None);
                 let all_cold_safe = block.insns().all(|&id| match function.find_ref(id) {
-                    Insn::Send { reason: SendFallbackReason::SendPolymorphicFallback, .. } => { has_cold_send = true; true }
+                    Insn::Send { reason: SendFallbackReason::SendPolymorphicFallback | SendFallbackReason::SendMethodEntryMiss, .. } => { has_cold_send = true; true }
                     Insn::Jump(edge) => { jump_target = Some(edge.target); true }
                     Insn::Snapshot { .. } | Insn::Comment { .. } | Insn::IncrCounter { .. } => true,
                     _ => false,
