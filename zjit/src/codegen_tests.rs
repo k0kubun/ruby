@@ -12878,3 +12878,15 @@ fn test_inline_nested_yield_return_and_break() {
         ]
     "), @"[20, :miss, 20, 20, 2, [:ensured], 6, [1, 2], 1, 10, 22]");
 }
+#[test]
+fn test_outlined_cold_blocks_and_side_exits() {
+    assert_snapshot!(inspect(r#"
+        def work(arr, x)
+          arr << x
+          x == :exit ? x.to_s : arr.size
+        end
+        old = []
+        3.times { GC.start }
+        [work(old, +"a"), work(old, +"b"), work(old, :exit), old.size]
+    "#), @r#"[1, 2, "exit", 3]"#);
+}

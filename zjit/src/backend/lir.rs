@@ -120,6 +120,9 @@ pub struct BasicBlock {
 
     pub is_entry: bool,
 
+    // Cold slow-path blocks are laid out after hot blocks in the outlined code region.
+    pub is_cold: bool,
+
     // Instructions in this basic block
     pub insns: Vec<Insn>,
 
@@ -145,6 +148,7 @@ impl BasicBlock {
             id,
             hir_block_id,
             is_entry,
+            is_cold: false,
             insns: vec![],
             insn_ids: vec![],
             parameters: vec![],
@@ -968,6 +972,9 @@ pub enum Insn {
     /// case.
     BoundaryPad,
 
+    // Switch machine code emission into the cold outlined code region (idempotent).
+    SwitchToOutlined,
+
     // Mark a position in the generated code
     PosMarker(PosMarkerFn),
 
@@ -1052,6 +1059,7 @@ macro_rules! for_each_operand_impl {
 
             Insn::BakeString(_) |
             Insn::BoundaryPad |
+            Insn::SwitchToOutlined |
             Insn::Breakpoint | Insn::Abort |
             Insn::Comment(_) |
             Insn::CPop { .. } |
@@ -1197,6 +1205,7 @@ impl Insn {
             Insn::And { .. } => "And",
             Insn::BakeString(_) => "BakeString",
             Insn::BoundaryPad => "BoundaryPad",
+            Insn::SwitchToOutlined => "SwitchToOutlined",
             Insn::Breakpoint => "Breakpoint",
             Insn::Abort => "Abort",
             Insn::ByteSwap { .. } => "ByteSwap",
@@ -1934,12 +1943,20 @@ impl Assembler
         bb_id
     }
 
+    // Create a cold slow-path LIR basic block placed in the outlined code region.
+    pub fn new_cold_block(&mut self, hir_block_id: hir::BlockId, rpo_index: usize) -> BlockId {
+        let bb_id = self.new_block(hir_block_id, false, rpo_index);
+        self.basic_blocks[bb_id.0].is_cold = true;
+        bb_id
+    }
+
     // Create a new LIR basic block from an old one.  This should only be used
     // when creating new assemblers during passes when we want to translate
     // one assembler to a new one.
     pub fn new_block_from_old_block(&mut self, old_block: &BasicBlock) -> BlockId {
         let bb_id = BlockId(self.basic_blocks.len());
         let mut lir_bb = BasicBlock::new(bb_id, old_block.hir_block_id, old_block.is_entry, old_block.rpo_index);
+        lir_bb.is_cold = old_block.is_cold;
         lir_bb.parameters = old_block.parameters.clone();
         self.basic_blocks.push(lir_bb);
         bb_id
@@ -2024,8 +2041,17 @@ impl Assembler
         let mut insns = Vec::with_capacity(ASSEMBLER_INSNS_CAPACITY);
         let block_ids = self.block_order();
 
+        let mut in_cold = false;
         for (i, block_id) in block_ids.iter().enumerate() {
             let block = &self.basic_blocks[block_id.0];
+            if block.is_cold && !in_cold {
+                // Pad the end of the hot region before switching to the cold outlined region.
+                perf::push_insns_with_synthetic_symbol(&mut insns, "BoundaryPad", |insns| {
+                    insns.push(Insn::BoundaryPad);
+                });
+                insns.push(Insn::SwitchToOutlined);
+                in_cold = true;
+            }
             // Entry blocks shouldn't ever be preceded by something that can
             // stomp on this block.
             if !block.is_entry {
@@ -2046,13 +2072,15 @@ impl Assembler
             }
 
             // Eliminate redundant jumps: if the last instruction is an
-            // unconditional jump to the next block in the linear order,
+            // unconditional jump to the next block in the same hot/cold region,
             // remove it and let execution fall through.
             if let Some(next_block_id) = block_ids.get(i + 1) {
-                let next_label = self.block_label(*next_block_id);
-                if let Some(Insn::Jmp(Target::Label(label))) = insns.last() {
-                    if *label == next_label {
-                        insns.pop();
+                if block.is_cold == self.basic_blocks[next_block_id.0].is_cold {
+                    let next_label = self.block_label(*next_block_id);
+                    if let Some(Insn::Jmp(Target::Label(label))) = insns.last() {
+                        if *label == next_label {
+                            insns.pop();
+                        }
                     }
                 }
             }
@@ -3130,8 +3158,9 @@ impl Assembler
         // Start a new perf range for side exits.
         let symbol_range = perf::symbol_range_start(self, "side exit");
 
-        // Mark the start of side-exit code so we can measure its size
-        if !targets.is_empty() {
+        let targets_empty = targets.is_empty();
+        // Mark the start of side-exit code so we can measure its size.
+        if !targets_empty {
             self.pos_marker(move |start_pos, cb| {
                 let end_pos = cb.get_write_ptr();
                 let size = end_pos.as_offset() - start_pos.as_offset();
@@ -3214,8 +3243,14 @@ impl Assembler
             perf::symbol_range_end(self, symbol_range);
         }
 
-        // Extract exit instructions and restore the previous current block
-        let exit_insns = take(&mut self.basic_blocks[exit_block.0].insns);
+        // Extract exit instructions and restore the previous current block.
+        let exit_insns = if targets_empty {
+            self.basic_blocks[exit_block.0].is_entry = false;
+            vec![]
+        } else {
+            self.basic_blocks[exit_block.0].is_cold = true;
+            take(&mut self.basic_blocks[exit_block.0].insns)
+        };
         self.set_current_block(saved_block);
         exit_insns
     }
@@ -3342,7 +3377,18 @@ impl Assembler
     }
 
     pub fn block_order(&self) -> Vec<BlockId> {
-        self.reverse_post_order()
+        let rpo = self.reverse_post_order();
+        let mut hot = Vec::with_capacity(rpo.len());
+        let mut cold = Vec::new();
+        for block_id in rpo {
+            if self.basic_blocks[block_id.0].is_cold {
+                cold.push(block_id);
+            } else {
+                hot.push(block_id);
+            }
+        }
+        hot.extend(cold);
+        hot
     }
 
     /// Calculate live intervals for each VReg.
