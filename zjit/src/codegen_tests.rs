@@ -12443,3 +12443,40 @@ fn test_string_setbyte_chilled_literal() {
         $labels
     "#), @r#"["String#setbyte", "Object#set_b"]"#);
 }
+
+#[test]
+fn test_array_push_inline_fast_path() {
+    assert_snapshot!(inspect("
+        def push_one(a, v) = (a << v; a.size)
+        def map_add(a) = a.map { |x| x + 1 }
+        a = []
+        6.times { |i| push_one(a, i) }
+        old = []
+        3.times { GC.start }
+        push_one(old, +'young1')
+        push_one(old, +'young2')
+        push_one(old, +'young3')
+        push_one(old, +'young4')
+        shared = (0..20).to_a
+        shared.shift
+        push_one(shared, 99)
+        map_add([1, 2, 3]); map_add([1, 2, 3])
+        GC.verify_internal_consistency if GC.respond_to?(:verify_internal_consistency)
+        def map_frozen_rescue(arr, freeze_it)
+          sentinel = 42
+          begin
+            arr.map do |x|
+              if freeze_it
+                ObjectSpace.each_object(Array) { |o| o.freeze if o.empty? && !o.equal?(arr) }
+              end
+              x + 1
+            end
+          rescue FrozenError
+            sentinel
+          end
+        end
+        2.times { map_frozen_rescue([1, 2], false) }
+        [a, old, shared.last, map_add([10, 20]), map_add([1, 2, 3, 4, 5]), map_frozen_rescue([1, 2], true)]
+    "), @r#"[[0, 1, 2, 3, 4, 5], ["young1", "young2", "young3", "young4"], 99, [11, 21], [2, 3, 4, 5, 6], 42]"#);
+}
+
