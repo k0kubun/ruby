@@ -1509,6 +1509,11 @@ struct rb_execution_context_struct {
 #ifdef RUBY_ASSERT_CRITICAL_SECTION
     int assert_critical_section_entered;
 #endif
+#if USE_ZJIT
+    rb_control_frame_t *zjit_unwind_cfp;
+    uint64_t zjit_unwind_frames;
+    VALUE zjit_unwind_val;
+#endif
 };
 
 #ifndef rb_execution_context_t

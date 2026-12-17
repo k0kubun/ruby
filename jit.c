@@ -62,6 +62,11 @@ enum jit_bindgen_constants {
     RUBY_OFFSET_EC_INTERRUPT_MASK = offsetof(rb_execution_context_t, interrupt_mask),
     RUBY_OFFSET_EC_THREAD_PTR = offsetof(rb_execution_context_t, thread_ptr),
     RUBY_OFFSET_EC_RACTOR_ID = offsetof(rb_execution_context_t, ractor_id),
+#if USE_ZJIT
+    RUBY_OFFSET_EC_ZJIT_UNWIND_CFP = offsetof(rb_execution_context_t, zjit_unwind_cfp),
+    RUBY_OFFSET_EC_ZJIT_UNWIND_FRAMES = offsetof(rb_execution_context_t, zjit_unwind_frames),
+    RUBY_OFFSET_EC_ZJIT_UNWIND_VAL = offsetof(rb_execution_context_t, zjit_unwind_val),
+#endif
 };
 
 // Manually bound in rust since this is out-of-range of `int`,

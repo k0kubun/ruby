@@ -12575,6 +12575,45 @@ fn test_regression_stub_frame_block_code_cleared_for_gc() {
 }
 
 #[test]
+fn test_fast_throw_unwind_with_ensure() {
+    assert_snapshot!(inspect(r#"
+        def inner(n)
+          yield n
+          :no_return
+        end
+        def fwd(n, &b)
+          inner(n, &b)
+        end
+        def with_ensure(n, log)
+          log << [:enter, n]
+          begin
+            fwd(n) { |x| return [:ret, x] if x > 0 }
+          ensure
+            log << [:ensure, n]
+          end
+          :normal
+        end
+        def recurse(depth, log)
+          return :base if depth == 0
+          a = with_ensure(depth, log)
+          b = recurse(depth - 1, log)
+          [a, b]
+        end
+        def ensure_raises(n)
+          begin
+            fwd(n) { |x| return x }
+          ensure
+            raise "ens_err" if n == 2
+          end
+        end
+        log = []
+        r1 = recurse(3, log)
+        r2 = [ensure_raises(1), (ensure_raises(2) rescue $!.message)]
+        [r1, log, r2]
+    "#), @r#"[[[:ret, 3], [[:ret, 2], [[:ret, 1], :base]]], [[:enter, 3], [:ensure, 3], [:enter, 2], [:ensure, 2], [:enter, 1], [:ensure, 1]], [1, "ens_err"]]"#);
+}
+
+#[test]
 fn test_string_setbyte_chilled_literal() {
     assert_snapshot!(inspect(r#"
         Warning[:deprecated] = true

@@ -3079,6 +3079,28 @@ vm_exec(rb_execution_context_t *ec)
 }
 RUBY_DEBUG_EXPORT(ruby_debug_vm_exec, vm_exec)
 
+#if USE_ZJIT
+static VALUE
+vm_exec_ensure(rb_execution_context_t *ec)
+{
+    VALUE result = Qundef;
+    EC_PUSH_TAG(ec);
+    _tag.retval = Qnil;
+    enum ruby_tag_type state;
+    if ((state = EC_EXEC_TAG()) == TAG_NONE) {
+        if (UNDEF_P(result = jit_exec_exception(ec))) {
+            result = vm_exec_core(ec);
+        }
+        result = vm_exec_loop(ec, TAG_NONE, &_tag, result);
+    }
+    else {
+        result = vm_exec_loop(ec, state, &_tag, ec->errinfo);
+    }
+    EC_POP_TAG();
+    return result;
+}
+#endif
+
 static inline VALUE
 vm_exec_loop(rb_execution_context_t *ec, enum ruby_tag_type state,
              struct rb_vm_tag *tag, VALUE result)

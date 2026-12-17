@@ -2062,19 +2062,72 @@ fn gen_send_iseq_direct(
     jit.iseq_calls.push(iseq_call.clone());
     let ret = asm.ccall_with_iseq_call(dummy_ptr, c_args, &iseq_call);
 
-    // If a callee side-exits, i.e. returns Qundef, propagate the return value to the caller.
-    // The caller will side-exit the callee into the interpreter.
-    // TODO: Let side exit code pop all JIT frames to optimize away this cmp + je.
-    asm_comment!(asm, "side-exit if callee side-exits");
+    gen_handle_callee_undef(jit, asm, ret, stack_size, sp_offset)
+}
+
+/// Handle a Qundef return from a JIT-to-JIT callee: propagate side exits or native unwinds,
+/// or catch a native fast-throw unwind when this frame is the target caller.
+fn gen_handle_callee_undef(
+    jit: &mut JITState,
+    asm: &mut Assembler,
+    ret: Opnd,
+    caller_stack_size: usize,
+    sp_offset: usize,
+) -> lir::Opnd {
+    let hir_block_id = asm.current_block().hir_block_id;
+    let rpo_idx = asm.current_block().rpo_index;
+    let undef_block = asm.new_block(hir_block_id, false, rpo_idx);
+    let caught_block = asm.new_block(hir_block_id, false, rpo_idx);
+    let done_block = asm.new_block(hir_block_id, false, rpo_idx);
+    let undef_edge = Target::Block(Box::new(lir::BranchEdge { target: undef_block, args: vec![] }));
+    let caught_edge = Target::Block(Box::new(lir::BranchEdge { target: caught_block, args: vec![] }));
+    let done_edge = |val| Target::Block(Box::new(lir::BranchEdge { target: done_block, args: vec![val] }));
+
+    asm_comment!(asm, "side-exit or unwind if callee returns Qundef");
     asm.cmp(ret, Qundef.into());
-    // Restore the C stack pointer on exit
-    asm.je(jit, ZJITState::get_exit_trampoline().into());
+    asm.je(jit, undef_edge);
 
     asm_comment!(asm, "restore SP register for the caller");
     let new_sp = asm.sub(SP, sp_offset.into());
     asm.mov(SP, new_sp);
+    asm.jmp(done_edge(ret));
 
-    ret
+    asm.set_current_block(undef_block);
+    let lbl = jit.get_label(asm, undef_block, hir_block_id);
+    asm.write_label(lbl);
+    let unwind_cfp = asm.load(Opnd::mem(VALUE_BITS, EC, RUBY_OFFSET_EC_ZJIT_UNWIND_CFP as i32));
+    asm.test(unwind_cfp, unwind_cfp);
+    asm.jz(jit, ZJITState::get_exit_trampoline().into());
+    let remaining = asm.load(Opnd::mem(64, EC, RUBY_OFFSET_EC_ZJIT_UNWIND_FRAMES as i32));
+    asm.test(remaining, remaining);
+    asm.jz(jit, caught_edge);
+    let next_remaining = asm.sub(remaining, 1.into());
+    asm.store(Opnd::mem(64, EC, RUBY_OFFSET_EC_ZJIT_UNWIND_FRAMES as i32), next_remaining);
+    asm.jmp(ZJITState::get_exit_trampoline().into());
+
+    asm.set_current_block(caught_block);
+    let lbl = jit.get_label(asm, caught_block, hir_block_id);
+    asm.write_label(lbl);
+    asm.store(Opnd::mem(VALUE_BITS, EC, RUBY_OFFSET_EC_ZJIT_UNWIND_CFP as i32), 0.into());
+    let caught_val = asm.load(Opnd::mem(VALUE_BITS, EC, RUBY_OFFSET_EC_ZJIT_UNWIND_VAL as i32));
+    asm.store(Opnd::mem(VALUE_BITS, EC, RUBY_OFFSET_EC_ZJIT_UNWIND_VAL as i32), 0.into());
+    let restored_cfp = asm.load(Opnd::mem(VALUE_BITS, EC, RUBY_OFFSET_EC_CFP));
+    asm.mov(CFP, restored_cfp);
+    let cfp_sp = asm.load(Opnd::mem(VALUE_BITS, CFP, RUBY_OFFSET_CFP_SP));
+    let restored_sp = if caller_stack_size == 0 {
+        cfp_sp
+    } else {
+        asm.sub(cfp_sp, (caller_stack_size * SIZEOF_VALUE).into())
+    };
+    asm.mov(SP, restored_sp);
+    asm.jmp(done_edge(caught_val));
+
+    asm.set_current_block(done_block);
+    let lbl = jit.get_label(asm, done_block, hir_block_id);
+    asm.write_label(lbl);
+    let result = asm.new_block_param(VALUE_BITS);
+    asm.current_block().add_parameter(result);
+    result
 }
 
 /// Compile for invokeblock
@@ -2229,16 +2282,7 @@ fn gen_invoke_block_iseq_direct(
     jit.iseq_calls.push(iseq_call.clone());
     let ret = asm.ccall_with_iseq_call(dummy_ptr, c_args, &iseq_call);
 
-    // If the callee side-exits (returns Qundef), propagate to the caller.
-    asm_comment!(asm, "side-exit if callee side-exits");
-    asm.cmp(ret, Qundef.into());
-    asm.je(jit, ZJITState::get_exit_trampoline().into());
-
-    asm_comment!(asm, "restore SP register for the caller");
-    let new_sp = asm.sub(SP, sp_offset.into());
-    asm.mov(SP, new_sp);
-
-    ret
+    gen_handle_callee_undef(jit, asm, ret, stack_size, sp_offset)
 }
 
 /// Compile a dynamic dispatch for `super`
@@ -3077,10 +3121,12 @@ fn gen_throw(jit: &mut JITState, asm: &mut Assembler, function: &Function, throw
     unsafe extern "C" {
         fn rb_zjit_throw(ec: EcPtr, cfp: CfpPtr, throw_state: usize, throwobj: VALUE) -> VALUE;
     }
-    asm_ccall!(asm, rb_zjit_throw, EC, CFP, Opnd::UImm(throw_state.into()), val);
+    let ret = asm_ccall!(asm, rb_zjit_throw, EC, CFP, Opnd::UImm(throw_state.into()), val);
 
-    // rb_zjit_throw() never returns. Trap in case it somehow does.
-    asm.abort();
+    // On native fast-throw unwind, rb_zjit_throw returns Qundef so we pop this native C frame.
+    asm.load_into(C_RET_OPND, ret);
+    asm.frame_teardown(&[]);
+    asm.cret(C_RET_OPND);
 }
 
 /// Compile Fixnum + Fixnum
