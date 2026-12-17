@@ -103,7 +103,9 @@ fn profile_insn_sample(
             let argc = num_arguments_on_stack(cd);
             // Profile all the arguments and self (+1).
             profile_operands(profiler, profile, argc + 1);
-            profile_splat_length(profiler, profile, unsafe { (*cd).ci });
+            let ci = unsafe { (*cd).ci };
+            profile_splat_length(profiler, profile, ci);
+            profile_send_target(profiler, profile, ci);
         }
         _ => return false,
     }
@@ -193,6 +195,28 @@ fn observe_profiled_type(profiler: &Profiler, distribution: &mut TypeDistributio
 
     VALUE::from(profiler.iseq).write_barrier(class);
     distribution.observe(ty);
+}
+
+fn profile_send_target(profiler: &mut Profiler, profile: &mut IseqProfile, ci: *const rb_callinfo) {
+    let mid = unsafe { vm_ci_mid(ci) };
+    if mid != ID!(send) && mid != ID!(__send__) {
+        return;
+    }
+    let flags = unsafe { rb_vm_ci_flag(ci) };
+    if flags & (VM_CALL_ARGS_SPLAT | VM_CALL_ARGS_BLOCKARG | VM_CALL_KW_SPLAT | VM_CALL_KWARG | VM_CALL_FORWARDING) != 0 {
+        return;
+    }
+    let argc = unsafe { vm_ci_argc(ci) } as usize;
+    if argc == 0 {
+        return;
+    }
+    let name = profiler.peek_at_stack((argc - 1) as isize);
+    let dist = profile.send_targets.entry(profiler.insn_idx).or_insert_with(Distribution::new);
+    if name.static_sym_p() {
+        dist.observe(Some(name));
+    } else {
+        dist.observe_other();
+    }
 }
 
 fn profile_splat_length(profiler: &mut Profiler, profile: &mut IseqProfile, ci: *const rb_callinfo) {
@@ -486,6 +510,9 @@ pub struct IseqProfile {
 
     /// Observed lengths of caller splat arrays for call instructions.
     splat_lengths: HashMap<YarvInsnIdx, SplatLengthDistribution>,
+
+    /// Observed static symbol target names for `send`/`__send__` calls.
+    send_targets: HashMap<YarvInsnIdx, Distribution<Option<VALUE>, DISTRIBUTION_SIZE>>,
 }
 
 impl IseqProfile {
@@ -494,7 +521,19 @@ impl IseqProfile {
             entries: Vec::new(),
             super_cme: HashMap::new(),
             splat_lengths: HashMap::new(),
+            send_targets: HashMap::new(),
         }
+    }
+
+    pub fn send_target_symbols(&self, insn_idx: YarvInsnIdx) -> Vec<VALUE> {
+        let Some(dist) = self.send_targets.get(&insn_idx) else {
+            return vec![];
+        };
+        let mut items: Vec<(VALUE, u16)> = dist.each_item_with_count()
+            .filter_map(|(sym, count)| sym.map(|s| (s, count)))
+            .collect();
+        items.sort_by(|a, b| b.1.cmp(&a.1));
+        items.into_iter().take(4).map(|(sym, _)| sym).collect()
     }
 
     /// Get or create a mutable profile entry for the given instruction index.

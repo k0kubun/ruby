@@ -3107,6 +3107,8 @@ pub struct Function {
     /// Maps each runtime counter instruction to the send that emitted it.
     /// Remove them before retrying a send that stayed dynamic.
     send_counters: HashMap<InsnId, InsnId>,
+    /// Target method IDs for `send`/`__send__` calls dispatched by static symbol.
+    opt_send_targets: HashMap<InsnId, ID>,
     /// Superblock that targets all entry blocks. The sole root for RPO/dominator computation.
     pub entries_block: BlockId,
     /// Entry block for the interpreter
@@ -3390,6 +3392,7 @@ impl Function {
             union_find: UnionFind::new().into(),
             blocks: vec![Block::default(), Block::default()],
             send_counters: HashMap::new(),
+            opt_send_targets: HashMap::new(),
             entries_block: BlockId(0),
             entry_block: BlockId(1),
             jit_entry_blocks: vec![],
@@ -5277,18 +5280,21 @@ impl Function {
                         };
                         let ci = unsafe { (*cd).ci }; // info about the call site
 
-                        let flags = unsafe { rb_vm_ci_flag(ci) };
+                        let mut flags = unsafe { rb_vm_ci_flag(ci) };
 
-                        let mid = unsafe { vm_ci_mid(ci) };
+                        let mut mid = unsafe { vm_ci_mid(ci) };
                         // Do method lookup
                         let mut cme = unsafe { rb_callable_method_entry(klass, mid) };
                         if cme.is_null() {
                             self.set_dynamic_send_reason(insn_id, SendNotOptimizedMethodType(MethodType::Null));
                             self.push_insn_id(block, insn_id); continue;
                         }
+                        let opt_send_mid = self.opt_send_targets.get(&insn_id).copied();
                         // Load an overloaded cme if applicable. See vm_search_cc().
                         // It allows you to use a faster ISEQ if possible.
-                        cme = unsafe { rb_check_overloaded_cme(cme, ci) };
+                        if opt_send_mid.is_none() {
+                            cme = unsafe { rb_check_overloaded_cme(cme, ci) };
+                        }
                         let visibility = unsafe { METHOD_ENTRY_VISI(cme) };
                         match (visibility, flags & VM_CALL_FCALL != 0) {
                             (METHOD_VISI_PUBLIC, _) => {}
@@ -5300,11 +5306,43 @@ impl Function {
                             }
                         }
                         // Guard the lookup entry: re-aliasing invalidates it, not the resolved target.
-                        let lookup_cme = cme;
+                        let mut lookup_cme = cme;
                         let mut def_type = unsafe { get_cme_def_type(cme) };
                         while def_type == VM_METHOD_TYPE_ALIAS {
                             cme = unsafe { rb_aliased_callable_method_entry(cme) };
                             def_type = unsafe { get_cme_def_type(cme) };
+                        }
+
+                        let mut args = match resolved.insn(self) {
+                            Insn::Send { args, .. } => args.to_vec(),
+                            _ => panic!("Expected Send instruction"),
+                        };
+                        let mut send_frame_state = state;
+                        let mut opt_send_guard: Option<(ID, *const rb_callable_method_entry_t)> = None;
+                        if let Some(target_mid) = opt_send_mid {
+                            if def_type != VM_METHOD_TYPE_OPTIMIZED
+                                || OptimizedMethodType::from(unsafe { get_cme_def_body_optimized_type(cme) }) != OptimizedMethodType::Send
+                                || args.is_empty() {
+                                self.push_insn_id(block, insn_id); continue;
+                            }
+                            opt_send_guard = Some((mid, lookup_cme));
+                            mid = target_mid;
+                            flags |= VM_CALL_FCALL;
+                            cme = unsafe { rb_callable_method_entry(klass, mid) };
+                            if cme.is_null() {
+                                self.set_dynamic_send_reason(insn_id, SendNotOptimizedMethodType(MethodType::Null));
+                                self.push_insn_id(block, insn_id); continue;
+                            }
+                            lookup_cme = cme;
+                            def_type = unsafe { get_cme_def_type(cme) };
+                            while def_type == VM_METHOD_TYPE_ALIAS {
+                                cme = unsafe { rb_aliased_callable_method_entry(cme) };
+                                def_type = unsafe { get_cme_def_type(cme) };
+                            }
+                            let original_argc = args.len();
+                            args = args[1..].to_vec();
+                            let new_state = self.frame_state(state).with_replaced_args(&args, original_argc);
+                            send_frame_state = self.push_insn(block, Insn::Snapshot { state: Box::new(new_state) });
                         }
 
                         // Check if we can optimize `foo(&block)` to a direct send: either `block` is
@@ -5316,11 +5354,6 @@ impl Function {
                         // Only the direct-send frame setup uses `send_frame_state`, which has the nil
                         // or Proc block arg stripped from the stack.
                         let mut send_block = send_block;
-                        let mut send_frame_state = state;
-                        let mut args = match resolved.insn(self) {
-                            Insn::Send { args, .. } => args.to_vec(),
-                            _ => panic!("Expected Send instruction"),
-                        };
                         let mut stripped_block_arg = false;
                         if send_block == Some(BlockHandler::BlockArg) && def_type == VM_METHOD_TYPE_ISEQ {
                             // Reject complex argument passing before emitting any block-arg guard;
@@ -5405,6 +5438,10 @@ impl Function {
                             // Only specialize positional-positional calls
                             // TODO(max): Handle other kinds of parameter passing
                             let iseq = unsafe { get_def_iseq_ptr((*cme).def) };
+                            // Forwardable callees read caller argc from `cd->ci`, which still counts the symbol name.
+                            if opt_send_guard.is_some() && unsafe { iseq.params() }.flags.forwardable() {
+                                self.push_insn_id(block, insn_id); continue;
+                            }
                             let caller_args = CallerArguments::new(&args, ci);
                             let caller_splat = if let Some(arg_idx) = caller_args.splat_arg_idx {
                                 // Count the profile shape for every caller-splat execution;
@@ -5444,6 +5481,9 @@ impl Function {
                             }
 
                             // Add PatchPoint for method redefinition
+                            if let Some((send_mid, send_cme)) = opt_send_guard {
+                                self.push_insn(block, Insn::PatchPoint { invariant: Invariant::MethodRedefined { klass, method: send_mid, cme: send_cme }, state });
+                            }
                             self.push_insn(block, Insn::PatchPoint { invariant: Invariant::MethodRedefined { klass, method: mid, cme: lookup_cme }, state });
 
                             // Add GuardType for profiled receiver
@@ -5468,6 +5508,9 @@ impl Function {
                             }
                             let capture = unsafe { proc_block.as_.captured.as_ref() };
                             let iseq = unsafe { *capture.code.iseq.as_ref() };
+                            if opt_send_guard.is_some() && unsafe { iseq.params() }.flags.forwardable() {
+                                self.push_insn_id(block, insn_id); continue;
+                            }
 
                             let caller_args = CallerArguments::new(&args, ci);
                             let Ok(call) = self.build_send_direct_args(&caller_args, None, iseq, has_block)
@@ -5487,6 +5530,9 @@ impl Function {
                                 self.set_dynamic_send_reason(insn_id, SingletonClassSeen);
                                 self.push_insn_id(block, insn_id); continue;
                             }
+                            if let Some((send_mid, send_cme)) = opt_send_guard {
+                                self.push_insn(block, Insn::PatchPoint { invariant: Invariant::MethodRedefined { klass, method: send_mid, cme: send_cme }, state });
+                            }
                             self.push_insn(block, Insn::PatchPoint { invariant: Invariant::MethodRedefined { klass, method: mid, cme: lookup_cme }, state });
 
                             if let Some(profiled_type) = profiled_type {
@@ -5504,6 +5550,9 @@ impl Function {
                                 self.push_insn_id(block, insn_id); continue;
                             }
 
+                            if let Some((send_mid, send_cme)) = opt_send_guard {
+                                self.push_insn(block, Insn::PatchPoint { invariant: Invariant::MethodRedefined { klass, method: send_mid, cme: send_cme }, state });
+                            }
                             self.push_insn(block, Insn::PatchPoint { invariant: Invariant::MethodRedefined { klass, method: mid, cme: lookup_cme }, state });
 
                             let id = unsafe { get_cme_def_body_attr_id(cme) };
@@ -5530,6 +5579,9 @@ impl Function {
                                 self.count_complex_call_features(block, insn_id, flags, state);
                                 self.set_dynamic_send_reason(insn_id, ComplexArgPass);
                                 self.push_insn_id(block, insn_id); continue;
+                            }
+                            if let Some((send_mid, send_cme)) = opt_send_guard {
+                                self.push_insn(block, Insn::PatchPoint { invariant: Invariant::MethodRedefined { klass, method: send_mid, cme: send_cme }, state });
                             }
                             self.push_insn(block, Insn::PatchPoint { invariant: Invariant::MethodRedefined { klass, method: mid, cme: lookup_cme }, state });
                             let id = unsafe { get_cme_def_body_attr_id(cme) };
@@ -5634,7 +5686,7 @@ impl Function {
                                     self.push_insn_id(block, insn_id); continue;
                                 },
                             };
-                        } else if def_type == VM_METHOD_TYPE_CFUNC && !unsafe { rb_zjit_method_tracing_currently_enabled() } {
+                        } else if def_type == VM_METHOD_TYPE_CFUNC && opt_send_guard.is_none() && !unsafe { rb_zjit_method_tracing_currently_enabled() } {
                             // Try to reduce a Send insn to a CCallWithFrame
                             fn reduce_send_to_ccall(
                                 fun: &mut Function,
@@ -9960,6 +10012,33 @@ pub fn iseq_to_hir(iseq: *const rb_iseq_t) -> Result<Function, ParseError> {
 /// instead of `Insn::Return { val }`. The inliner uses this to wire the
 /// callee's return paths directly to a continuation block in the caller,
 /// avoiding a second rewrite pass.
+fn opt_send_target_syms(
+    fun: &Function,
+    ci: *const rb_callinfo,
+    args: &[InsnId],
+    profile: &crate::profile::IseqProfile,
+    insn_idx: usize,
+) -> Option<Vec<VALUE>> {
+    let mid = unsafe { vm_ci_mid(ci) };
+    if mid != ID!(send) && mid != ID!(__send__) {
+        return None;
+    }
+    let flags = unsafe { rb_vm_ci_flag(ci) };
+    if flags & (VM_CALL_ARGS_SPLAT | VM_CALL_ARGS_BLOCKARG | VM_CALL_KW_SPLAT | VM_CALL_KWARG | VM_CALL_FORWARDING) != 0 {
+        return None;
+    }
+    if args.is_empty() {
+        return None;
+    }
+    if let Insn::Const { val: Const::Value(sym) } = fun.find(args[0]) {
+        if sym.static_sym_p() {
+            return Some(vec![sym]);
+        }
+    }
+    let syms = profile.send_target_symbols(insn_idx);
+    (!syms.is_empty()).then_some(syms)
+}
+
 fn add_iseq_to_hir(
     fun: &mut Function,
     iseq: *const rb_iseq_t,
@@ -11194,6 +11273,35 @@ fn add_iseq_to_hir(
                         fun.push_insn(fallback_block, Insn::Jump(BranchEdge { target: join_block, args: vec![send] }));
                         state.stack_push(join_param);
                         block = join_block;
+                    } else if let Some(target_syms) = opt_send_target_syms(fun, call_info, &args, &payload.profile, exit_state.insn_idx) {
+                        if target_syms.len() == 1 && matches!(fun.find(args[0]), Insn::Const { val: Const::Value(sym) } if sym == target_syms[0]) {
+                            let send = fun.push_insn(block, Insn::Send { recv, cd, block: None, args, caller_splat_length, state: exit_id, reason: Uncategorized(opcode.into()) });
+                            fun.opt_send_targets.insert(send, unsafe { rb_sym2id(target_syms[0]) });
+                            state.stack_push(send);
+                        } else {
+                            let name_arg = args[0];
+                            let join_block = fun.new_block(insn_idx);
+                            let join_param = fun.push_insn(join_block, Insn::Param);
+                            for sym in target_syms {
+                                let iftrue_block = fun.new_block(insn_idx);
+                                let fall_through = fun.new_block(insn_idx);
+                                let expected = fun.push_insn(block, Insn::Const { val: Const::Value(sym) });
+                                let matches = fun.push_insn(block, Insn::IsBitEqual { left: name_arg, right: expected });
+                                fun.push_insn(block, Insn::CondBranch {
+                                    val: matches,
+                                    if_true: BranchEdge { target: iftrue_block, args: vec![] },
+                                    if_false: BranchEdge { target: fall_through, args: vec![] },
+                                });
+                                block = fall_through;
+                                let arm_send = fun.push_insn(iftrue_block, Insn::Send { recv, cd, block: None, args: args.clone(), caller_splat_length: None, state: exit_id, reason: Uncategorized(opcode.into()) });
+                                fun.opt_send_targets.insert(arm_send, unsafe { rb_sym2id(sym) });
+                                fun.push_insn(iftrue_block, Insn::Jump(BranchEdge { target: join_block, args: vec![arm_send] }));
+                            }
+                            let fallback = fun.push_insn(block, Insn::Send { recv, cd, block: None, args, caller_splat_length, state: exit_id, reason: Uncategorized(opcode.into()) });
+                            fun.push_insn(block, Insn::Jump(BranchEdge { target: join_block, args: vec![fallback] }));
+                            state.stack_push(join_param);
+                            block = join_block;
+                        }
                     } else {
                         // Maybe monomorphic; handled in type_specialize
                         let send = fun.push_insn(block, Insn::Send { recv, cd, block: None, args, caller_splat_length, state: exit_id, reason: Uncategorized(opcode.into()) });

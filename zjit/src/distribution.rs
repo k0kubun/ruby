@@ -58,6 +58,11 @@ impl<T: Copy + PartialEq + Default, const N: usize> Distribution<T, N> {
         self.buckets.iter_mut().zip(self.counts.iter())
             .filter_map(|(bucket, &count)| if count > 0 { Some(bucket) } else { None })
     }
+
+    pub fn each_item_with_count(&self) -> impl Iterator<Item = (T, u16)> + '_ {
+        self.buckets.iter().zip(self.counts.iter())
+            .filter_map(|(&bucket, &count)| if count > 0 { Some((bucket, count)) } else { None })
+    }
 }
 
 #[derive(PartialEq, Debug, Clone, Copy)]
