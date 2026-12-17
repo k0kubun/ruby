@@ -2025,18 +2025,31 @@ fn gen_send_iseq_direct(
     let dummy_ptr = cb.get_write_ptr().raw_ptr(cb);
     jit.iseq_calls.push(iseq_call.clone());
     let ret = asm.ccall_with_iseq_call(dummy_ptr, c_args, &iseq_call);
+    let saved_stack_size = state.stack().len() - args.len() - 1;
+    gen_handle_callee_undef(jit, asm, ret, sp_offset, saved_stack_size)
+}
 
-    // If a callee side-exits, i.e. returns Qundef, propagate the return value to the caller.
-    // The caller will side-exit the callee into the interpreter.
-    // TODO: Let side exit code pop all JIT frames to optimize away this cmp + je.
-    asm_comment!(asm, "side-exit if callee side-exits");
+/// Handle a Qundef return from a ZJIT callee via a cold post-regalloc stub so the
+/// hot call site keeps a single branch and falls straight through into the caller.
+fn gen_handle_callee_undef(
+    jit: &mut JITState,
+    asm: &mut Assembler,
+    ret: lir::Opnd,
+    sp_offset: usize,
+    saved_stack_size: usize,
+) -> lir::Opnd {
+    let resume_label = asm.new_label("fast_throw_resume");
+    asm_comment!(asm, "check callee side-exit or fast unwind");
     asm.cmp(ret, Qundef.into());
-    // Restore the C stack pointer on exit
-    asm.je(jit, ZJITState::get_exit_trampoline().into());
+    asm.je(jit, Target::CalleeUndef(Box::new(lir::CalleeUndefTarget {
+        ret,
+        saved_stack_bytes: saved_stack_size * SIZEOF_VALUE,
+        resume: resume_label.unwrap_label(),
+    })));
 
     asm_comment!(asm, "restore SP register for the caller");
     asm.sub_into(SP, sp_offset.into());
-
+    asm.write_label(resume_label);
     ret
 }
 
@@ -2187,16 +2200,8 @@ fn gen_invoke_block_iseq_direct(
     let dummy_ptr = cb.get_write_ptr().raw_ptr(cb);
     jit.iseq_calls.push(iseq_call.clone());
     let ret = asm.ccall_with_iseq_call(dummy_ptr, c_args, &iseq_call);
-
-    // If the callee side-exits (returns Qundef), propagate to the caller.
-    asm_comment!(asm, "side-exit if callee side-exits");
-    asm.cmp(ret, Qundef.into());
-    asm.je(jit, ZJITState::get_exit_trampoline().into());
-
-    asm_comment!(asm, "restore SP register for the caller");
-    asm.sub_into(SP, sp_offset.into());
-
-    ret
+    let saved_stack_size = state.stack().len() - args.len();
+    gen_handle_callee_undef(jit, asm, ret, sp_offset, saved_stack_size)
 }
 
 /// Compile a dynamic dispatch for `super`
@@ -3051,8 +3056,8 @@ fn gen_throw(jit: &mut JITState, asm: &mut Assembler, function: &Function, throw
     }
     asm_ccall!(asm, rb_zjit_throw, EC, CFP, Opnd::UImm(throw_state.into()), val);
 
-    // rb_zjit_throw() never returns. Trap in case it somehow does.
-    asm.abort();
+    // rb_zjit_throw() returns Qundef on fast native unwind; longjmps otherwise.
+    asm.jmp(ZJITState::get_exit_trampoline().into());
 }
 
 /// Compile Fixnum + Fixnum
@@ -4583,6 +4588,17 @@ pub fn gen_exit_descriptor_trampoline(cb: &mut CodeBlock, materialize_exit_tramp
         return Err(CompileError::OutOfMemory);
     }
     perf::register_current_code_range(cb, "exit_descriptor trampoline", start_ptr);
+    Ok(start_ptr)
+}
+
+/// Generate the shared trampoline for callee `Qundef` returns (side exit or fast throw resume).
+pub fn gen_callee_undef_trampoline(cb: &mut CodeBlock, exit_trampoline: CodePtr) -> Result<CodePtr, CompileError> {
+    let start_ptr = cb.get_write_ptr();
+    lir::Assembler::emit_callee_undef_trampoline(cb, exit_trampoline);
+    if cb.has_dropped_bytes() {
+        return Err(CompileError::OutOfMemory);
+    }
+    perf::register_current_code_range(cb, "callee_undef trampoline", start_ptr);
     Ok(start_ptr)
 }
 

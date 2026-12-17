@@ -12300,7 +12300,7 @@ fn add_iseq_to_hir(
                                 let obj = profiled_type.class();
                                 if unsafe { rb_IMEMO_TYPE_P(obj, imemo_iseq) == 1 } {
                                     let iseq = obj.as_iseq();
-                                    match can_direct_invoke_block_iseq(iseq, args.len(), false) {
+                                    match can_direct_invoke_block_iseq(iseq, args.len(), true) {
                                         // Push an ISEQ that can be dispatched directly, deduplicating direct_iseqs.
                                         Ok(()) => if !direct_iseqs.contains(&iseq) {
                                             direct_iseqs.push(iseq);

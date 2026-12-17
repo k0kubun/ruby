@@ -666,6 +666,15 @@ pub struct SideExitTarget {
     pub reason: SideExitReason,
 }
 
+/// Payload of `Target::CalleeUndef`: cold stub that either resumes a fast throw
+/// targeting this caller frame or propagates `Qundef` out via `exit_trampoline`.
+#[derive(Clone, Debug)]
+pub struct CalleeUndefTarget {
+    pub ret: Opnd,
+    pub saved_stack_bytes: usize,
+    pub resume: Label,
+}
+
 /// Branch target (something that we can jump to)
 /// for branch instructions
 #[derive(Clone)]
@@ -679,6 +688,8 @@ pub enum Target
     Block(Box<BranchEdge>),
     /// Side exit to the interpreter. Boxed (see `SideExitTarget`) to keep `Target` small.
     SideExit(Box<SideExitTarget>),
+    /// Cold stub handling a callee `Qundef` return (side exit or fast throw resume).
+    CalleeUndef(Box<CalleeUndefTarget>),
 }
 
 impl fmt::Debug for Target {
@@ -702,6 +713,9 @@ impl fmt::Debug for Target {
             }
             Target::SideExit(data) => {
                 write!(f, "SideExit {{ exit: {:?}, reason: {:?} }}", data.exit, data.reason)
+            }
+            Target::CalleeUndef(data) => {
+                write!(f, "CalleeUndef({:?})", data)
             }
         }
     }
@@ -979,6 +993,10 @@ pub enum Insn {
     /// return address to find this exit's descriptor. See [`crate::exit_desc`].
     CallExitTrampoline(CodePtr),
 
+    /// Cold call to `callee_undef_trampoline`: passes `saved_stack_bytes` in SCRATCH1,
+    /// calls `trampoline`, and stores the resumed return value (SCRATCH0) into `dest`.
+    CallCalleeUndef { trampoline: CodePtr, saved_stack_bytes: usize, dest: Opnd },
+
     // Mark a position in the generated code
     PosMarker(PosMarkerFn),
 
@@ -1019,6 +1037,10 @@ macro_rules! target_for_each_operand_impl {
                         visit_one!(opnd);
                     }
                 }
+            }
+            Target::CalleeUndef(data) => {
+                let ret = $reborrow!(data.ret);
+                visit_one!(ret);
             }
             Target::Block(edge) => {
                 visit_many!(edge.args);
@@ -1064,6 +1086,7 @@ macro_rules! for_each_operand_impl {
             Insn::BakeString(_) |
             Insn::BoundaryPad |
             Insn::CallExitTrampoline(_) |
+            Insn::CallCalleeUndef { .. } |
             Insn::Breakpoint | Insn::Abort |
             Insn::Comment(_) |
             Insn::CPop { .. } |
@@ -1216,6 +1239,7 @@ impl Insn {
             Insn::BakeString(_) => "BakeString",
             Insn::BoundaryPad => "BoundaryPad",
             Insn::CallExitTrampoline(_) => "CallExitTrampoline",
+            Insn::CallCalleeUndef { .. } => "CallCalleeUndef",
             Insn::Breakpoint => "Breakpoint",
             Insn::Abort => "Abort",
             Insn::ByteSwap { .. } => "ByteSwap",
@@ -3087,7 +3111,7 @@ impl Assembler
         for block_id in self.block_order() {
             let block = &self.basic_blocks[block_id.0];
             for (idx, insn) in block.insns.iter().enumerate() {
-                if let Some(target @ Target::SideExit(..)) = insn.target() {
+                if let Some(target @ (Target::SideExit(..) | Target::CalleeUndef(..))) = insn.target() {
                     targets.insert((block_id.0, idx), target.clone());
                 }
             }
@@ -3175,6 +3199,17 @@ impl Assembler
                 };
 
                 *self.basic_blocks[block_id].insns[idx].target_mut().unwrap() = counted_exit.unwrap_or(compiled_exit);
+            } else if let Target::CalleeUndef(data) = target {
+                let cold_label = self.new_label("callee_undef");
+                self.write_label(cold_label.clone());
+                self.boundary_pad();
+                self.push_insn(Insn::CallCalleeUndef {
+                    trampoline: ZJITState::get_callee_undef_trampoline(),
+                    saved_stack_bytes: data.saved_stack_bytes,
+                    dest: data.ret,
+                });
+                self.jmp(Target::Label(data.resume));
+                *self.basic_blocks[block_id].insns[idx].target_mut().unwrap() = cold_label;
             }
         }
 
@@ -3573,6 +3608,7 @@ fn format_insn_compact(asm: &Assembler, insn: &Insn) -> String {
             Target::CodePtr(code_ptr) => output.push_str(&format!(" {code_ptr:?}")),
             Target::Label(Label(label_idx)) => output.push_str(&format!(" {}", asm.label_names[*label_idx])),
             Target::SideExit(data) => output.push_str(&format!(" Exit({})", data.reason)),
+            Target::CalleeUndef(_) => output.push_str(" CalleeUndef"),
             Target::Block(edge) => {
                 let label = asm.block_label(edge.target);
                 let name = &asm.label_names[label.0];
@@ -3593,7 +3629,7 @@ fn format_insn_compact(asm: &Assembler, insn: &Insn) -> String {
     }
 
     // Print operands (but skip branch args since they're already printed with target)
-    if let Some(Target::SideExit(..)) = insn.target() {
+    if let Some(Target::SideExit(..) | Target::CalleeUndef(..)) = insn.target() {
         match insn {
             Insn::Joz(opnd, _) |
             Insn::Jonz(opnd, _) |
@@ -3698,6 +3734,7 @@ impl fmt::Display for Assembler {
                                 Target::CodePtr(code_ptr) => write!(f, " {code_ptr:?}")?,
                                 Target::Label(Label(label_idx)) => write!(f, " {}", label_name(self, *label_idx, &label_counts))?,
                                 Target::SideExit(data) => write!(f, " Exit({})", data.reason)?,
+                                Target::CalleeUndef(_) => write!(f, " CalleeUndef")?,
                                 Target::Block(edge) => {
                                     let label = self.block_label(edge.target);
                                     let name = label_name(self, label.0, &label_counts);
@@ -3718,7 +3755,7 @@ impl fmt::Display for Assembler {
                         }
 
                         // Print list of operands
-                        if let Some(Target::SideExit(..)) = insn.target() {
+                        if let Some(Target::SideExit(..) | Target::CalleeUndef(..)) = insn.target() {
                             // If the instruction has a SideExit, avoid using opnd_iter(), which has stack/locals.
                             // Here, only handle instructions that have both Opnd and Target.
                             match insn {

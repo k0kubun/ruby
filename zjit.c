@@ -62,10 +62,16 @@ enum zjit_string_flags {
 struct rb_zjit_runtime_offsets {
     int32_t ractor_newobj_cache;
     int32_t ractor_objspace;
+    int32_t ec_zjit_unwind_cfp;
+    int32_t ec_zjit_unwind_val;
+    int32_t ec_zjit_unwind_frames;
 };
 const struct rb_zjit_runtime_offsets rb_zjit_runtime_offsets = {
     .ractor_newobj_cache = offsetof(rb_ractor_t, newobj_cache),
     .ractor_objspace = offsetof(rb_ractor_t, objspace),
+    .ec_zjit_unwind_cfp = offsetof(rb_execution_context_t, zjit_unwind_cfp),
+    .ec_zjit_unwind_val = offsetof(rb_execution_context_t, zjit_unwind_val),
+    .ec_zjit_unwind_frames = offsetof(rb_execution_context_t, zjit_unwind_frames),
 };
 
 // Special JITFrame used by all C method calls. We don't control the native

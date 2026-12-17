@@ -1003,7 +1003,7 @@ impl Assembler {
                         Target::CodePtr(code_ptr) => jmp_ptr(cb, code_ptr),
                         Target::Label(label) => jmp_label(cb, label),
                         Target::Block(ref edge) => jmp_label(cb, self.block_label(edge.target)),
-                        Target::SideExit(..) => unreachable!("Target::SideExit should have been compiled by compile_exits"),
+                        Target::SideExit(..) | Target::CalleeUndef(..) => unreachable!("Target::SideExit/CalleeUndef should have been compiled by compile_exits"),
                     }
                 }
 
@@ -1012,7 +1012,7 @@ impl Assembler {
                         Target::CodePtr(code_ptr) => je_ptr(cb, code_ptr),
                         Target::Label(label) => je_label(cb, label),
                         Target::Block(ref edge) => je_label(cb, self.block_label(edge.target)),
-                        Target::SideExit(..) => unreachable!("Target::SideExit should have been compiled by compile_exits"),
+                        Target::SideExit(..) | Target::CalleeUndef(..) => unreachable!("Target::SideExit/CalleeUndef should have been compiled by compile_exits"),
                     }
                 }
 
@@ -1021,7 +1021,7 @@ impl Assembler {
                         Target::CodePtr(code_ptr) => jne_ptr(cb, code_ptr),
                         Target::Label(label) => jne_label(cb, label),
                         Target::Block(ref edge) => jne_label(cb, self.block_label(edge.target)),
-                        Target::SideExit(..) => unreachable!("Target::SideExit should have been compiled by compile_exits"),
+                        Target::SideExit(..) | Target::CalleeUndef(..) => unreachable!("Target::SideExit/CalleeUndef should have been compiled by compile_exits"),
                     }
                 }
 
@@ -1030,7 +1030,7 @@ impl Assembler {
                         Target::CodePtr(code_ptr) => jl_ptr(cb, code_ptr),
                         Target::Label(label) => jl_label(cb, label),
                         Target::Block(ref edge) => jl_label(cb, self.block_label(edge.target)),
-                        Target::SideExit(..) => unreachable!("Target::SideExit should have been compiled by compile_exits"),
+                        Target::SideExit(..) | Target::CalleeUndef(..) => unreachable!("Target::SideExit/CalleeUndef should have been compiled by compile_exits"),
                     }
                 },
 
@@ -1039,7 +1039,7 @@ impl Assembler {
                         Target::CodePtr(code_ptr) => jg_ptr(cb, code_ptr),
                         Target::Label(label) => jg_label(cb, label),
                         Target::Block(ref edge) => jg_label(cb, self.block_label(edge.target)),
-                        Target::SideExit(..) => unreachable!("Target::SideExit should have been compiled by compile_exits"),
+                        Target::SideExit(..) | Target::CalleeUndef(..) => unreachable!("Target::SideExit/CalleeUndef should have been compiled by compile_exits"),
                     }
                 },
 
@@ -1048,7 +1048,7 @@ impl Assembler {
                         Target::CodePtr(code_ptr) => jge_ptr(cb, code_ptr),
                         Target::Label(label) => jge_label(cb, label),
                         Target::Block(ref edge) => jge_label(cb, self.block_label(edge.target)),
-                        Target::SideExit(..) => unreachable!("Target::SideExit should have been compiled by compile_exits"),
+                        Target::SideExit(..) | Target::CalleeUndef(..) => unreachable!("Target::SideExit/CalleeUndef should have been compiled by compile_exits"),
                     }
                 },
 
@@ -1057,7 +1057,7 @@ impl Assembler {
                         Target::CodePtr(code_ptr) => jbe_ptr(cb, code_ptr),
                         Target::Label(label) => jbe_label(cb, label),
                         Target::Block(ref edge) => jbe_label(cb, self.block_label(edge.target)),
-                        Target::SideExit(..) => unreachable!("Target::SideExit should have been compiled by compile_exits"),
+                        Target::SideExit(..) | Target::CalleeUndef(..) => unreachable!("Target::SideExit/CalleeUndef should have been compiled by compile_exits"),
                     }
                 },
 
@@ -1066,7 +1066,7 @@ impl Assembler {
                         Target::CodePtr(code_ptr) => jb_ptr(cb, code_ptr),
                         Target::Label(label) => jb_label(cb, label),
                         Target::Block(ref edge) => jb_label(cb, self.block_label(edge.target)),
-                        Target::SideExit(..) => unreachable!("Target::SideExit should have been compiled by compile_exits"),
+                        Target::SideExit(..) | Target::CalleeUndef(..) => unreachable!("Target::SideExit/CalleeUndef should have been compiled by compile_exits"),
                     }
                 },
 
@@ -1075,7 +1075,7 @@ impl Assembler {
                         Target::CodePtr(code_ptr) => jz_ptr(cb, code_ptr),
                         Target::Label(label) => jz_label(cb, label),
                         Target::Block(ref edge) => jz_label(cb, self.block_label(edge.target)),
-                        Target::SideExit(..) => unreachable!("Target::SideExit should have been compiled by compile_exits"),
+                        Target::SideExit(..) | Target::CalleeUndef(..) => unreachable!("Target::SideExit/CalleeUndef should have been compiled by compile_exits"),
                     }
                 }
 
@@ -1084,7 +1084,7 @@ impl Assembler {
                         Target::CodePtr(code_ptr) => jnz_ptr(cb, code_ptr),
                         Target::Label(label) => jnz_label(cb, label),
                         Target::Block(ref edge) => jnz_label(cb, self.block_label(edge.target)),
-                        Target::SideExit(..) => unreachable!("Target::SideExit should have been compiled by compile_exits"),
+                        Target::SideExit(..) | Target::CalleeUndef(..) => unreachable!("Target::SideExit/CalleeUndef should have been compiled by compile_exits"),
                     }
                 }
 
@@ -1094,7 +1094,7 @@ impl Assembler {
                         Target::CodePtr(code_ptr) => jo_ptr(cb, code_ptr),
                         Target::Label(label) => jo_label(cb, label),
                         Target::Block(ref edge) => jo_label(cb, self.block_label(edge.target)),
-                        Target::SideExit(..) => unreachable!("Target::SideExit should have been compiled by compile_exits"),
+                        Target::SideExit(..) | Target::CalleeUndef(..) => unreachable!("Target::SideExit/CalleeUndef should have been compiled by compile_exits"),
                     }
                 }
 
@@ -1127,6 +1127,19 @@ impl Assembler {
                 Insn::CallExitTrampoline(target) => {
                     // Side-exit operands never live in the scratch register
                     call_ptr(cb, SCRATCH0_OPND.into(), target.raw_ptr(cb));
+                },
+
+                Insn::CallCalleeUndef { trampoline, saved_stack_bytes, dest } => {
+                    mov(cb, SCRATCH1_OPND.into(), uimm_opnd(u64::try_from(*saved_stack_bytes).unwrap()));
+                    call_ptr(cb, SCRATCH0_OPND.into(), trampoline.raw_ptr(cb));
+                    let dst: X86Opnd = match *dest {
+                        Opnd::Mem(Mem { base: stack @ MemBase::Stack { .. }, disp, num_bits }) => {
+                            let m = self.stack_state.stack_membase_to_mem(stack);
+                            Opnd::Mem(Mem { base: m.base, disp: m.disp + disp, num_bits }).into()
+                        }
+                        other => other.into(),
+                    };
+                    mov(cb, dst, SCRATCH0_OPND.into());
                 },
 
                 Insn::Breakpoint => int3(cb),
@@ -1212,6 +1225,41 @@ impl Assembler {
         mov(cb, R11, const_ptr_opnd(materialize_exit_trampoline.raw_ptr(cb)));
         mov(cb, mem_opnd(64, RSP, 0), R11);
         ret(cb);
+    }
+
+    /// Emit callee_undef_trampoline. On entry `SCRATCH1_OPND` (R10) holds `saved_stack_bytes`.
+    /// On resume returns `unwind_val` in `SCRATCH0_OPND` (R11) without clobbering any allocatable reg.
+    pub fn emit_callee_undef_trampoline(cb: &mut CodeBlock, exit_trampoline: CodePtr) {
+        let cfp_offset = unsafe { rb_zjit_runtime_offsets.ec_zjit_unwind_cfp };
+        let val_offset = unsafe { rb_zjit_runtime_offsets.ec_zjit_unwind_val };
+        let frames_offset = unsafe { rb_zjit_runtime_offsets.ec_zjit_unwind_frames };
+        let propagate = cb.new_label("propagate");
+        let resume = cb.new_label("resume");
+
+        cb.add_comment("callee_undef trampoline");
+        mov(cb, R11, mem_opnd(64, EC.into(), cfp_offset));
+        test(cb, R11, R11);
+        jz_label(cb, propagate);
+        cmp(cb, mem_opnd(32, EC.into(), frames_offset), imm_opnd(0));
+        jz_label(cb, resume);
+        sub(cb, mem_opnd(32, EC.into(), frames_offset), imm_opnd(1));
+
+        cb.write_label(propagate);
+        mov(cb, RAX, uimm_opnd(Qundef.as_u64()));
+        mov(cb, R11, const_ptr_opnd(exit_trampoline.raw_ptr(cb)));
+        mov(cb, mem_opnd(64, RSP, 0), R11);
+        ret(cb);
+
+        cb.write_label(resume);
+        mov(cb, CFP.into(), R11);
+        mov(cb, mem_opnd(64, EC.into(), cfp_offset), imm_opnd(0));
+        mov(cb, SP.into(), mem_opnd(64, CFP.into(), RUBY_OFFSET_CFP_SP));
+        sub(cb, SP.into(), SCRATCH1_OPND.into());
+        mov(cb, R11, mem_opnd(64, EC.into(), val_offset));
+        mov(cb, mem_opnd(64, EC.into(), val_offset), imm_opnd(Qundef.as_u64() as i64));
+        ret(cb);
+
+        cb.link_labels().unwrap();
     }
 
     /// Optimize and compile the stored instructions

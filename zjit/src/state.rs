@@ -1,6 +1,6 @@
 //! Runtime state of ZJIT.
 
-use crate::codegen::{gen_entry_trampoline, gen_exit_descriptor_trampoline, gen_exit_stack_overflow_trampoline, gen_exit_trampoline, gen_function_stub_hit_trampoline, gen_materialize_exit_trampoline, gen_materialize_exit_trampoline_with_counter, trace_compile_size};
+use crate::codegen::{gen_callee_undef_trampoline, gen_entry_trampoline, gen_exit_descriptor_trampoline, gen_exit_stack_overflow_trampoline, gen_exit_trampoline, gen_function_stub_hit_trampoline, gen_materialize_exit_trampoline, gen_materialize_exit_trampoline_with_counter, trace_compile_size};
 use crate::cruby::{self, rb_bug_panic_hook, rb_vm_insn_count, src_loc, EcPtr, Qnil, Qtrue, rb_profile_frames, rb_profile_frame_full_label, rb_profile_frame_absolute_path, rb_profile_frame_path, VALUE, VM_INSTRUCTION_SIZE, with_vm_lock, rust_str_to_id, rb_funcallv, rb_const_get, rb_cRubyVM};
 use crate::cruby_methods;
 use cruby::{ID, rb_callable_method_entry, get_def_method_serial, rb_gc_register_mark_object, rb_zjit_weak_references_new, ruby_str_to_rust_string_result};
@@ -133,6 +133,9 @@ pub struct ZJITState {
     /// Trampoline every side exit calls. See [`crate::exit_desc`].
     exit_descriptor_trampoline: CodePtr,
 
+    /// Shared trampoline for callee Qundef returns (side exit or fast throw resume).
+    callee_undef_trampoline: CodePtr,
+
     /// Trampoline to call function_stub_hit
     function_stub_hit_trampoline: CodePtr,
 
@@ -259,6 +262,7 @@ impl ZJITState {
             materialize_exit_trampoline: exit_trampoline,
             materialize_exit_trampoline_with_counter: exit_trampoline,
             exit_descriptor_trampoline: exit_trampoline,
+            callee_undef_trampoline: exit_trampoline,
             exit_descriptors: std::sync::RwLock::new(ExitDescriptorTable::default()),
         };
         unsafe { ZJIT_STATE = Enabled(zjit_state); }
@@ -274,6 +278,8 @@ impl ZJITState {
             ZJITState::get_instance().materialize_exit_trampoline = materialize_exit_trampoline;
             ZJITState::get_instance().exit_descriptor_trampoline =
                 gen_exit_descriptor_trampoline(cb, materialize_exit_trampoline).unwrap();
+            ZJITState::get_instance().callee_undef_trampoline =
+                gen_callee_undef_trampoline(cb, exit_trampoline).unwrap();
 
             // With --zjit-stats, use a different trampoline on function stub exits
             // to count exit_compilation_failure.
@@ -341,6 +347,11 @@ impl ZJITState {
     /// Return a code pointer to the trampoline every side exit calls
     pub fn get_exit_descriptor_trampoline() -> CodePtr {
         ZJITState::get_instance().exit_descriptor_trampoline
+    }
+
+    /// Return a code pointer to the shared trampoline for callee Qundef returns
+    pub fn get_callee_undef_trampoline() -> CodePtr {
+        ZJITState::get_instance().callee_undef_trampoline
     }
 
     pub fn get_jit_frames() -> &'static mut Vec<*mut JITFrame> {

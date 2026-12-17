@@ -1050,8 +1050,8 @@ impl Assembler {
                 },
                 Target::Label(l) => l,
                 Target::Block(ref edge) => asm.block_label(edge.target),
-                Target::SideExit(..) => {
-                    unreachable!("Target::SideExit should have been compiled by compile_exits")
+                Target::SideExit(..) | Target::CalleeUndef(..) => {
+                    unreachable!("Target::SideExit/CalleeUndef should have been compiled by compile_exits")
                 },
             };
             // Try to use a single B.cond instruction
@@ -1608,8 +1608,8 @@ impl Assembler {
                                 }
                             });
                         },
-                        Target::SideExit(..) => {
-                            unreachable!("Target::SideExit should have been compiled by compile_exits")
+                        Target::SideExit(..) | Target::CalleeUndef(..) => {
+                            unreachable!("Target::SideExit/CalleeUndef should have been compiled by compile_exits")
                         },
                     };
                 },
@@ -1691,6 +1691,30 @@ impl Assembler {
                         // Side-exit operands never live in EMIT_REG
                         emit_load_value(cb, Self::EMIT_OPND, target.raw_addr(cb) as u64);
                         blr(cb, Self::EMIT_OPND);
+                    }
+                },
+                Insn::CallCalleeUndef { trampoline, saved_stack_bytes, dest } => {
+                    emit_load_value(cb, SCRATCH1_OPND.into(), u64::try_from(*saved_stack_bytes).unwrap());
+                    let src_addr = cb.get_write_ptr().as_offset();
+                    let dst_addr = trampoline.as_offset();
+                    if b_offset_fits_bits((dst_addr - src_addr) / 4) {
+                        bl(cb, InstructionOffset::from_bytes(i32::try_from(dst_addr - src_addr).unwrap()));
+                    } else {
+                        emit_load_value(cb, Self::EMIT_OPND, trampoline.raw_addr(cb) as u64);
+                        blr(cb, Self::EMIT_OPND);
+                    }
+                    match *dest {
+                        Opnd::Reg(_) => mov(cb, (*dest).into(), SCRATCH0_OPND.into()),
+                        Opnd::Mem(Mem { base: stack @ MemBase::Stack { .. }, disp, .. }) => {
+                            let m = self.stack_state.stack_membase_to_mem(stack);
+                            let base_reg = match m.base {
+                                MemBase::Reg(reg_no) => reg_no,
+                                _ => unreachable!(),
+                            };
+                            load_effective_address(cb, Self::EMIT_OPND, base_reg, m.disp + disp);
+                            stur(cb, SCRATCH0_OPND.into(), A64Opnd::new_mem(64, Self::EMIT_OPND, 0));
+                        }
+                        other => unreachable!("unexpected CallCalleeUndef dest: {other:?}"),
                     }
                 },
                 Insn::Breakpoint => {
@@ -1776,6 +1800,65 @@ impl Assembler {
         add(cb, C_SP_REG, C_SP_REG, A64Opnd::new_uimm(SAVE_AREA_BYTES as u64));
         emit_load_value(cb, X30, materialize_exit_trampoline.raw_addr(cb) as u64);
         ret(cb, X30);
+    }
+
+    /// Emit callee_undef_trampoline. On entry `SCRATCH1_OPND` (X17) holds `saved_stack_bytes`.
+    /// On resume returns `unwind_val` in `SCRATCH0_OPND` (X15) without clobbering any allocatable reg.
+    pub fn emit_callee_undef_trampoline(cb: &mut CodeBlock, exit_trampoline: CodePtr) {
+        let cfp_offset = unsafe { rb_zjit_runtime_offsets.ec_zjit_unwind_cfp };
+        let val_offset = unsafe { rb_zjit_runtime_offsets.ec_zjit_unwind_val };
+        let frames_offset = unsafe { rb_zjit_runtime_offsets.ec_zjit_unwind_frames };
+        let addr_reg = Self::EMIT_OPND;
+        let x_ret: A64Opnd = SCRATCH0_OPND.into();
+        let w_tmp = A64Opnd::Reg(A64Reg { num_bits: 32, reg_no: X15_REG.reg_no });
+        let propagate = cb.new_label("propagate");
+        let resume = cb.new_label("resume");
+        let load_addr = |cb: &mut CodeBlock, disp: i32| {
+            let udisp = u64::try_from(disp).unwrap();
+            if ShiftedImmediate::try_from(udisp).is_ok() {
+                add(cb, addr_reg, EC.into(), A64Opnd::new_uimm(udisp));
+            } else {
+                emit_load_value(cb, addr_reg, udisp);
+                add_extended(cb, addr_reg, EC.into(), addr_reg);
+            }
+        };
+
+        cb.add_comment("callee_undef trampoline");
+        load_addr(cb, cfp_offset);
+        ldur(cb, x_ret, A64Opnd::new_mem(64, addr_reg, 0));
+        cb.label_ref(propagate, 4, move |cb, src, dst| {
+            let off = (dst - src) / 4 + 1;
+            cbz(cb, x_ret, InstructionOffset::from_insns(i32::try_from(off).unwrap()));
+            Ok(())
+        });
+        load_addr(cb, frames_offset);
+        ldur(cb, w_tmp, A64Opnd::new_mem(32, addr_reg, 0));
+        cb.label_ref(resume, 4, move |cb, src, dst| {
+            let off = (dst - src) / 4 + 1;
+            cbz(cb, w_tmp, InstructionOffset::from_insns(i32::try_from(off).unwrap()));
+            Ok(())
+        });
+        sub(cb, w_tmp, w_tmp, A64Opnd::new_uimm(1));
+        stur(cb, w_tmp, A64Opnd::new_mem(32, addr_reg, 0));
+
+        cb.write_label(propagate);
+        emit_load_value(cb, X0, Qundef.as_u64());
+        emit_load_value(cb, X30, exit_trampoline.raw_addr(cb) as u64);
+        ret(cb, X30);
+
+        cb.write_label(resume);
+        load_addr(cb, cfp_offset);
+        ldur(cb, CFP.into(), A64Opnd::new_mem(64, addr_reg, 0));
+        stur(cb, A64Opnd::Reg(XZR_REG), A64Opnd::new_mem(64, addr_reg, 0));
+        ldur(cb, SP.into(), A64Opnd::new_mem(64, CFP.into(), RUBY_OFFSET_CFP_SP));
+        sub(cb, SP.into(), SP.into(), SCRATCH1_OPND.into());
+        load_addr(cb, val_offset);
+        ldur(cb, x_ret, A64Opnd::new_mem(64, addr_reg, 0));
+        emit_load_value(cb, SCRATCH1_OPND.into(), Qundef.as_u64());
+        stur(cb, SCRATCH1_OPND.into(), A64Opnd::new_mem(64, addr_reg, 0));
+        ret(cb, X30);
+
+        cb.link_labels().unwrap();
     }
 
     /// Optimize and compile the stored instructions
