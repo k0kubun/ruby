@@ -8519,10 +8519,14 @@ mod hir_opt_tests {
           v49:BasicObject = LoadField v18, :VM_ENV_DATA_INDEX_SPECVAL@0x1003
           Jump bb6(v49, v10)
         bb6(v16:BasicObject, v17:BasicObject):
-          v52:BasicObject = Send v14, &block, :then, v16 # SendFallbackReason: Send: block argument is not nil
+          v60:BasicObject = GuardBlockParamProxyOrNil v16 recompile
+          PatchPoint MethodRedefined(Integer@0x1010, then@0x1018, cme:0x1020)
+          PushInlineFrame :then, v14 (0x1048), num_args=0, block=&proxy_or_nil(v60@0)
+          v86:BasicObject = InvokeBlock v14 # SendFallbackReason: InvokeBlock: not yet specialized
+          PopInlineFrame
           PatchPoint NoEPEscape(test)
           CheckInterrupts
-          Return v52
+          Return v86
         ");
     }
 
@@ -13697,10 +13701,47 @@ mod hir_opt_tests {
           v49:BasicObject = LoadField v18, :VM_ENV_DATA_INDEX_SPECVAL@0x1003
           Jump bb6(v49, v10)
         bb6(v16:BasicObject, v17:BasicObject):
-          v52:BasicObject = Send v14, &block, :map, v16 # SendFallbackReason: Send: block argument is not nil
+          v60:ObjectSubclass[BlockParamProxy] = GuardBitEquals v16, Value(VALUE(0x1008)) recompile
+          PatchPoint NoSingletonClass(Array@0x1010)
+          PatchPoint MethodRedefined(Array@0x1010, map@0x1018, cme:0x1020)
+          v191:NilClass = Const Value(nil)
+          v192:NilClass = Const Value(nil)
+          v193:NilClass = Const Value(nil)
+          PushInlineFrame :map, v14 (0x1048), num_args=0, block=&proxy@0
+          v106:Fixnum[0] = Const Value(0)
+          v110:CPtr = LoadSP
+          StoreField v110, :i@0x1068, v106
+          StoreField v110, :result@0x1069, v192
+          StoreField v110, :value@0x1000, v193
+          v115:BasicObject = InvokeBuiltin ary_sized_alloc, v14
+          PatchPoint NoEPEscape(map)
+          Jump bb20(v106, v193)
+        bb20(v132:Fixnum, v134:BasicObject):
+          v138:CInt64 = ArrayLength v14
+          v139:Fixnum = BoxFixnum v138
+          v140:BoolExact = FixnumGe v132, v139
+          PatchPoint NoEPEscape(map)
+          CondBranchTest v140, bb24(), bb19()
+        bb24():
+          PopInlineFrame
           PatchPoint NoEPEscape(test)
           CheckInterrupts
-          Return v52
+          Return v115
+        bb19():
+          v163:CInt64 = UnboxFixnum v132
+          v164:BasicObject = ArrayAref v14, v163
+          PatchPoint NoEPEscape(map)
+          v168:BasicObject = InvokeBlock v164 # SendFallbackReason: InvokeBlock: not yet specialized
+          PatchPoint NoEPEscape(map)
+          v174:CPtr = LoadSP
+          StoreField v174, :i@0x1068, v132
+          StoreField v174, :result@0x1069, v115
+          StoreField v174, :value@0x1000, v168
+          v179:BasicObject = InvokeBuiltin rb_jit_ary_push, v14, v115, v168
+          PatchPoint NoEPEscape(map)
+          v185:Fixnum[1] = Const Value(1)
+          v186:Fixnum = FixnumAdd v132, v185
+          Jump bb20(v186, v168)
         ");
     }
 
@@ -20664,10 +20705,47 @@ mod hir_opt_tests {
           v49:BasicObject = LoadField v18, :VM_ENV_DATA_INDEX_SPECVAL@0x1003
           Jump bb6(v49, v10)
         bb6(v16:BasicObject, v17:BasicObject):
-          v52:BasicObject = Send v14, &block, :map, v16 # SendFallbackReason: Send: block argument is not nil
+          v60:ObjectSubclass[BlockParamProxy] = GuardBitEquals v16, Value(VALUE(0x1008)) recompile
+          PatchPoint NoSingletonClass(Array@0x1010)
+          PatchPoint MethodRedefined(Array@0x1010, map@0x1018, cme:0x1020)
+          v191:NilClass = Const Value(nil)
+          v192:NilClass = Const Value(nil)
+          v193:NilClass = Const Value(nil)
+          PushInlineFrame :map, v14 (0x1048), num_args=0, block=&proxy@0
+          v106:Fixnum[0] = Const Value(0)
+          v110:CPtr = LoadSP
+          StoreField v110, :i@0x1068, v106
+          StoreField v110, :result@0x1069, v192
+          StoreField v110, :value@0x1000, v193
+          v115:BasicObject = InvokeBuiltin ary_sized_alloc, v14
+          PatchPoint NoEPEscape(map)
+          Jump bb20(v106, v193)
+        bb20(v132:Fixnum, v134:BasicObject):
+          v138:CInt64 = ArrayLength v14
+          v139:Fixnum = BoxFixnum v138
+          v140:BoolExact = FixnumGe v132, v139
+          PatchPoint NoEPEscape(map)
+          CondBranchTest v140, bb24(), bb19()
+        bb24():
+          PopInlineFrame
           PatchPoint NoEPEscape(test)
           CheckInterrupts
-          Return v52
+          Return v115
+        bb19():
+          v163:CInt64 = UnboxFixnum v132
+          v164:BasicObject = ArrayAref v14, v163
+          PatchPoint NoEPEscape(map)
+          v168:BasicObject = InvokeBlock v164 # SendFallbackReason: InvokeBlock: not yet specialized
+          PatchPoint NoEPEscape(map)
+          v174:CPtr = LoadSP
+          StoreField v174, :i@0x1068, v132
+          StoreField v174, :result@0x1069, v115
+          StoreField v174, :value@0x1000, v168
+          v179:BasicObject = InvokeBuiltin rb_jit_ary_push, v14, v115, v168
+          PatchPoint NoEPEscape(map)
+          v185:Fixnum[1] = Const Value(1)
+          v186:Fixnum = FixnumAdd v132, v185
+          Jump bb20(v186, v168)
         ");
     }
 
@@ -29151,8 +29229,8 @@ mod hir_opt_tests {
 
         assert!(counters.inline_method_count > inline_count_before,
             "Expected callee to be inlined despite forwarding its block.\nHIR:\n{result}");
-        assert_eq!(result.matches("PushInlineFrame").count(), 1,
-            "Expected only `callee` to be inlined, not `inner`:\n{result}");
+        assert_eq!(result.matches("PushInlineFrame").count(), 2,
+            "Expected both `callee` and `inner` to be inlined:\n{result}");
 
         assert_snapshot!(result, @"
         fn test@<compiled>:9:
@@ -29215,12 +29293,17 @@ mod hir_opt_tests {
           v69:BasicObject = LoadField v38, :VM_ENV_DATA_INDEX_SPECVAL@0x1082
           Jump bb8(v69, v78)
         bb8(v36:BasicObject, v37:BasicObject):
-          v72:BasicObject = Send v25, &block, :inner, v10, v36 # SendFallbackReason: Send: block argument is not nil
+          v83:ObjectSubclass[BlockParamProxy] = GuardBitEquals v36, Value(VALUE(0x1088)) recompile
+          PatchPoint MethodRedefined(#<Class:#<Object>>@0x1008, inner@0x1090, cme:0x1098)
+          PushInlineFrame :inner, v25 (0x10c0), num_args=1, block=&proxy@0
+          v95:BasicObject = InvokeBlock v10 # SendFallbackReason: InvokeBlock: not yet specialized
+          PatchPoint NoEPEscape(inner)
+          PopInlineFrame
           PatchPoint NoEPEscape(callee)
           PopInlineFrame
           PatchPoint NoEPEscape(test)
           CheckInterrupts
-          Return v72
+          Return v95
         ");
     }
 

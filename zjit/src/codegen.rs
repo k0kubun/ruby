@@ -756,7 +756,7 @@ fn gen_insn(cb: &mut CodeBlock, jit: &mut JITState, asm: &mut Assembler, functio
         &Insn::Send { cd, block: None, state, reason, .. } => gen_send_without_block(jit, asm, function, cd, &function.frame_state(state), reason),
         &Insn::Send { cd, block: Some(BlockHandler::BlockIseq(blockiseq)), state, reason, .. } => gen_send(jit, asm, function, cd, blockiseq, &function.frame_state(state), reason),
         &Insn::Send { cd, block: Some(BlockHandler::BlockArg), state, reason, .. } => gen_send(jit, asm, function, cd, std::ptr::null(), &function.frame_state(state), reason),
-        &Insn::Send { block: Some(BlockHandler::BlockArgProc(_)), .. } => unreachable!("BlockArgProc only appears in SendDirect"),
+        &Insn::Send { block: Some(BlockHandler::BlockArgProc(_) | BlockHandler::BlockArgProxy { .. } | BlockHandler::BlockArgProxyOrNil { .. }), .. } => unreachable!("BlockArgProc/Proxy only appears in SendDirect"),
         &Insn::SendForward { cd, blockiseq, state, reason, .. } => gen_send_forward(jit, asm, function, cd, blockiseq, &function.frame_state(state), reason),
         Insn::SendDirect(insn) => {
             let SendDirectData { cd, cme, iseq, recv, args, jit_entry_idx, block, state, exit_state, .. } = &**insn;
@@ -833,6 +833,7 @@ fn gen_insn(cb: &mut CodeBlock, jit: &mut JITState, asm: &mut Assembler, functio
             gen_guard_type(jit, asm, function, opnd!(val), val_type, guard_type, recompile, &function.frame_state(state))
         }
         &Insn::GuardBitEquals { val, expected, ref reason, state, recompile } => gen_guard_bit_equals(jit, asm, function, opnd!(val), expected, **reason, recompile, &function.frame_state(state)),
+        &Insn::GuardBlockParamProxyOrNil { val, state, recompile } => gen_guard_block_param_proxy_or_nil(jit, asm, function, opnd!(val), recompile, &function.frame_state(state)),
         &Insn::GuardAnyBitSet { val, mask, ref reason, state, recompile, .. } => gen_guard_any_bit_set(jit, asm, function, opnd!(val), mask, **reason, recompile, &function.frame_state(state)),
         &Insn::GuardNoBitsSet { val, mask, ref reason, state, .. } => gen_guard_no_bits_set(jit, asm, function, opnd!(val), mask, **reason, &function.frame_state(state)),
         &Insn::GuardNotNull { val, ref reason, state } => gen_guard_not_null(jit, asm, function, opnd!(val), **reason, &function.frame_state(state)),
@@ -1244,6 +1245,8 @@ fn lower_block_handler(jit: &JITState, bh: BlockHandler) -> lir::BlockHandler {
     match bh {
         BlockHandler::BlockIseq(blockiseq) => lir::BlockHandler::Iseq(blockiseq),
         BlockHandler::BlockArgProc(proc_id) => lir::BlockHandler::Proc(jit.get_opnd(proc_id)),
+        BlockHandler::BlockArgProxy { lep_level } => lir::BlockHandler::Proxy { lep_level },
+        BlockHandler::BlockArgProxyOrNil { val, lep_level } => lir::BlockHandler::ProxyOrNil { val: jit.get_opnd(val), lep_level },
         BlockHandler::BlockArg => unreachable!("BlockArg in a direct iseq call"),
     }
 }
@@ -1252,6 +1255,17 @@ fn gen_block_handler_opnd(asm: &mut Assembler, bh: lir::BlockHandler) -> Opnd {
     match bh {
         lir::BlockHandler::Iseq(blockiseq) => gen_block_handler_specval(asm, blockiseq),
         lir::BlockHandler::Proc(proc) => proc,
+        lir::BlockHandler::Proxy { lep_level } => {
+            let lep = gen_get_ep(asm, lep_level);
+            asm.load(Opnd::mem(VALUE_BITS, lep, (VM_ENV_DATA_INDEX_SPECVAL as i32) * SIZEOF_VALUE_I32))
+        }
+        lir::BlockHandler::ProxyOrNil { val, lep_level } => {
+            let lep = gen_get_ep(asm, lep_level);
+            let specval = asm.load(Opnd::mem(VALUE_BITS, lep, (VM_ENV_DATA_INDEX_SPECVAL as i32) * SIZEOF_VALUE_I32));
+            let val = asm.load_mem(val);
+            asm.cmp(val, Qnil.into());
+            asm.csel_e(Opnd::UImm(VM_BLOCK_HANDLER_NONE as u64), specval)
+        }
     }
 }
 
@@ -3462,6 +3476,30 @@ fn gen_guard_type(jit: &mut JITState, asm: &mut Assembler, function: &Function, 
     } else {
         unimplemented!("unsupported type: {guard_type}");
     }
+    val
+}
+
+fn gen_guard_block_param_proxy_or_nil(
+    jit: &mut JITState,
+    asm: &mut Assembler,
+    function: &Function,
+    val: lir::Opnd,
+    recompile: Option<Recompile>,
+    state: &FrameState,
+) -> lir::Opnd {
+    let val = asm.load_mem(val);
+    let hir_block_id = asm.current_block().hir_block_id;
+    let rpo_idx = asm.current_block().rpo_index;
+    let done_block = asm.new_block(hir_block_id, false, rpo_idx);
+    let done_edge = Target::Block(Box::new(lir::BranchEdge { target: done_block, args: vec![] }));
+    asm.cmp(val, Opnd::Value(unsafe { rb_block_param_proxy }));
+    asm.je(jit, done_edge.clone());
+    asm.cmp(val, Qnil.into());
+    asm.jne(jit, side_exit_with_recompile(jit, function, state, SideExitReason::BlockArgNotNil, recompile));
+    asm.jmp(done_edge);
+    asm.set_current_block(done_block);
+    let label = jit.get_label(asm, done_block, hir_block_id);
+    asm.write_label(label);
     val
 }
 

@@ -623,6 +623,8 @@ impl From<VALUE> for Opnd {
 pub enum BlockHandler {
     Iseq(IseqPtr),
     Proc(Opnd),
+    Proxy { lep_level: u32 },
+    ProxyOrNil { val: Opnd, lep_level: u32 },
 }
 
 /// Context for a side exit. If `SideExit` matches, it reuses the same code.
