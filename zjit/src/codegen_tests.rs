@@ -12506,6 +12506,34 @@ fn test_regression_stub_frame_block_code_cleared_for_gc() {
 }
 
 #[test]
+fn test_loop_iseq_invalidates_on_first_exit() {
+    set_call_threshold(2);
+    set_num_exits_until_invalidate(30);
+    eval("
+        def loop_exit(arr)
+          s = 0
+          i = 0
+          while i < arr.length
+            s += arr[i]
+            i += 1
+          end
+          s
+        end
+        loop_exit([1, 2])
+        loop_exit([1, 2])
+    ");
+
+    let iseq = get_method_iseq("self", "loop_exit");
+    let payload = get_or_create_iseq_payload(iseq);
+    assert_eq!(1, payload.versions.len());
+    assert!(!unsafe { payload.versions.last().unwrap().as_ref() }.is_invalidated());
+
+    eval("loop_exit([1.5, 2.5])");
+    let payload = get_or_create_iseq_payload(iseq);
+    assert!(unsafe { payload.versions.last().unwrap().as_ref() }.is_invalidated());
+}
+
+#[test]
 fn test_mixed_flonum_fixnum_ops() {
     assert_snapshot!(inspect(r#"
         def add(a, b) = a + b

@@ -247,6 +247,7 @@ fn main() {
         .allowlist_function("rb_zjit_num_add")
         .allowlist_function("rb_zjit_num_sub")
         .allowlist_function("rb_zjit_num_mul")
+        .allowlist_function("rb_zjit_set_entry_calls_for_reprofile")
         .allowlist_function("rb_flo_to_i")
         .allowlist_type("ruby_rstring_private_flags")
         .allowlist_function("rb_ec_str_resurrect")

@@ -2519,6 +2519,7 @@ unsafe extern "C" {
     pub fn rb_zjit_num_add(x: VALUE, y: VALUE) -> VALUE;
     pub fn rb_zjit_num_sub(x: VALUE, y: VALUE) -> VALUE;
     pub fn rb_zjit_num_mul(x: VALUE, y: VALUE) -> VALUE;
+    pub fn rb_zjit_set_entry_calls_for_reprofile(iseq: *const rb_iseq_t);
     pub fn rb_nil_to_s(obj: VALUE) -> VALUE;
     pub fn rb_true_to_s(obj: VALUE) -> VALUE;
     pub fn rb_false_to_s(obj: VALUE) -> VALUE;

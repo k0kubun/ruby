@@ -653,6 +653,16 @@ rb_zjit_num_mul(VALUE x, VALUE y)
     return rb_int_mul(x, y);
 }
 
+void
+rb_zjit_set_entry_calls_for_reprofile(const rb_iseq_t *iseq)
+{
+    struct rb_iseq_jit_data *jit_data = rb_iseq_jit_data(iseq);
+    if (jit_data && rb_zjit_call_threshold > 1) {
+        jit_data->entry_calls = rb_zjit_call_threshold - 1;
+        rb_zjit_profile_enable(iseq);
+    }
+}
+
 VALUE rb_nil_to_s(VALUE obj);
 VALUE rb_true_to_s(VALUE obj);
 VALUE rb_false_to_s(VALUE obj);

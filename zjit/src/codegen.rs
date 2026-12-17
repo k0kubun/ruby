@@ -4100,23 +4100,39 @@ c_callable! {
                 return;
             }
 
-            // Wait for the configured number of recompile exits before invalidation.
-            payload.num_exits_until_invalidate = payload.num_exits_until_invalidate.saturating_sub(1);
-            if payload.num_exits_until_invalidate > 0 {
-                return;
+            // Invalidate loop-containing ISEQs on the first exit since one exit runs the whole loop in the interpreter.
+            if !iseq_has_loop(compiled_iseq) {
+                payload.num_exits_until_invalidate = payload.num_exits_until_invalidate.saturating_sub(1);
+                if payload.num_exits_until_invalidate > 0 {
+                    return;
+                }
             }
         }
 
         with_vm_lock(src_loc!(), || {
             let compiled_iseq: IseqPtr = compiled_iseq_raw.as_iseq();
+            let has_loop = iseq_has_loop(compiled_iseq);
             let payload = get_or_create_iseq_payload(compiled_iseq);
             if let Some(version) = payload.versions.last_mut() {
                 let cb = ZJITState::get_code_block();
                 invalidate_iseq_version(cb, compiled_iseq, version);
+                if has_loop {
+                    unsafe { rb_zjit_set_entry_calls_for_reprofile(compiled_iseq) };
+                }
                 cb.mark_all_executable();
             }
         });
     }
+}
+
+fn iseq_has_loop(iseq: IseqPtr) -> bool {
+    iseq_any_insn(iseq, |pc, opcode| {
+        (opcode == YARVINSN_jump
+            || opcode == YARVINSN_branchif
+            || opcode == YARVINSN_branchunless
+            || opcode == YARVINSN_branchnil)
+            && unsafe { *pc.add(1) }.as_isize() < 0
+    })
 }
 
 c_callable! {
