@@ -1156,6 +1156,7 @@ impl Assembler {
                 Insn::Comment(text) => {
                     cb.add_comment(text);
                 },
+                Insn::StartOutlined => {},
                 Insn::Label(target) => {
                     cb.write_label(target.unwrap_label());
                 },

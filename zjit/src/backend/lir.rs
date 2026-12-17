@@ -796,6 +796,9 @@ pub enum Insn {
     /// It won't have any impact on that actual compiled code.
     Comment(String),
 
+    /// Switch code emission to the outlined cold-code region.
+    StartOutlined,
+
     /// Compare two operands
     Cmp { left: Opnd, right: Opnd },
 
@@ -1054,6 +1057,7 @@ macro_rules! for_each_operand_impl {
             Insn::BoundaryPad |
             Insn::Breakpoint | Insn::Abort |
             Insn::Comment(_) |
+            Insn::StartOutlined |
             Insn::CPop { .. } |
             Insn::PatchPointPad(_) |
             Insn::PosMarker(_) |
@@ -1201,6 +1205,7 @@ impl Insn {
             Insn::Abort => "Abort",
             Insn::ByteSwap { .. } => "ByteSwap",
             Insn::Comment(_) => "Comment",
+            Insn::StartOutlined => "StartOutlined",
             Insn::Cmp { .. } => "Cmp",
             Insn::CPop { .. } => "CPop",
             Insn::CPopInto(_) => "CPopInto",
@@ -3126,6 +3131,10 @@ impl Assembler
 
         // Map from SideExit to compiled Label. This table is used to deduplicate side exit code.
         let mut compiled_exits: HashMap<SideExit, Label> = HashMap::with_capacity(targets.len());
+
+        if !targets.is_empty() && cfg!(target_arch = "x86_64") {
+            self.push_insn(Insn::StartOutlined);
+        }
 
         // Start a new perf range for side exits.
         let symbol_range = perf::symbol_range_start(self, "side exit");

@@ -779,6 +779,7 @@ impl Assembler {
 
         // The write_pos and the side exit of the last Insn::PatchPoint, if any
         let mut last_patch_point: Option<PatchPointSite> = None;
+        let mut saved_inline_pos: Option<usize> = None;
 
         // For each instruction
         let mut insn_idx: usize = 0;
@@ -789,6 +790,10 @@ impl Assembler {
             match insn {
                 Insn::Comment(text) => {
                     cb.add_comment(text);
+                },
+
+                Insn::StartOutlined => {
+                    saved_inline_pos = cb.switch_to_outlined();
                 },
 
                 // Write the label at the current position
@@ -1157,6 +1162,9 @@ impl Assembler {
 
         // Error if we couldn't write out everything
         if cb.has_dropped_bytes() {
+            if let Some(pos) = saved_inline_pos {
+                cb.restore_inline(pos);
+            }
             Err(CompileError::OutOfMemory)
         } else {
             // No bytes dropped, so the pos markers point to valid code
@@ -1166,6 +1174,9 @@ impl Assembler {
                 } else {
                     panic!("non-PosMarker in pos_markers insn_idx={insn_idx} {self:?}");
                 }
+            }
+            if let Some(pos) = saved_inline_pos {
+                cb.restore_inline(pos);
             }
 
             Ok(gc_offsets)

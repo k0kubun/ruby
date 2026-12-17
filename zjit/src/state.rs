@@ -197,7 +197,10 @@ impl ZJITState {
             use std::rc::Rc;
             use std::cell::RefCell;
 
-            let mem_block = VirtualMem::alloc(get_option!(exec_mem_bytes));
+            let mut mem_block = VirtualMem::alloc(get_option!(exec_mem_bytes));
+            if cfg!(target_arch = "x86_64") {
+                mem_block.enable_outlined();
+            }
             let mem_block = Rc::new(RefCell::new(mem_block));
 
             CodeBlock::new(mem_block.clone(), get_option_ref!(dump_disasm).is_some())

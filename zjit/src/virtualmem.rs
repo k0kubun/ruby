@@ -32,6 +32,12 @@ pub struct VirtualMemory<A: Allocator> {
     /// [Self::region_start].
     mapped_region_bytes: usize,
 
+    /// Offset where the outlined cold-code region begins (`region_size_bytes` when disabled).
+    outlined_start: usize,
+
+    /// Number of bytes mapped in the outlined region starting at `outlined_start`.
+    outlined_mapped_bytes: usize,
+
     /// Keep track of the address of the last written to page.
     /// Used for changing protection to implement W^X.
     current_write_page: Option<usize>,
@@ -148,6 +154,8 @@ impl<A: Allocator> VirtualMemory<A> {
             region_size_bytes,
             page_size_bytes,
             mapped_region_bytes: 0,
+            outlined_start: region_size_bytes,
+            outlined_mapped_bytes: 0,
             current_write_page: None,
             allocator,
         }
@@ -167,9 +175,20 @@ impl<A: Allocator> VirtualMemory<A> {
         self.start_ptr().add_bytes(self.region_size_bytes)
     }
 
+    /// Split the virtual region into an inline half and an outlined cold-code half.
+    pub fn enable_outlined(&mut self) {
+        if self.region_size_bytes >= self.page_size_bytes * 4 && self.mapped_region_bytes == 0 {
+            self.outlined_start = ((self.region_size_bytes / 2) / self.page_size_bytes) * self.page_size_bytes;
+        }
+    }
+
+    pub fn outlined_start(&self) -> usize {
+        self.outlined_start
+    }
+
     /// Size of the region in bytes that we have allocated physical memory for.
     pub fn mapped_region_size(&self) -> usize {
-        self.mapped_region_bytes
+        self.mapped_region_bytes + self.outlined_mapped_bytes
     }
 
     /// Size of the region in bytes where writes could be attempted.
@@ -194,14 +213,21 @@ impl<A: Allocator> VirtualMemory<A> {
         } else {
             // Switching to a different and potentially new page
             let start = self.region_start.as_ptr();
-            let mapped_region_end = start.wrapping_add(self.mapped_region_bytes);
-            let whole_region_end = start.wrapping_add(self.region_size_bytes);
+            let offset = usize::try_from(write_ptr.as_offset()).unwrap();
+            let (half_start_offset, half_limit_offset, mapped_bytes) = if offset < self.outlined_start {
+                (0, self.outlined_start, &mut self.mapped_region_bytes)
+            } else {
+                (self.outlined_start, self.region_size_bytes, &mut self.outlined_mapped_bytes)
+            };
+            let half_start = start.wrapping_add(half_start_offset);
+            let mapped_region_end = half_start.wrapping_add(*mapped_bytes);
+            let half_end = start.wrapping_add(half_limit_offset);
             let alloc = &mut self.allocator;
-            let required_region_bytes = page_addr + page_size - start as usize;
+            let required_region_bytes = page_addr + page_size - half_start as usize;
 
-            assert!((start..=whole_region_end).contains(&mapped_region_end));
+            assert!((half_start..=half_end).contains(&mapped_region_end));
 
-            if (start..mapped_region_end).contains(&raw) {
+            if (half_start..mapped_region_end).contains(&raw) {
                 // Writing to a previously written to page.
                 // Need to make page writable, but no need to fill.
                 let page_size: u32 = page_size.try_into().unwrap();
@@ -210,7 +236,7 @@ impl<A: Allocator> VirtualMemory<A> {
                 }
 
                 self.current_write_page = Some(page_addr);
-            } else if (start..whole_region_end).contains(&raw) && required_region_bytes < self.region_size_bytes {
+            } else if (half_start..half_end).contains(&raw) && required_region_bytes < (half_limit_offset - half_start_offset) {
                 // Writing to a brand new page
                 let mapped_region_end_addr = mapped_region_end as usize;
                 let alloc_size = page_addr - mapped_region_end_addr + page_size;
@@ -240,7 +266,7 @@ impl<A: Allocator> VirtualMemory<A> {
                         unreachable!("unknown arch");
                     }
                 }
-                self.mapped_region_bytes += alloc_size;
+                *mapped_bytes += alloc_size;
 
                 self.current_write_page = Some(page_addr);
             } else {
@@ -268,6 +294,13 @@ impl<A: Allocator> VirtualMemory<A> {
                 panic!("Cannot make JIT memory region writable");
             }
         }
+        let outlined_mapped_bytes: u32 = self.outlined_mapped_bytes.try_into().unwrap();
+        if outlined_mapped_bytes > 0 {
+            let outlined_ptr = region_start.as_ptr().wrapping_add(self.outlined_start);
+            if !self.allocator.mark_writable(outlined_ptr, outlined_mapped_bytes) {
+                panic!("Cannot make outlined JIT memory region writable");
+            }
+        }
     }
 
     /// Make all the code in the region executable. Call this at the end of a write session.
@@ -280,6 +313,11 @@ impl<A: Allocator> VirtualMemory<A> {
 
         // Make mapped region executable
         self.allocator.mark_executable(region_start.as_ptr(), mapped_region_bytes);
+        let outlined_mapped_bytes: u32 = self.outlined_mapped_bytes.try_into().unwrap();
+        if outlined_mapped_bytes > 0 {
+            let outlined_ptr = region_start.as_ptr().wrapping_add(self.outlined_start);
+            self.allocator.mark_executable(outlined_ptr, outlined_mapped_bytes);
+        }
     }
 
     /// Free a range of bytes. start_ptr must be memory page-aligned.

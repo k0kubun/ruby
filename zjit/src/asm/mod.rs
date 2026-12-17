@@ -74,6 +74,12 @@ pub struct CodeBlock {
     // Current writing position
     write_pos: usize,
 
+    // Writing position for outlined cold code
+    outlined_write_pos: usize,
+
+    // Whether write_pos currently points into the outlined region
+    writing_outlined: bool,
+
     // Table of registered label addresses
     label_addrs: Vec<usize>,
 
@@ -99,10 +105,13 @@ impl CodeBlock {
     /// Make a new CodeBlock
     pub fn new(mem_block: Rc<RefCell<VirtualMem>>, keep_comments: bool) -> Self {
         let mem_size = mem_block.borrow().virtual_region_size();
+        let outlined_write_pos = mem_block.borrow().outlined_start();
         Self {
             mem_block,
             mem_size,
             write_pos: 0,
+            outlined_write_pos,
+            writing_outlined: false,
             label_addrs: Vec::new(),
             label_names: Vec::new(),
             label_refs: Vec::new(),
@@ -110,6 +119,26 @@ impl CodeBlock {
             asm_comments: BTreeMap::new(),
             dropped_bytes: false,
         }
+    }
+
+    /// Switch writes to the outlined cold-code region, returning the saved inline write position.
+    pub fn switch_to_outlined(&mut self) -> Option<usize> {
+        let outlined_start = self.mem_block.borrow().outlined_start();
+        if outlined_start >= self.mem_size || self.writing_outlined {
+            return None;
+        }
+        let saved = self.write_pos;
+        self.write_pos = self.outlined_write_pos;
+        self.writing_outlined = true;
+        Some(saved)
+    }
+
+    /// Restore writes back to the inline hot-code region.
+    pub fn restore_inline(&mut self, saved_inline_pos: usize) {
+        assert!(self.writing_outlined);
+        self.outlined_write_pos = self.write_pos;
+        self.write_pos = saved_inline_pos;
+        self.writing_outlined = false;
     }
 
     /// Size of the region in bytes that we have allocated physical memory for.
