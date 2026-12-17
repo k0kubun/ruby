@@ -58,6 +58,8 @@ enum jit_bindgen_constants {
 
     // Field offsets for rb_execution_context_t
     RUBY_OFFSET_EC_CFP = offsetof(rb_execution_context_t, cfp),
+    RUBY_OFFSET_EC_ZJIT_THROW_VAL = offsetof(rb_execution_context_t, zjit_throw_val),
+    RUBY_OFFSET_EC_ZJIT_THROWING = offsetof(rb_execution_context_t, zjit_throwing),
     RUBY_OFFSET_EC_INTERRUPT_FLAG = offsetof(rb_execution_context_t, interrupt_flag),
     RUBY_OFFSET_EC_INTERRUPT_MASK = offsetof(rb_execution_context_t, interrupt_mask),
     RUBY_OFFSET_EC_THREAD_PTR = offsetof(rb_execution_context_t, thread_ptr),

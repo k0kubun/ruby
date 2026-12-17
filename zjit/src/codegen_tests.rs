@@ -9498,6 +9498,46 @@ fn test_profiled_singleton_class_does_not_retain_young_object() {
 }
 
 #[test]
+fn test_fast_native_throw_return_and_break() {
+    assert_snapshot!(inspect("
+        def deep_yield(x)
+          [x].each { |v| yield v }
+        end
+        def mid_return(x)
+          deep_yield(x) { |v| return v * 10 if v > 0 }
+          0
+        end
+        def mid_break(x)
+          deep_yield(x) { |v| break v + 5 if v > 0 }
+        end
+        def with_ensure(log, x)
+          begin
+            deep_yield(x) { |v| return v if v > 0 }
+          ensure
+            log << :ensured
+          end
+        end
+        def caller_method(log)
+          a = mid_return(3)
+          b = mid_return(0)
+          c = mid_break(4)
+          d = with_ensure(log, 7)
+          e = begin
+            raise 'boom'
+          rescue => ex
+            r = mid_return(2)
+            [r, ex.message, $!.message]
+          end
+          [a, b, c, d, e, log.size]
+        end
+        log = []
+        res = nil
+        4.times { res = caller_method(log) }
+        res
+    "), @"[30, 0, 9, 7, [20, \"boom\", \"boom\"], 4]");
+}
+
+#[test]
 fn test_profiled_block_param_proxy_in_ractor() {
     // rb_block_param_proxy is unshareable and belongs to the main Ractor, so
     // rb_class_attached_object() on its singleton class raises in other Ractors.

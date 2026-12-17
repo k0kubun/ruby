@@ -1480,6 +1480,8 @@ struct rb_execution_context_struct {
 
     /* temporary places */
     VALUE errinfo;
+    VALUE zjit_throw_val;
+    uint64_t zjit_throwing;
     VALUE passed_block_handler; /* for rb_iterate */
 
     uint8_t raised_flag; /* only 3 bits needed */

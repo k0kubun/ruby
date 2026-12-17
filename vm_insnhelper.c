@@ -1945,9 +1945,79 @@ rb_vm_throw(const rb_execution_context_t *ec, rb_control_frame_t *reg_cfp, rb_nu
     return vm_throw(ec, reg_cfp, throw_state, throwobj);
 }
 
-NORETURN(VALUE rb_zjit_throw(rb_execution_context_t *ec, rb_control_frame_t *reg_cfp, rb_num_t throw_state, VALUE throwobj));
+static bool
+zjit_try_fast_throw(rb_execution_context_t *ec, rb_control_frame_t *reg_cfp,
+                    rb_num_t throw_state, VALUE err, enum ruby_tag_type state)
+{
+#if USE_ZJIT
+    if ((throw_state & VM_THROW_NO_ESCAPE_FLAG) != 0 || (throw_state & VM_THROW_STATE_MASK) == 0) {
+        return false;
+    }
+    if (state != TAG_RETURN && state != TAG_BREAK) {
+        return false;
+    }
+    if (ruby_vm_event_flags != 0 || ec->trace_arg != NULL) {
+        return false;
+    }
 
-// Fallback for ZJIT. Make a longjmp and unwind to the most recent vm_exec().
+    const struct vm_throw_data *throw_data = (const struct vm_throw_data *)err;
+    const rb_control_frame_t *escape_cfp = THROW_DATA_CATCH_FRAME(throw_data);
+    if (escape_cfp == NULL) {
+        return false;
+    }
+    rb_control_frame_t *target_cfp = (rb_control_frame_t *)((state == TAG_RETURN)
+        ? RUBY_VM_PREVIOUS_CONTROL_FRAME(escape_cfp)
+        : escape_cfp);
+    if (target_cfp > ec->tag->cfp || target_cfp <= reg_cfp) {
+        return false;
+    }
+    if (!CFP_ZJIT_FRAME_P(target_cfp) || VM_FRAME_CFRAME_P(target_cfp) ||
+        CFP_ZJIT_FRAME(target_cfp) == &rb_zjit_c_frame) {
+        return false;
+    }
+
+    rb_control_frame_t *top_unwound = RUBY_VM_NEXT_CONTROL_FRAME(target_cfp);
+    // Reject if top_unwound was inlined into target_cfp (no native SendDirect/InvokeBlock boundary).
+    if ((VALUE *)top_unwound->jit_return == (VALUE *)target_cfp->jit_return - 1) {
+        return false;
+    }
+
+    for (rb_control_frame_t *cfp = reg_cfp; cfp <= top_unwound; cfp = RUBY_VM_PREVIOUS_CONTROL_FRAME(cfp)) {
+        if (cfp >= ec->tag->cfp || !CFP_ZJIT_FRAME_P(cfp) || VM_FRAME_CFRAME_P(cfp) || VM_FRAME_FINISHED_P(cfp)) {
+            return false;
+        }
+        const zjit_jit_frame_t *jf = CFP_ZJIT_FRAME(cfp);
+        if (jf == &rb_zjit_c_frame || jf->iseq == NULL) {
+            return false;
+        }
+        if (jf->iseq->aux.exec.local_hooks_cnt > 0 ||
+            (jf->iseq->aux.exec.global_trace_events & (RUBY_EVENT_RETURN | RUBY_EVENT_B_RETURN)) != 0) {
+            return false;
+        }
+        const struct iseq_catch_table *ct = ISEQ_BODY(jf->iseq)->catch_table;
+        if (ct) {
+            const VALUE epc = jf->pc - ISEQ_BODY(jf->iseq)->iseq_encoded;
+            for (unsigned int i = 0; i < ct->size; i++) {
+                const struct iseq_catch_table_entry *entry = UNALIGNED_MEMBER_PTR(ct, entries[i]);
+                if (entry->type == CATCH_TYPE_ENSURE && entry->start < epc && entry->end >= epc) {
+                    return false;
+                }
+            }
+        }
+    }
+
+    ec->cfp = target_cfp;
+    ec->tag->state = TAG_NONE;
+    ec->zjit_throw_val = THROW_DATA_VAL(throw_data);
+    ec->zjit_throwing = 1;
+    return true;
+#else
+    return false;
+#endif
+}
+
+// Fallback for ZJIT. Unwinds pure ZJIT frames natively for return/break when safe,
+// otherwise falls back to longjmp to the most recent vm_exec().
 VALUE
 rb_zjit_throw(rb_execution_context_t *ec, rb_control_frame_t *reg_cfp, rb_num_t throw_state, VALUE throwobj)
 {
@@ -1957,6 +2027,9 @@ rb_zjit_throw(rb_execution_context_t *ec, rb_control_frame_t *reg_cfp, rb_num_t 
     // ec->errinfo instead of vm_exec_core()'s return value like THROW_EXCEPTION()'s path does, so
     // we need to put it there instead.
     enum ruby_tag_type state = ec->tag->state;
+    if (zjit_try_fast_throw(ec, reg_cfp, throw_state, val, state)) {
+        return Qundef;
+    }
     ec->errinfo = val;
     EC_JUMP_TAG(ec, state);
 

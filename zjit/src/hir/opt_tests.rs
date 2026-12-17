@@ -25143,6 +25143,50 @@ mod hir_opt_tests {
     }
 
     #[test]
+    fn test_direct_invoke_block_with_throw() {
+        eval("
+            def yielder(x)
+              yield x
+            end
+            def caller_fn(x)
+              yielder(x) { |v| return v + 1 }
+            end
+            caller_fn(1); caller_fn(2)
+        ");
+        assert_snapshot!(hir_string("yielder"), @"
+        fn yielder@<compiled>:3:
+        bb1():
+          EntryPoint interpreter
+          v1:BasicObject = LoadSelf
+          v2:CPtr = LoadSP
+          v3:BasicObject = LoadField v2, :x@0x1000
+          Jump bb3(v1, v3)
+        bb2():
+          EntryPoint JIT(0)
+          v6:BasicObject = LoadArg :self@0
+          v7:BasicObject = LoadArg :x@1
+          Jump bb3(v6, v7)
+        bb3(v9:BasicObject, v10:BasicObject):
+          v15:CPtr = GetEP 0
+          v16:CInt64 = LoadField v15, :VM_ENV_DATA_INDEX_SPECVAL@0x1001
+          v17:CInt64[3] = Const CInt64(3)
+          v18:CInt64 = IntAnd v16, v17
+          v19:CInt64[1] = GuardBitEquals v18, CInt64(1) recompile
+          v20:CInt64[-4] = Const CInt64(-4)
+          v21:CInt64 = IntAnd v16, v20
+          v22:Iseq = LoadField v21, :code_iseq@0x1002
+          v23:Iseq[VALUE(0x1008)] = GuardBitEquals v22, Value(VALUE(0x1008)) recompile
+          v47:BasicObject = LoadField v21, :captured_self@0x1010
+          PushInlineFrame <block>, v47 (0x1008), captured=v21, num_args=1
+          v41:Fixnum[1] = Const Value(1)
+          PatchPoint MethodRedefined(Integer@0x1018, +@0x1020, cme:0x1028)
+          v54:Fixnum = GuardType v10, Fixnum recompile
+          v55:Fixnum = FixnumAdd v54, v41
+          Throw TAG_RETURN, v55
+        ");
+    }
+
+    #[test]
     fn test_specialize_inlined_megamorphic_receiver() {
         assert_eq!(crate::profile::DISTRIBUTION_SIZE, 8, "If you change distribution size, update the number of classes used");
         set_call_threshold((crate::profile::DISTRIBUTION_SIZE + 2).try_into().unwrap());
