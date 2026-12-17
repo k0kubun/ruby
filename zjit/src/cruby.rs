@@ -126,6 +126,12 @@ unsafe extern "C" {
 
     pub fn rb_jit_iseq_mark_ep_escape_recorded(iseq: IseqPtr);
     pub fn rb_jit_iseq_ep_escape_recorded_p(iseq: IseqPtr) -> bool;
+    pub fn rb_zjit_iseq_return_ensure_end(
+        iseq: IseqPtr,
+        epc: c_uint,
+        end_out: *mut c_uint,
+        cont_out: *mut c_uint,
+    ) -> bool;
 
     // Floats within range will be encoded without creating objects in the heap.
     // (Range is 0x3000000000000001 to 0x4fffffffffffffff (1.7272337110188893E-77 to 2.3158417847463237E+77).

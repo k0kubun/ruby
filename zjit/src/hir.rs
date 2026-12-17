@@ -1048,6 +1048,14 @@ enum InlinedReturnTarget {
     Return,
     /// Jump to the return block of the block's local frame, which is an inlined method frame
     Jump(BlockId),
+    /// Run the enclosing method's single top-level ensure tail starting at `ensure_end_pc`,
+    /// then return (or jump to `inner_return` if the enclosing method itself was inlined).
+    Ensure {
+        ensure_end_pc: u32,
+        parent_state: InsnId,
+        block_iseq: IseqPtr,
+        inner_return: Option<BlockId>,
+    },
 }
 
 /// Payload of [`Insn::CondBranchHasType`]. Boxed in the enum to keep `Insn` small.
@@ -6492,6 +6500,65 @@ impl Function {
                 let recv_slots = usize::from(matches!(inline_call, InlineCall::Send { .. }));
                 let caller_stack_size = call_state.stack_size() - args_len - recv_slots;
                 let post_send_caller = self.new_insn(Insn::Snapshot { state: Box::new(call_state.with_stack_size(caller_stack_size)) });
+                // If a non-local return from this inlined block must run the enclosing method's
+                // single top-level ensure clause, translate the ensure tail once and wire the
+                // return target to jump to it.
+                let mut throw_targets = throw_targets;
+                let mut ensure_profiles = None;
+                if let Some(InlinedBlockThrowTargets {
+                    return_target: Some(InlinedReturnTarget::Ensure {
+                        ensure_end_pc,
+                        parent_state: parent_state_id,
+                        block_iseq,
+                        inner_return,
+                    }),
+                    ..
+                }) = throw_targets {
+                    let parent_state_snapshot = self.frame_state(parent_state_id);
+                    let parent_iseq = parent_state_snapshot.iseq;
+                    let ensure_mode = AddIseqMode::EnsureTail {
+                        start_pc: ensure_end_pc,
+                        caller: parent_state_snapshot.caller,
+                        depth: parent_state_snapshot.depth,
+                        return_block: inner_return,
+                    };
+                    let ensure_result = match add_iseq_to_hir(self, parent_iseq, ensure_mode) {
+                        Ok(r) => r,
+                        Err(_) => {
+                            self.insns.truncate(pre_insns_len);
+                            self.insn_types.truncate(pre_insn_types_len);
+                            self.blocks.truncate(pre_blocks_len);
+                            incr_counter!(inline_reject_compile_failure);
+                            search_start = send_pos + 1;
+                            continue;
+                        }
+                    };
+                    let ensure_body_block = ensure_result.body_entry_block.expect("EnsureTail produces body_entry_block");
+                    let ensure_bridge_block = self.new_block(ensure_end_pc);
+                    let ret_val = self.push_insn(ensure_bridge_block, Insn::Param);
+                    let parent_self = self.push_insn(ensure_bridge_block, Insn::LoadSelf);
+                    let mut bridge_state = parent_state_snapshot;
+                    self.reload_locals_modified_by_block(
+                        ensure_bridge_block,
+                        parent_iseq,
+                        block_iseq,
+                        &mut bridge_state,
+                        iseq_ep_escaped(parent_iseq),
+                    );
+                    let mut jump_args = Vec::with_capacity(1 + bridge_state.locals.len() + 1);
+                    jump_args.push(parent_self);
+                    jump_args.extend(bridge_state.locals);
+                    jump_args.push(ret_val);
+                    self.push_insn(ensure_bridge_block, Insn::Jump(BranchEdge {
+                        target: ensure_body_block,
+                        args: jump_args,
+                    }));
+                    ensure_profiles = Some(ensure_result.profiles);
+                    if let Some(ref mut targets) = throw_targets {
+                        targets.return_target = Some(InlinedReturnTarget::Jump(ensure_bridge_block));
+                    }
+                }
+
                 let mode = AddIseqMode::Inlined {
                     return_block: continuation,
                     caller: post_send_caller,
@@ -6678,8 +6745,15 @@ impl Function {
                 // this Function, so its Snapshot and operand InsnIds already live in caller space.
                 if let Some(caller_profiles) = self.profiles.as_mut() {
                     caller_profiles.append(&add_result.profiles);
+                    if let Some(ep) = &ensure_profiles {
+                        caller_profiles.append(ep);
+                    }
                 } else {
-                    self.profiles = Some(add_result.profiles);
+                    let mut merged = add_result.profiles;
+                    if let Some(ep) = &ensure_profiles {
+                        merged.append(ep);
+                    }
+                    self.profiles = Some(merged);
                 }
 
                 // The post-Send tail now lives in `continuation` and may itself
@@ -6752,13 +6826,39 @@ impl Function {
         }
 
         // `return` returns from the local frame if it's a method frame whose ensure clause doesn't
-        // cover the call, which is where `return_block` starts. A local frame without a caller is
-        // not an inlined frame, so it's the frame of the ISEQ that this function compiles.
+        // cover the call (or covers it with a single top-level ensure right before `leave`).
+        // A local frame without a caller is not an inlined frame, so it's the ISEQ being compiled.
         let parent_state = self.frame_state_ref(yielder.pop.state);
         let call_epc = self.blocks[yielder.return_block].insn_idx;
-        let return_target = if unsafe { rb_get_iseq_body_type(parent_state.iseq) } != ISEQ_TYPE_METHOD
-            || unsafe { rb_zjit_iseq_ensure_covers_p(parent_state.iseq, call_epc) } {
+        let return_target = if unsafe { rb_get_iseq_body_type(parent_state.iseq) } != ISEQ_TYPE_METHOD {
             None
+        } else if unsafe { rb_zjit_iseq_ensure_covers_p(parent_state.iseq, call_epc) } {
+            let mut ensure_end: c_uint = 0;
+            let mut ensure_cont: c_uint = 0;
+            let single_ensure = unsafe {
+                rb_zjit_iseq_return_ensure_end(parent_state.iseq, call_epc, &mut ensure_end, &mut ensure_cont)
+            };
+            let cont_is_leave = single_ensure && unsafe {
+                let cont_pc = rb_iseq_pc_at_idx(parent_state.iseq, ensure_cont);
+                rb_iseq_bare_opcode_at_pc(parent_state.iseq, cont_pc) as u32 == YARVINSN_leave
+            };
+            if !cont_is_leave {
+                None
+            } else if let Some(parent_caller) = parent_state.caller() {
+                return_blocks.get(&parent_caller).copied().map(|rb| InlinedReturnTarget::Ensure {
+                    ensure_end_pc: ensure_end,
+                    parent_state: yielder.pop.state,
+                    block_iseq: block_pop.iseq,
+                    inner_return: Some(rb),
+                })
+            } else {
+                Some(InlinedReturnTarget::Ensure {
+                    ensure_end_pc: ensure_end,
+                    parent_state: yielder.pop.state,
+                    block_iseq: block_pop.iseq,
+                    inner_return: None,
+                })
+            }
         } else if let Some(parent_caller) = parent_state.caller() {
             return_blocks.get(&parent_caller).copied().map(InlinedReturnTarget::Jump)
         } else {
@@ -9950,6 +10050,14 @@ enum AddIseqMode {
         /// For an inlined block, where `break` and non-local `return` can go.
         throw_targets: Option<InlinedBlockThrowTargets>,
     },
+    /// Translate an enclosing method's normal-path ensure tail starting at `start_pc`
+    /// with 1 incoming stack value (the return value) and the method's locals.
+    EnsureTail {
+        start_pc: u32,
+        caller: Option<InsnId>,
+        depth: InlineDepth,
+        return_block: Option<BlockId>,
+    },
 }
 
 /// Result of populating a Function with HIR for an ISEQ.
@@ -10023,7 +10131,8 @@ fn add_iseq_to_hir(
     fn new_frame_state(mode: AddIseqMode, iseq: IseqPtr) -> FrameState {
         match mode {
             AddIseqMode::Inlined { caller, depth, .. } => FrameState::inlined(iseq, caller, depth),
-            AddIseqMode::Standalone => FrameState::new(iseq),
+            AddIseqMode::EnsureTail { caller: Some(caller), depth, .. } => FrameState::inlined(iseq, caller, depth),
+            AddIseqMode::Standalone | AddIseqMode::EnsureTail { caller: None, .. } => FrameState::new(iseq),
         }
     }
 
@@ -10036,14 +10145,20 @@ fn add_iseq_to_hir(
     // Those entries are known to be unreachable so slicing them off here avoids
     // translating prologue blocks that would only be discarded later, rather
     // than emitting them and relying on a downstream pass to prune the dead CFG.
-    let jit_entry_start = match mode {
-        AddIseqMode::Standalone => 0,
-        AddIseqMode::Inlined { jit_entry_idx, .. } => jit_entry_idx,
+    let jit_entry_insns = match mode {
+        AddIseqMode::EnsureTail { start_pc, .. } => vec![start_pc],
+        AddIseqMode::Standalone | AddIseqMode::Inlined { .. } => {
+            let jit_entry_start = match mode {
+                AddIseqMode::Standalone => 0,
+                AddIseqMode::Inlined { jit_entry_idx, .. } => jit_entry_idx,
+                AddIseqMode::EnsureTail { .. } => unreachable!(),
+            };
+            unsafe { iseq.opt_table_slice() }
+                .get(jit_entry_start..)
+                .expect("JIT entry index must be within the callee opt table")
+                .iter().copied().map(VALUE::as_u32).collect::<Vec<_>>()
+        }
     };
-    let jit_entry_insns = unsafe { iseq.opt_table_slice() }
-        .get(jit_entry_start..)
-        .expect("JIT entry index must be within the callee opt table")
-        .iter().copied().map(VALUE::as_u32).collect::<Vec<_>>();
     // Check if the EP is escaped for the ISEQ from the beginning. We give up
     // optimizing locals in that case because they're shared with other frames.
     let ep_starts_escaped = iseq_ep_starts_escaped(iseq);
@@ -10087,7 +10202,7 @@ fn add_iseq_to_hir(
     // Standalone compilation has no single body entry block, so it produces none.
     let body_entry_block = match mode {
         AddIseqMode::Standalone => None,
-        AddIseqMode::Inlined { .. } => Some(insn_idx_to_block[&jit_entry_insns[0]]),
+        AddIseqMode::Inlined { .. } | AddIseqMode::EnsureTail { .. } => Some(insn_idx_to_block[&jit_entry_insns[0]]),
     };
 
     if matches!(mode, AddIseqMode::Standalone) {
@@ -10111,8 +10226,9 @@ fn add_iseq_to_hir(
     // out maximal SSA basic blocks.
     // TODO(max): Basic block arguments at edges
     let mut queue = VecDeque::new();
+    let entry_stack_size = usize::from(matches!(mode, AddIseqMode::EnsureTail { .. }));
     for &insn_idx in jit_entry_insns.iter() {
-        queue.push_back((num_locals(iseq), /*num_stack=*/0, insn_idx_to_block[&insn_idx], insn_idx));
+        queue.push_back((num_locals(iseq), entry_stack_size, insn_idx_to_block[&insn_idx], insn_idx));
     }
 
     // Keep compiling blocks until the queue becomes empty
@@ -11050,11 +11166,14 @@ fn add_iseq_to_hir(
                 YARVINSN_leave => {
                     let val = state.stack_pop()?;
                     match mode {
-                        AddIseqMode::Standalone => {
+                        AddIseqMode::Standalone | AddIseqMode::EnsureTail { return_block: None, .. } => {
                             fun.push_insn(block, Insn::CheckInterrupts { state: exit_id });
                             fun.push_insn(block, Insn::Return { val })
                         },
-                        AddIseqMode::Inlined { return_block, .. } => { fun.push_insn(block, Insn::Jump(BranchEdge { target: return_block, args: vec![val] })) }
+                        AddIseqMode::Inlined { return_block, .. }
+                        | AddIseqMode::EnsureTail { return_block: Some(return_block), .. } => {
+                            fun.push_insn(block, Insn::Jump(BranchEdge { target: return_block, args: vec![val] }))
+                        }
                     };
                     break;  // Don't enqueue the next block as a successor
                 }
@@ -11084,6 +11203,7 @@ fn add_iseq_to_hir(
                                 match return_target {
                                     InlinedReturnTarget::Return => fun.push_insn(block, Insn::Return { val }),
                                     InlinedReturnTarget::Jump(target) => fun.push_insn(block, Insn::Jump(BranchEdge { target, args: vec![val] })),
+                                    InlinedReturnTarget::Ensure { .. } => unreachable!("Ensure return target is lowered to Jump before translating block"),
                                 };
                                 break;  // Don't enqueue the next block as a successor
                             }

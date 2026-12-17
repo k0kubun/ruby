@@ -396,6 +396,44 @@ rb_zjit_iseq_ensure_covers_p(const rb_iseq_t *iseq, unsigned int epc)
     return false;
 }
 
+// If unwinding a non-local `return` from `epc` in `iseq` would run exactly one
+// ensure clause whose continuation has stack depth 1 (method-return value on
+// stack slot 0), write the YARV insn indices of the normal-path ensure body
+// start (`*end_out`) and its continuation (`*cont_out`) and return true.
+bool
+rb_zjit_iseq_return_ensure_end(const rb_iseq_t *iseq, unsigned int epc,
+                               unsigned int *end_out, unsigned int *cont_out)
+{
+    const struct iseq_catch_table *ct = ISEQ_BODY(iseq)->catch_table;
+    if (!ct) return false;
+    const struct iseq_catch_table_entry *covering = NULL;
+    for (unsigned int i = 0; i < ct->size; i++) {
+        const struct iseq_catch_table_entry *entry = UNALIGNED_MEMBER_PTR(ct, entries[i]);
+        if (entry->type == CATCH_TYPE_ENSURE && entry->start < epc && entry->end >= epc) {
+            if (covering != NULL) return false;
+            covering = entry;
+        }
+    }
+    if (!covering || covering->sp != 1) return false;
+    // If inline returns split the ensure range into multiple catch entries with
+    // the same (iseq, cont), the normal-path ensure body starts at the max end.
+    unsigned int ensure_end = covering->end;
+    for (unsigned int i = 0; i < ct->size; i++) {
+        const struct iseq_catch_table_entry *entry = UNALIGNED_MEMBER_PTR(ct, entries[i]);
+        if (entry->type == CATCH_TYPE_ENSURE &&
+            entry->iseq == covering->iseq &&
+            entry->cont == covering->cont &&
+            entry->end > ensure_end) {
+            ensure_end = entry->end;
+        }
+    }
+    if (ensure_end >= covering->cont) return false;
+    if (rb_zjit_iseq_ensure_covers_p(iseq, ensure_end + 1)) return false;
+    *end_out = ensure_end;
+    *cont_out = covering->cont;
+    return true;
+}
+
 // Return true if leaving a frame of `iseq` may have to fire a return or b_return event: a TracePoint
 // for one of them has been enabled since the ISEQ was made, or one is targeted at the ISEQ. The
 // interpreter fires them at `leave`, and for a `throw` when it unwinds the frame.

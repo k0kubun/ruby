@@ -12560,3 +12560,88 @@ fn test_invoke_block_array_auto_splat() {
         [unpack([[3]]), unpack([42])]
     "#), @"[[[3, nil]], [[42, nil]]]");
 }
+
+#[test]
+fn test_inlined_block_return_through_ensure() {
+    eval(r#"
+        def find_with_ensure(env, mappings)
+          saved = env[:path]
+          tag = :init
+          mappings.each do |k, v|
+            tag = :found
+            env[:path] = v
+            return [v, tag] if k == :ok
+          end
+          [:miss, tag]
+        ensure
+          env[:path] = saved
+          env[:tag] = tag
+        end
+
+        def ensure_override(arr)
+          arr.each { |x| return x }
+        ensure
+          return :overridden
+        end
+
+        def ensure_raises_once(log, arr)
+          arr.each { |x| return x }
+        ensure
+          log << :ran
+          raise "boom"
+        end
+
+        def nested_ensure(log, arr)
+          begin
+            arr.each { |x| return x }
+          ensure
+            log << :inner
+          end
+        ensure
+          log << :outer
+        end
+
+        def non_tail_ensure(log, arr)
+          v = begin
+            arr.each { |x| return x }
+            1
+          ensure
+            log << :mid
+          end
+          v + 100
+        end
+
+        MAPS_ENSURE = [[:no, "x"], [:ok, "y"]]
+        2.times do
+          e = { path: "orig" }
+          find_with_ensure(e, MAPS_ENSURE)
+          ensure_override([1])
+          begin
+            ensure_raises_once([], [1])
+          rescue RuntimeError
+          end
+          nested_ensure([], [1])
+          non_tail_ensure([], [1])
+        end
+    "#);
+
+    assert_snapshot!(assert_compiles(r#"
+        e = { path: "orig" }
+        res = find_with_ensure(e, MAPS_ENSURE)
+        [res, e[:path], e[:tag], ensure_override([99])]
+    "#), @r#"[["y", :found], "orig", :found, :overridden]"#);
+
+    assert_snapshot!(assert_compiles_allowing_exits(r#"
+        log1 = []
+        err = begin
+          ensure_raises_once(log1, [1])
+        rescue RuntimeError => ex
+          ex.message
+        end
+        log2 = []
+        r2 = nested_ensure(log2, [7])
+        log3 = []
+        r3 = non_tail_ensure(log3, [8])
+        [err, log1, r2, log2, r3, log3]
+    "#), @r#"["boom", [:ran], 7, [:inner, :outer], 8, [:mid]]"#);
+}
