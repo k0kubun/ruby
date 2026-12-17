@@ -1875,6 +1875,7 @@ do_include_modules_at(const VALUE klass, VALUE c, VALUE module, int search_super
         iclass = rb_include_class_new(module, super_class);
         c = rb_class_set_super(c, iclass);
         RCLASS_SET_INCLUDER(iclass, klass);
+        rb_zjit_record_singleton_override(klass, 0);
         if (module != RCLASS_ORIGIN(module)) {
             if (!origin_stack) origin_stack = rb_ary_hidden_new(2);
             VALUE origin[2] = {iclass, RCLASS_ORIGIN(module)};

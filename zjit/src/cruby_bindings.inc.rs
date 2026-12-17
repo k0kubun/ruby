@@ -2118,6 +2118,8 @@ pub struct rb_zjit_runtime_offsets {
     pub ec_zjit_unwind_cfp: i32,
     pub ec_zjit_unwind_val: i32,
     pub ec_zjit_unwind_frames: i32,
+    pub rclass_superclass_depth: i32,
+    pub rclass_superclasses: i32,
 }
 pub const RSTRUCT_EMBED_LEN_MASK: ruby_rstruct_flags = 1040384;
 pub const RSTRUCT_EMBED_LEN_SHIFT: ruby_rstruct_flags = 13;
@@ -2530,6 +2532,9 @@ unsafe extern "C" {
     pub fn rb_zjit_num_add(x: VALUE, y: VALUE) -> VALUE;
     pub fn rb_zjit_num_sub(x: VALUE, y: VALUE) -> VALUE;
     pub fn rb_zjit_num_mul(x: VALUE, y: VALUE) -> VALUE;
+    pub fn rb_zjit_class_superclass_depth(klass: VALUE) -> u16;
+    pub fn rb_zjit_class_super(klass: VALUE) -> VALUE;
+    pub fn rb_zjit_class_has_method_override_p(superclass: VALUE, mid: ID) -> bool;
     pub fn rb_nil_to_s(obj: VALUE) -> VALUE;
     pub fn rb_true_to_s(obj: VALUE) -> VALUE;
     pub fn rb_false_to_s(obj: VALUE) -> VALUE;

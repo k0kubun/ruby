@@ -13179,6 +13179,26 @@ fn test_mixed_flonum_fixnum_ops() {
 }
 
 #[test]
+fn test_singleton_class_instance_send_specialization() {
+    assert_snapshot!(inspect(r#"
+        class Conn
+          def query(x) = (@last = x; x + 1)
+          def ping = (@last; :pong)
+        end
+        module Ext
+          def ping = :ext_pong
+        end
+        def run(c, x) = [c.query(x), c.ping]
+        c = Conn.new
+        c.extend(Ext)
+        r1 = [run(c, 1), run(c, 2), run(c, 3)]
+        def c.query(x) = x + 100
+        r2 = run(c, 4)
+        [r1, r2]
+    "#), @"[[[2, :ext_pong], [3, :ext_pong], [4, :ext_pong]], [104, :ext_pong]]");
+}
+
+#[test]
 fn test_fast_throw_unwind_with_intermediate_ensure() {
     assert_snapshot!(inspect(r#"
         def inner_with_ensure(log)

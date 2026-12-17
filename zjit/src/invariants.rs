@@ -10,7 +10,7 @@ use crate::cruby::{rb_const_path_t, const_path_ids, const_path_absolute_p};
 use crate::stats::{Counter, incr_counter, incr_counter_by, with_time_stat};
 use crate::stats::Counter::invalidation_time_ns;
 use crate::cast::IntoU64;
-use crate::cruby::{Qfalse, rb_cref_t, rb_gc_handle_weak_references_alive_p, rb_get_iseq_body_local_iseq, rb_zjit_cref_may_search_class_p};
+use crate::cruby::{Qfalse, rb_cref_t, rb_gc_handle_weak_references_alive_p, rb_get_iseq_body_local_iseq, rb_zjit_class_super, rb_zjit_cref_may_search_class_p};
 use crate::gc::remove_gc_offsets;
 
 /// Write a jump to the side exit at each patch point taken by the caller
@@ -144,6 +144,9 @@ pub struct Invariants {
     /// will have no singleton class.
     no_singleton_class_patch_points: HashMap<VALUE, HashSet<PatchPoint>>,
 
+    /// Map from (superclass, method_id) to patch points assuming no subclass overrides `method_id`.
+    subclass_method_patch_points: HashMap<(VALUE, ID), HashSet<PatchPoint>>,
+
     /// Set of patch points that assume only the root box is active
     root_box_patch_points: HashSet<PatchPoint>,
 
@@ -157,6 +160,7 @@ impl Invariants {
         self.update_no_ep_escape_iseq_patch_points();
         self.update_cme_patch_points();
         self.update_no_singleton_class_patch_points();
+        self.update_subclass_method_patch_points();
         self.update_constant_state_patch_points();
         self.update_iseq_crefs();
     }
@@ -194,6 +198,7 @@ impl Invariants {
     /// Forget a class when freeing it. See [Self::forget_iseq] for reasoning.
     pub fn forget_klass(&mut self, klass: VALUE) {
         self.no_singleton_class_patch_points.remove(&klass);
+        self.subclass_method_patch_points.retain(|&(k, _), _| k != klass);
     }
 
     /// Update ISEQ references in Invariants::no_ep_escape_iseq_patch_points
@@ -228,6 +233,17 @@ impl Invariants {
             })
             .collect();
         self.no_singleton_class_patch_points = updated_no_singleton_class_patch_points;
+    }
+
+    fn update_subclass_method_patch_points(&mut self) {
+        let updated = std::mem::take(&mut self.subclass_method_patch_points)
+            .into_iter()
+            .map(|((klass, mid), patch_points)| {
+                let new_klass = unsafe { rb_gc_location(klass) };
+                ((new_klass, mid), patch_points)
+            })
+            .collect();
+        self.subclass_method_patch_points = updated;
     }
 
     /// Update crefs in Invariants::constant_state_patch_points. They are all alive since
@@ -391,6 +407,78 @@ pub fn track_bop_assumption(
         side_exit_ptr,
         version,
     ));
+}
+
+pub fn track_subclass_method_assumption(
+    superclass: VALUE,
+    method: ID,
+    cme: *const rb_callable_method_entry_t,
+    patch_point_ptr: CodePtr,
+    side_exit_ptr: CodePtr,
+    version: IseqVersionRef,
+) {
+    track_cme_assumption(cme, patch_point_ptr, side_exit_ptr, version);
+    let invariants = ZJITState::get_invariants();
+    invariants.subclass_method_patch_points.entry((superclass, method)).or_default().insert(PatchPoint::new(
+        patch_point_ptr,
+        side_exit_ptr,
+        version,
+    ));
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rb_zjit_method_cache_clear(klass: VALUE, mid: ID) {
+    if !zjit_enabled_p() {
+        return;
+    }
+    with_vm_lock_lazy_barrier(src_loc!(), |lock| {
+        if ZJITState::get_invariants().subclass_method_patch_points.is_empty() {
+            return;
+        }
+        let mut hit = false;
+        let mut cur = klass;
+        while cur != Qfalse {
+            let map = &ZJITState::get_invariants().subclass_method_patch_points;
+            if mid.0 == 0 {
+                if map.keys().any(|&(k, _)| k == cur) {
+                    hit = true;
+                    break;
+                }
+            } else if map.contains_key(&(cur, mid)) {
+                hit = true;
+                break;
+            }
+            cur = unsafe { rb_zjit_class_super(cur) };
+        }
+        if !hit {
+            return;
+        }
+        lock.barrier_and_disable_gc();
+        let invariants = ZJITState::get_invariants();
+        let mut patch_points = HashSet::new();
+        let mut cur = klass;
+        while cur != Qfalse {
+            if mid.0 == 0 {
+                let keys: Vec<(VALUE, ID)> = invariants.subclass_method_patch_points.keys()
+                    .copied()
+                    .filter(|&(k, _)| k == cur)
+                    .collect();
+                for key in keys {
+                    if let Some(pps) = invariants.subclass_method_patch_points.remove(&key) {
+                        patch_points.extend(pps);
+                    }
+                }
+            } else if let Some(pps) = invariants.subclass_method_patch_points.remove(&(cur, mid)) {
+                patch_points.extend(pps);
+            }
+            cur = unsafe { rb_zjit_class_super(cur) };
+        }
+        if !patch_points.is_empty() {
+            let cb = ZJITState::get_code_block();
+            compile_patch_points!(cb, patch_points, CME, "Subclass method cache cleared: {:?}", klass);
+            cb.mark_all_executable();
+        }
+    });
 }
 
 /// Track a patch point for a callable method entry (CME).
