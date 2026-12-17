@@ -25741,6 +25741,52 @@ mod hir_opt_tests {
     }
 
     #[test]
+    fn test_specialize_sendforward_0arg() {
+        eval("
+            class Target
+              def val = 42
+            end
+            class Wrapper
+              def initialize(t) = @t = t
+              def val(...) = @t.val(...)
+            end
+            w = Wrapper.new(Target.new)
+            w.val; w.val
+            $wrapper_val = Wrapper.instance_method(:val)
+        ");
+        assert_snapshot!(hir_string_proc("$wrapper_val"), @"
+        fn val@<compiled>:7:
+        bb1():
+          EntryPoint interpreter
+          v1:HeapBasicObject = LoadSelf
+          v2:CPtr = LoadSP
+          v3:BasicObject = LoadField v2, :...@0x1000
+          Jump bb3(v1, v3)
+        bb2():
+          EntryPoint JIT(0)
+          v6:HeapBasicObject = LoadArg :self@0
+          v7:BasicObject = LoadArg :...@1
+          Jump bb3(v6, v7)
+        bb3(v9:HeapBasicObject, v10:BasicObject):
+          v15:CShape = LoadField v9, :shape_id@0x1001
+          v16:CShape[0x1002] = GuardBitEquals v15, CShape(0x1002) recompile
+          v17:BasicObject = LoadField v9, :@t@0x1003
+          PatchPoint NoEPEscape(val)
+          PatchPoint NoSingletonClass(Target@0x1008)
+          v31:BasicObject = GuardAnyBitSet v10, CUInt64(1) recompile
+          v32:BasicObject = GuardNoBitsSet v31, CUInt64(1013186558)
+          v33:CPtr = GetEP 0
+          v34:CInt64 = LoadField v33, :VM_ENV_DATA_INDEX_SPECVAL@0x1010
+          v35:CInt64[0] = GuardBitEquals v34, CInt64(0) recompile
+          PatchPoint MethodRedefined(Target@0x1008, val@0x1011, cme:0x1018)
+          v38:ObjectSubclass[class_exact:Target] = GuardType v17, ObjectSubclass[class_exact:Target] recompile
+          v39:Fixnum[42] = Const Value(42)
+          CheckInterrupts
+          Return v39
+        ");
+    }
+
+    #[test]
     fn test_specialize_inlined_megamorphic_receiver() {
         assert_eq!(crate::profile::DISTRIBUTION_SIZE, 8, "If you change distribution size, update the number of classes used");
         set_call_threshold((crate::profile::DISTRIBUTION_SIZE + 2).try_into().unwrap());

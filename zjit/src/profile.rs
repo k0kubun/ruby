@@ -107,6 +107,7 @@ fn profile_insn_sample(
             profile_splat_length(profiler, profile, ci);
             profile_send_target(profiler, profile, ci);
         }
+        YARVINSN_sendforward => profile_sendforward(profiler, profile),
         _ => return false,
     }
 
@@ -222,6 +223,41 @@ fn profile_send_target(profiler: &mut Profiler, profile: &mut IseqProfile, ci: *
         dist.observe(Some(name));
     } else {
         dist.observe_other();
+    }
+}
+
+/// Mask for bits that must be zero in a packed 0-arg simple CALL_INFO.
+pub const PACKED_CI_NON_SIMPLE_0ARG_MASK: u64 =
+    (0x7FFF << 1)
+    | (((VM_CALL_ARGS_SPLAT | VM_CALL_KW_SPLAT | VM_CALL_KW_SPLAT_MUT | VM_CALL_KWARG | VM_CALL_ARGS_BLOCKARG | VM_CALL_FORWARDING | VM_CALL_OPT_SEND | VM_CALL_ARGS_SPLAT_MUT) as u64) << 16);
+
+fn profile_sendforward(profiler: &mut Profiler, profile: &mut IseqProfile) {
+    let cd: *const rb_call_data = profiler.insn_opnd(0).as_ptr();
+    let ci = unsafe { (*cd).ci };
+    let flags = unsafe { rb_vm_ci_flag(ci) };
+    let site_argc = usize::try_from(unsafe { vm_ci_argc(ci) }).unwrap();
+    let forwarding = usize::from((flags & VM_CALL_FORWARDING) != 0);
+    let total = 1 + site_argc + forwarding;
+
+    let entry = profile.entry_mut(profiler.insn_idx);
+    if entry.opnd_types.is_empty() {
+        entry.opnd_types = vec![TypeDistribution::new(); total];
+    }
+    // Profile recv and explicit site args, skipping the top caller_ci slot (not a Ruby object).
+    for (i, dist) in entry.opnd_types.iter_mut().take(1 + site_argc).enumerate() {
+        let obj = profiler.peek_at_stack(isize::try_from(total - i - 1).unwrap());
+        let ty = ProfiledType::new(obj);
+        observe_profiled_type(profiler, dist, obj, ty);
+    }
+
+    if forwarding == 1 {
+        let caller_ci = profiler.peek_at_stack(0).as_u64();
+        let is_simple_0arg = (caller_ci & 1) == 1
+            && (caller_ci & PACKED_CI_NON_SIMPLE_0ARG_MASK) == 0
+            && profiler.peek_at_block_handler() == Qnil;
+        let len = is_simple_0arg.then_some(0);
+        profile.splat_lengths.entry(profiler.insn_idx)
+            .or_insert_with(SplatLengthDistribution::new).observe(len);
     }
 }
 
