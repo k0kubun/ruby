@@ -1105,6 +1105,7 @@ pub enum Insn {
     StringAppendCodepoint { recv: InsnId, other: InsnId, state: InsnId },
     StringEqual { left: InsnId, right: InsnId },
     StringInclude { recv: InsnId, other: InsnId, state: InsnId },
+    StringSplitLimit { recv: InsnId, sep: InsnId, limit: InsnId, state: InsnId },
 
     /// Read an unsigned integer from a pointer known to be in bounds
     LoadFixnum { ptr: InsnId, num_bytes: usize, byteswap: bool },
@@ -1580,6 +1581,12 @@ macro_rules! for_each_operand_impl {
                 $visit_one!(*other);
                 $visit_one!(*state);
             }
+            Insn::StringSplitLimit { recv, sep, limit, state } => {
+                $visit_one!(*recv);
+                $visit_one!(*sep);
+                $visit_one!(*limit);
+                $visit_one!(*state);
+            }
             Insn::StringEqual { left, right } => {
                 $visit_one!(*left);
                 $visit_one!(*right);
@@ -1942,6 +1949,7 @@ impl Insn {
             Insn::StringAppendCodepoint { .. } => effects::Any,
             Insn::StringEqual { .. } => Effect::write(abstract_heaps::Allocator),
             Insn::StringInclude { .. } => Effect::read_write(abstract_heaps::Other.union(abstract_heaps::PC), abstract_heaps::Control),
+            Insn::StringSplitLimit { .. } => allocates.union(Effect::read_write(abstract_heaps::Other, abstract_heaps::Control)),
             Insn::LoadFixnum { .. } => Effect::read(abstract_heaps::Other),
             Insn::ToRegexp { .. } => effects::Any,
             Insn::PutSpecialObject { .. } => effects::Any,
@@ -2379,6 +2387,9 @@ impl<'a> std::fmt::Display for InsnPrinter<'a> {
             }
             Insn::StringInclude { recv, other, .. } => {
                 write!(f, "StringInclude {recv}, {other}")
+            }
+            Insn::StringSplitLimit { recv, sep, limit, .. } => {
+                write!(f, "StringSplitLimit {recv}, {sep}, {limit}")
             }
             Insn::LoadFixnum { ptr, num_bytes, byteswap } => {
                 let byteswap = if *byteswap { " byteswap" } else { "" };
@@ -4009,6 +4020,7 @@ impl Function {
             Insn::StringAppend { .. } => types::StringExact,
             Insn::StringAppendCodepoint { .. } => types::StringExact,
             Insn::StringEqual { .. } | Insn::StringInclude { .. } => types::BoolExact,
+            Insn::StringSplitLimit { .. } => types::ArrayExact,
             Insn::LoadFixnum { .. } => types::Fixnum,
             Insn::ToRegexp { .. } => types::RegexpExact,
             Insn::NewArray { .. } => types::ArrayExact,
@@ -8916,6 +8928,11 @@ impl Function {
             Insn::StringInclude { recv, other, .. } => {
                 self.assert_subtype(insn_id, recv, types::String)?;
                 self.assert_subtype(insn_id, other, types::String)
+            }
+            Insn::StringSplitLimit { recv, sep, limit, .. } => {
+                self.assert_subtype(insn_id, recv, types::StringExact)?;
+                self.assert_subtype(insn_id, sep, types::String)?;
+                self.assert_subtype(insn_id, limit, types::Fixnum)
             }
             // Instructions with Array operands
             Insn::ArrayDup { val, .. } => self.assert_subtype(insn_id, val, types::ArrayExact),

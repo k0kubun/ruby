@@ -12881,7 +12881,7 @@ literal_split_pattern(VALUE spat, split_type_t default_type)
  */
 
 static VALUE
-rb_str_split_m(int argc, VALUE *argv, VALUE str)
+str_split_m(int argc, VALUE *argv, VALUE str, bool block_given)
 {
     rb_encoding *enc;
     VALUE spat;
@@ -12891,7 +12891,7 @@ rb_str_split_m(int argc, VALUE *argv, VALUE str)
     int lim = 0;
     VALUE result, tmp;
 
-    result = rb_block_given_p() ? Qfalse : Qnil;
+    result = block_given ? Qfalse : Qnil;
     if (rb_scan_args(argc, argv, "02", &spat, &limit) == 2) {
         lim = NUM2INT(limit);
         if (lim <= 0) limit = Qnil;
@@ -13109,6 +13109,53 @@ rb_str_split_m(int argc, VALUE *argv, VALUE str)
     }
 
     return result ? result : str;
+}
+
+static VALUE
+rb_str_split_m(int argc, VALUE *argv, VALUE str)
+{
+    return str_split_m(argc, argv, str, rb_block_given_p());
+}
+
+VALUE
+rb_zjit_str_split_limit(VALUE str, VALUE sep, VALUE limit)
+{
+    if (LIKELY(limit == INT2FIX(2)) &&
+        LIKELY(RSTRING_LEN(sep) == 1) &&
+        LIKELY(rb_str_enc_fastpath(str)) &&
+        LIKELY(rb_str_enc_fastpath(sep))) {
+        unsigned char sep_byte = (unsigned char)*RSTRING_PTR(sep);
+        int cr = ENC_CODERANGE(str);
+        if (LIKELY(sep_byte < 0x80 && sep_byte != ' ' && ENC_CODERANGE_CLEAN_P(cr))) {
+            rb_len_t len = RSTRING_LEN(str);
+            if (len == 0) {
+                return rb_ary_new_capa(0);
+            }
+            const char *ptr = RSTRING_PTR(str);
+            const char *found = memchr(ptr, sep_byte, len);
+            if (found) {
+                rb_len_t left_len = found - ptr;
+                VALUE left, right;
+                if (LIKELY(cr == ENC_CODERANGE_7BIT)) {
+                    int enc_idx = ENCODING_GET_INLINED(str);
+                    left = str_subseq(str, 0, left_len);
+                    ENCODING_SET_INLINED(left, enc_idx);
+                    right = str_subseq(str, left_len + 1, len - left_len - 1);
+                    ENCODING_SET_INLINED(right, enc_idx);
+                }
+                else {
+                    left = rb_str_subseq(str, 0, left_len);
+                    right = rb_str_subseq(str, left_len + 1, len - left_len - 1);
+                }
+                RB_GC_GUARD(str);
+                RB_GC_GUARD(left);
+                return rb_ary_new_from_args(2, left, right);
+            }
+            return rb_ary_new_from_args(1, str_duplicate(rb_cString, str));
+        }
+    }
+    VALUE argv[2] = { sep, limit };
+    return str_split_m(2, argv, str, false);
 }
 
 VALUE

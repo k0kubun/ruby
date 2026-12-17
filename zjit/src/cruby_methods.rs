@@ -239,6 +239,7 @@ pub fn init() -> Annotations {
     annotate!(rb_cString, "<<", inline_string_append);
     annotate!(rb_cString, "==", inline_string_eq);
     annotate!(rb_cString, "include?", inline_string_include);
+    annotate!(rb_cString, "split", inline_string_split);
     annotate!(rb_cString, "%", types::StringExact);
     annotate!(rb_cIOBuffer, "get_value", inline_io_buffer_get_value, types::Integer.union(types::Float));
     // Not elidable; has a side effect of setting the encoding if ENC_CODERANGE_UNKNOWN.
@@ -778,6 +779,19 @@ fn inline_string_include(fun: &mut hir::Function, block: hir::BlockId, recv: hir
         let recv = fun.coerce_to(block, recv, types::String, state);
         let other = fun.coerce_to(block, other, types::String, state);
         return Some(fun.push_insn(block, hir::Insn::StringInclude { recv, other, state }));
+    }
+    None
+}
+
+fn inline_string_split(fun: &mut hir::Function, block: hir::BlockId, recv: hir::InsnId, args: &[hir::InsnId], state: hir::InsnId) -> Option<hir::InsnId> {
+    let &[sep, limit] = args else { return None; };
+    if fun.likely_a(recv, types::StringExact, state)
+        && fun.likely_a(sep, types::String, state)
+        && fun.likely_a(limit, types::Fixnum, state) {
+        let recv = fun.coerce_to(block, recv, types::StringExact, state);
+        let sep = fun.coerce_to(block, sep, types::String, state);
+        let limit = fun.coerce_to(block, limit, types::Fixnum, state);
+        return Some(fun.push_insn(block, hir::Insn::StringSplitLimit { recv, sep, limit, state }));
     }
     None
 }

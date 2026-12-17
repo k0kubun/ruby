@@ -748,6 +748,7 @@ fn gen_insn(cb: &mut CodeBlock, jit: &mut JITState, asm: &mut Assembler, functio
         Insn::StringAppendCodepoint { recv, other, state } => gen_string_append_codepoint(jit, asm, function, opnd!(recv), opnd!(other), &function.frame_state(*state)),
         Insn::StringEqual { left, right } => gen_string_equal(asm, opnd!(left), opnd!(right)),
         Insn::StringInclude { recv, other, state } => gen_string_include(jit, asm, function, opnd!(recv), opnd!(other), &function.frame_state(*state)),
+        Insn::StringSplitLimit { recv, sep, limit, state } => gen_string_split_limit(jit, asm, function, opnd!(recv), opnd!(sep), opnd!(limit), &function.frame_state(*state)),
         &Insn::LoadFixnum { ptr, num_bytes, byteswap } => gen_load_fixnum(asm, opnd!(ptr), num_bytes, byteswap),
         Insn::StringIntern { val, state } => gen_intern(jit, asm, function, opnd!(val), &function.frame_state(*state)),
         Insn::ToRegexp { opt, values, state } => gen_toregexp(jit, asm, function, *opt, opnds!(values), &function.frame_state(*state)),
@@ -2346,6 +2347,7 @@ unsafe extern "C" {
     fn memcpy(dst: *mut c_void, src: *const c_void, n: usize) -> *mut c_void;
     fn memchr(s: *const c_void, c: c_int, n: usize) -> *const c_void;
     fn rb_str_include(str: VALUE, arg: VALUE) -> VALUE;
+    fn rb_zjit_str_split_limit(str: VALUE, sep: VALUE, limit: VALUE) -> VALUE;
 }
 
 fn gen_string_equal(asm: &mut Assembler, left: Opnd, right: Opnd) -> lir::Opnd {
@@ -2419,6 +2421,19 @@ fn gen_string_include(
     let param = asm.new_block_param(VALUE_BITS);
     asm.current_block().add_parameter(param);
     param
+}
+
+fn gen_string_split_limit(
+    jit: &mut JITState,
+    asm: &mut Assembler,
+    function: &Function,
+    recv: Opnd,
+    sep: Opnd,
+    limit: Opnd,
+    state: &FrameState,
+) -> lir::Opnd {
+    gen_prepare_non_leaf_call(jit, asm, function, state);
+    asm_ccall!(asm, rb_zjit_str_split_limit, recv, sep, limit)
 }
 
 /// Compile an array duplication instruction

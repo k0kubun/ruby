@@ -12542,3 +12542,34 @@ fn test_string_include_fastpath() {
         ]
     "#), @"[true, false, false, true, true, true, false, true, true, true, false, true]");
 }
+
+#[test]
+fn test_string_split_limit_fastpath() {
+    assert_snapshot!(inspect(r#"
+        def split2(s, sep, lim) = s.split(sep, lim)
+        split2("a:b", ":", 2)
+        split2("x:y:z", ":", 2)
+
+        bad_utf8 = begin
+          split2("\xFF:a".dup.force_encoding("UTF-8"), ":", 2)
+          false
+        rescue ArgumentError
+          true
+        end
+
+        block_caller = split2("a:b:c", " ", 2) { raise "must not yield" }
+        [
+          split2("time:2026:01", ":", 2),
+          split2("nomatch", ":", 2),
+          split2("", ":", 2),
+          split2(":", ":", 2),
+          split2("a:", ":", 2),
+          split2(":b", ":", 2),
+          split2("  a  b  c", " ", 2),
+          split2("a:b:c", ":", 3),
+          split2("日本語:東京:大阪", ":", 2),
+          bad_utf8,
+          block_caller,
+        ]
+    "#), @r#"[["time", "2026:01"], ["nomatch"], [], ["", ""], ["a", ""], ["", "b"], ["a", "b  c"], ["a", "b", "c"], ["日本語", "東京:大阪"], true, ["a:b:c"]]"#);
+}
