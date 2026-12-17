@@ -4209,6 +4209,110 @@ mark_local_storage_i(VALUE local, void *data)
     return ID_TABLE_CONTINUE;
 }
 
+#if USE_ZJIT
+static void
+zjit_mark_vm_stack(const struct rb_gc_mark_ctx *ctx, const rb_execution_context_t *ec)
+{
+    VALUE *vm_stack = ec->vm_stack;
+    VALUE *cursor = ec->cfp->sp;
+    rb_control_frame_t *cfp = ec->cfp;
+    rb_control_frame_t *limit_cfp = (void *)(vm_stack + ec->vm_stack_size);
+    bool prev_zjit_method_receiver_unwritten = false;
+
+    while (cfp != limit_cfp && cursor > vm_stack) {
+        if (CFP_ZJIT_FRAME_P(cfp)) {
+            const zjit_jit_frame_t *jit_frame = CFP_ZJIT_FRAME(cfp);
+            const uint8_t *stack_map = jit_frame->stack_map;
+            if (stack_map && ((stack_map[0] >> 1) & ((1 << ZJIT_STACK_MAP_OP_BITS) - 1)) != ZJIT_STACK_MAP_OP_END) {
+                zjit_stack_map_reader_t reader = { stack_map, 1 }; // bit 0 is materialize_block_code
+                VALUE *stack = cfp->sp;
+                unsigned int first_op = zjit_stack_map_read_bits(&reader, ZJIT_STACK_MAP_OP_BITS);
+                if (first_op == ZJIT_STACK_MAP_OP_BASE_PTR) {
+                    int64_t slot_index = zjit_stack_map_read_varint(&reader);
+                    int64_t stack_size = zjit_stack_map_read_varint(&reader);
+                    VALUE *base_ptr = (VALUE *)((VALUE *)cfp->jit_return)[-slot_index];
+                    stack = base_ptr + stack_size;
+                }
+                else {
+                    reader.pos = 1;
+                }
+
+                if (stack > cursor || stack < vm_stack) {
+                    break;
+                }
+
+                // Mark slots in [stack, cursor) owned by frames above cfp.
+                // Skip the unwritten receiver slot of a direct non-forwardable
+                // ZJIT method callee (already marked via callee's cfp->self).
+                VALUE *gap_low = (prev_zjit_method_receiver_unwritten && cursor == stack + 1) ? cursor : stack;
+                while (cursor > gap_low) {
+                    rb_gc_mark_maybe_ctx(ctx, *--cursor);
+                }
+                cursor = stack;
+
+                // Decode the stack map downward: only SKIP and SKIP_VM_ENV_DATA
+                // slots live in VM stack memory; VREG/IMM/NIL and inlined
+                // receiver slots are unwritten and may hold stale references.
+                const rb_control_frame_t *env_cfp = cfp;
+                for (;;) {
+                    unsigned int op = zjit_stack_map_read_bits(&reader, ZJIT_STACK_MAP_OP_BITS);
+                    if (op == ZJIT_STACK_MAP_OP_END) break;
+                    switch (op) {
+                      case ZJIT_STACK_MAP_OP_VREG:
+                        (void)zjit_stack_map_read_varint(&reader);
+                        --stack;
+                        break;
+                      case ZJIT_STACK_MAP_OP_IMM:
+                        (void)zjit_stack_map_read_varint(&reader);
+                        --stack;
+                        break;
+                      case ZJIT_STACK_MAP_OP_NIL:
+                        --stack;
+                        break;
+                      case ZJIT_STACK_MAP_OP_SKIP: {
+                        int64_t count = zjit_stack_map_read_varint(&reader);
+                        while (count-- > 0) {
+                            --stack;
+                            rb_gc_mark_maybe_ctx(ctx, *stack);
+                        }
+                        break;
+                      }
+                      case ZJIT_STACK_MAP_OP_SKIP_VM_ENV_DATA:
+                        for (int k = 0; k < VM_ENV_DATA_SIZE; k++) {
+                            --stack;
+                            rb_gc_mark_maybe_ctx(ctx, *stack);
+                        }
+                        break;
+                      case ZJIT_STACK_MAP_OP_PREV_FRAME:
+                        stack -= zjit_stack_map_read_bits(&reader, 1);
+                        env_cfp = RUBY_VM_PREVIOUS_CONTROL_FRAME(env_cfp);
+                        break;
+                      default:
+                        rb_bug("unknown ZJIT stackmap opcode: %u", op);
+                    }
+                    RUBY_ASSERT(stack >= vm_stack);
+                }
+
+                cursor = stack;
+                const zjit_jit_frame_t *outer_frame = CFP_ZJIT_FRAME_P(env_cfp) ? CFP_ZJIT_FRAME(env_cfp) : NULL;
+                prev_zjit_method_receiver_unwritten =
+                    outer_frame && outer_frame->iseq &&
+                    VM_FRAME_TYPE(env_cfp) == VM_FRAME_MAGIC_METHOD &&
+                    !iseq_param_flags(ISEQ_BODY(outer_frame->iseq)).forwardable;
+                cfp = RUBY_VM_PREVIOUS_CONTROL_FRAME((rb_control_frame_t *)env_cfp);
+                continue;
+            }
+        }
+        prev_zjit_method_receiver_unwritten = false;
+        cfp = RUBY_VM_PREVIOUS_CONTROL_FRAME(cfp);
+    }
+
+    while (cursor > vm_stack) {
+        rb_gc_mark_maybe_ctx(ctx, *--cursor);
+    }
+}
+#endif
+
 void
 rb_execution_context_mark_ctx(const struct rb_gc_mark_ctx *ctx, const rb_execution_context_t *ec)
 {
@@ -4220,15 +4324,14 @@ rb_execution_context_mark_ctx(const struct rb_gc_mark_ctx *ctx, const rb_executi
         rb_control_frame_t *cfp = ec->cfp;
         rb_control_frame_t *limit_cfp = (void *)(ec->vm_stack + ec->vm_stack_size);
 
+#if USE_ZJIT
+        if (rb_zjit_enabled_p) {
+            zjit_mark_vm_stack(ctx, ec);
+        }
+        else
+#endif
         for (long i = 0; i < (long)(sp - p); i++) {
-            if (rb_zjit_enabled_p) {
-                // ZJIT leaves uninitialized slots on the VM stack, so we need
-                // to mark such slots conservatively.
-                rb_gc_mark_maybe_ctx(ctx, p[i]);
-            }
-            else {
-                rb_gc_mark_movable_ctx(ctx, p[i]);
-            }
+            rb_gc_mark_movable_ctx(ctx, p[i]);
         }
 
         while (cfp != limit_cfp) {

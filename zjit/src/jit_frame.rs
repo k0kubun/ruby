@@ -786,4 +786,41 @@ mod tests {
             test
         "), @"[2, 22, 4, 24]");
     }
+
+    // Dead objects left in unwritten VM stack slots of ZJIT frames (such as
+    // unspilled locals or inlined callee receiver slots) must not be retained
+    // across GC.
+    #[test]
+    fn test_vm_stack_gc_does_not_retain_stale_inlined_slots() {
+        assert_snapshot!(inspect(r#"
+            class DeadNode
+              attr_accessor :next
+            end
+            def trigger_gc(n)
+              if n == 0
+                GC.start
+                ObjectSpace.each_object(DeadNode).count
+              else
+                trigger_gc(n - 1)
+              end
+            end
+            def inlined_step(run_gc)
+              run_gc ? trigger_gc(3) : DeadNode.new
+            end
+            def driver
+              live_after_gc = nil
+              5.times do |i|
+                node = inlined_step(i == 4)
+                if node.is_a?(DeadNode)
+                  node.next = DeadNode.new
+                else
+                  live_after_gc = node
+                end
+              end
+              live_after_gc
+            end
+            driver
+            driver
+        "#), @"0");
+    }
 }
