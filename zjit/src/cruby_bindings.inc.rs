@@ -2109,6 +2109,9 @@ pub type zjit_string_flags = u32;
 pub struct rb_zjit_runtime_offsets {
     pub ractor_newobj_cache: i32,
     pub ractor_objspace: i32,
+    pub ec_zjit_unwind_cfp: i32,
+    pub ec_zjit_unwind_val: i32,
+    pub ec_zjit_unwind_frames: i32,
 }
 pub const RSTRUCT_EMBED_LEN_MASK: ruby_rstruct_flags = 1040384;
 pub const RSTRUCT_EMBED_LEN_SHIFT: ruby_rstruct_flags = 13;

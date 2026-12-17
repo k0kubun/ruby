@@ -2059,20 +2059,73 @@ fn gen_send_iseq_direct(
     let dummy_ptr = cb.get_write_ptr().raw_ptr(cb);
     jit.iseq_calls.push(iseq_call.clone());
     let ret = asm.ccall_with_iseq_call(dummy_ptr, c_args, &iseq_call);
+    let saved_stack_size = state.stack().len() - args.len() - 1;
+    gen_handle_callee_undef(jit, asm, ret, sp_offset, saved_stack_size)
+}
 
-    // If a callee side-exits, i.e. returns Qundef, propagate the return value to the caller.
-    // The caller will side-exit the callee into the interpreter.
-    // TODO: Let side exit code pop all JIT frames to optimize away this cmp + je.
-    asm_comment!(asm, "side-exit if callee side-exits");
+/// Handle a Qundef return from a ZJIT callee: resume here if fast-throw targeted this CFP,
+/// otherwise propagate Qundef by unwinding this native frame via the exit trampoline.
+fn gen_handle_callee_undef(
+    jit: &mut JITState,
+    asm: &mut Assembler,
+    ret: lir::Opnd,
+    sp_offset: usize,
+    saved_stack_size: usize,
+) -> lir::Opnd {
+    let hir_block_id = asm.current_block().hir_block_id;
+    let rpo_idx = asm.current_block().rpo_index;
+    let undef_block = asm.new_block(hir_block_id, false, rpo_idx);
+    let resume_block = asm.new_block(hir_block_id, false, rpo_idx);
+    let done_block = asm.new_block(hir_block_id, false, rpo_idx);
+
+    asm_comment!(asm, "check callee side-exit or fast unwind");
     asm.cmp(ret, Qundef.into());
-    // Restore the C stack pointer on exit
-    asm.je(jit, ZJITState::get_exit_trampoline().into());
+    asm.je(jit, Target::Block(Box::new(lir::BranchEdge { target: undef_block, args: vec![] })));
 
     asm_comment!(asm, "restore SP register for the caller");
     let new_sp = asm.sub(SP, sp_offset.into());
     asm.mov(SP, new_sp);
+    asm.jmp(Target::Block(Box::new(lir::BranchEdge { target: done_block, args: vec![ret] })));
 
-    ret
+    asm.set_current_block(undef_block);
+    let undef_label = jit.get_label(asm, undef_block, hir_block_id);
+    asm.write_label(undef_label);
+    let cfp_offset = unsafe { rb_zjit_runtime_offsets.ec_zjit_unwind_cfp };
+    let val_offset = unsafe { rb_zjit_runtime_offsets.ec_zjit_unwind_val };
+    let frames_offset = unsafe { rb_zjit_runtime_offsets.ec_zjit_unwind_frames };
+    let unwind_cfp = asm.load(Opnd::mem(VALUE_BITS, EC, cfp_offset));
+    asm.cmp(unwind_cfp, Opnd::UImm(0));
+    asm.je(jit, ZJITState::get_exit_trampoline().into());
+    let frames = asm.load(Opnd::mem(32, EC, frames_offset));
+    asm.cmp(frames, Opnd::UImm(0));
+    asm.je(jit, Target::Block(Box::new(lir::BranchEdge { target: resume_block, args: vec![] })));
+    let next_frames = asm.sub(frames, Opnd::UImm(1));
+    asm.store(Opnd::mem(32, EC, frames_offset), next_frames.with_num_bits(32));
+    asm.jmp(ZJITState::get_exit_trampoline().into());
+
+    asm.set_current_block(resume_block);
+    let resume_label = jit.get_label(asm, resume_block, hir_block_id);
+    asm.write_label(resume_label);
+    let target_cfp = asm.load(Opnd::mem(VALUE_BITS, EC, cfp_offset));
+    asm.mov(CFP, target_cfp);
+    asm.store(Opnd::mem(VALUE_BITS, EC, cfp_offset), Opnd::UImm(0));
+    let unwind_val = asm.load(Opnd::mem(VALUE_BITS, EC, val_offset));
+    asm.store(Opnd::mem(VALUE_BITS, EC, val_offset), Qundef.into());
+    let saved_sp = asm.load(Opnd::mem(VALUE_BITS, CFP, RUBY_OFFSET_CFP_SP));
+    let base_sp = if saved_stack_size > 0 {
+        asm.sub(saved_sp, (saved_stack_size * SIZEOF_VALUE).into())
+    } else {
+        saved_sp
+    };
+    asm.mov(SP, base_sp);
+    asm.jmp(Target::Block(Box::new(lir::BranchEdge { target: done_block, args: vec![unwind_val] })));
+
+    asm.set_current_block(done_block);
+    let done_label = jit.get_label(asm, done_block, hir_block_id);
+    asm.write_label(done_label);
+    let param = asm.new_block_param(VALUE_BITS);
+    asm.current_block().add_parameter(param);
+    param
 }
 
 /// Compile for invokeblock
@@ -2226,17 +2279,8 @@ fn gen_invoke_block_iseq_direct(
     let dummy_ptr = cb.get_write_ptr().raw_ptr(cb);
     jit.iseq_calls.push(iseq_call.clone());
     let ret = asm.ccall_with_iseq_call(dummy_ptr, c_args, &iseq_call);
-
-    // If the callee side-exits (returns Qundef), propagate to the caller.
-    asm_comment!(asm, "side-exit if callee side-exits");
-    asm.cmp(ret, Qundef.into());
-    asm.je(jit, ZJITState::get_exit_trampoline().into());
-
-    asm_comment!(asm, "restore SP register for the caller");
-    let new_sp = asm.sub(SP, sp_offset.into());
-    asm.mov(SP, new_sp);
-
-    ret
+    let saved_stack_size = state.stack().len() - args.len();
+    gen_handle_callee_undef(jit, asm, ret, sp_offset, saved_stack_size)
 }
 
 /// Compile a dynamic dispatch for `super`
@@ -3077,8 +3121,8 @@ fn gen_throw(jit: &mut JITState, asm: &mut Assembler, function: &Function, throw
     }
     asm_ccall!(asm, rb_zjit_throw, EC, CFP, Opnd::UImm(throw_state.into()), val);
 
-    // rb_zjit_throw() never returns. Trap in case it somehow does.
-    asm.abort();
+    // rb_zjit_throw() returns Qundef on fast native unwind; longjmps otherwise.
+    asm.jmp(ZJITState::get_exit_trampoline().into());
 }
 
 /// Compile Fixnum + Fixnum

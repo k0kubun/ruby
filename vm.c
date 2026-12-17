@@ -3542,6 +3542,188 @@ vm_exec_handle_exception(rb_execution_context_t *ec, enum ruby_tag_type state, V
     }
 }
 
+#if USE_ZJIT
+static const struct iseq_catch_table_entry *
+zjit_find_single_ensure_entry(const rb_control_frame_t *cfp, bool *too_many)
+{
+    const rb_iseq_t *iseq = CFP_ISEQ(cfp);
+    const struct iseq_catch_table *ct = ISEQ_BODY(iseq)->catch_table;
+    if (!ct) return NULL;
+    const VALUE epc = CFP_PC(cfp) - ISEQ_BODY(iseq)->iseq_encoded;
+    const struct iseq_catch_table_entry *found = NULL;
+    for (unsigned int i = 0; i < ct->size; i++) {
+        const struct iseq_catch_table_entry *entry = UNALIGNED_MEMBER_PTR(ct, entries[i]);
+        if (entry->start < epc && entry->end >= epc && entry->type == CATCH_TYPE_ENSURE) {
+            if (found) {
+                *too_many = true;
+                return NULL;
+            }
+            found = entry;
+        }
+    }
+    return found;
+}
+
+static inline bool
+zjit_frame_inlined_into_caller_p(const rb_control_frame_t *cfp)
+{
+    const rb_control_frame_t *caller = RUBY_VM_PREVIOUS_CONTROL_FRAME(cfp);
+    return CFP_ZJIT_FRAME_P(cfp) && CFP_ZJIT_FRAME_P(caller) &&
+           ((uintptr_t)cfp->jit_return == (uintptr_t)caller->jit_return - sizeof(VALUE));
+}
+
+static enum ruby_tag_type
+zjit_exec_ensure(rb_execution_context_t *ec, rb_control_frame_t *cfp,
+                 const struct iseq_catch_table_entry *entry, VALUE sentinel)
+{
+    const rb_iseq_t *catch_iseq = entry->iseq;
+    rb_iseq_check(catch_iseq);
+    cfp->sp = vm_base_ptr(cfp) + entry->sp;
+    cfp->pc = ISEQ_BODY(CFP_ISEQ(cfp))->iseq_encoded + entry->cont;
+    cfp->sp[0] = sentinel;
+
+    vm_push_frame(
+        ec, catch_iseq, VM_FRAME_MAGIC_RESCUE | VM_FRAME_FLAG_FINISH,
+        cfp->self, VM_GUARDED_PREV_EP(cfp->ep), 0,
+        ISEQ_BODY(catch_iseq)->iseq_encoded,
+        cfp->sp + 1,
+        ISEQ_BODY(catch_iseq)->local_table_size - 1,
+        ISEQ_BODY(catch_iseq)->stack_max);
+    rb_control_frame_t *ensure_cfp = ec->cfp;
+
+    enum ruby_tag_type ret_state = TAG_NONE;
+    EC_PUSH_TAG(ec);
+    _tag.retval = Qnil;
+    enum ruby_tag_type state;
+    VALUE result = Qundef;
+    if ((state = EC_EXEC_TAG()) == TAG_NONE) {
+        if (UNDEF_P(result = jit_exec_exception(ec))) {
+            result = vm_exec_core(ec);
+        }
+        state = _tag.state;
+        _tag.state = TAG_NONE;
+    }
+    else {
+        result = ec->errinfo;
+    }
+
+    while (state != TAG_NONE) {
+        if (ec->cfp == ensure_cfp) {
+            rb_vm_pop_frame(ec);
+            if (result == sentinel) {
+                ec->errinfo = Qnil;
+                ret_state = TAG_NONE;
+            }
+            else {
+                ec->errinfo = result;
+                ret_state = state;
+            }
+            break;
+        }
+        rb_ec_raised_reset(ec, RAISED_STACKOVERFLOW | RAISED_NOMEMORY);
+        result = vm_exec_handle_exception(ec, state, result);
+        if (!UNDEF_P(result)) {
+            ret_state = TAG_NONE;
+            break;
+        }
+        if (UNDEF_P(result = jit_exec_exception(ec))) {
+            result = vm_exec_core(ec);
+        }
+        state = _tag.state;
+        _tag.state = TAG_NONE;
+    }
+
+    EC_POP_TAG();
+    return ret_state;
+}
+
+bool
+rb_zjit_try_fast_throw(rb_execution_context_t *ec, rb_control_frame_t *reg_cfp,
+                       rb_num_t throw_state, VALUE throwobj)
+{
+    if (!rb_zjit_enabled_p || ruby_vm_event_flags != 0) return false;
+    if (throw_state == 0 || (throw_state & VM_THROW_NO_ESCAPE_FLAG) != 0) return false;
+    enum ruby_tag_type state = (enum ruby_tag_type)(throw_state & VM_THROW_STATE_MASK);
+    if (state != TAG_RETURN) return false;
+
+    const VALUE *ep = reg_cfp->ep;
+    while (!VM_ENV_LOCAL_P(ep)) {
+        if (VM_ENV_FLAGS(ep, VM_FRAME_FLAG_LAMBDA)) return false;
+        ep = VM_ENV_PREV_EP(ep);
+    }
+    const VALUE *target_lep = ep;
+    const rb_control_frame_t *const eocfp = RUBY_VM_END_CONTROL_FRAME(ec);
+
+    rb_control_frame_t *escape_cfp = NULL;
+    bool any_ensure = false;
+    uint32_t native_frames = 0;
+    rb_control_frame_t *cfp = reg_cfp;
+    while (cfp < eocfp) {
+        if (!CFP_ZJIT_FRAME_P(cfp) || !VM_FRAME_RUBYFRAME_P(cfp) || VM_FRAME_FINISHED_P(cfp)) {
+            return false;
+        }
+        if (VM_FRAME_LAMBDA_P(cfp)) return false;
+        enum rb_iseq_type type = ISEQ_BODY(CFP_ISEQ(cfp))->type;
+        if (type == ISEQ_TYPE_CLASS) return false;
+        if (!zjit_frame_inlined_into_caller_p(cfp)) {
+            native_frames++;
+        }
+
+        bool too_many = false;
+        const struct iseq_catch_table_entry *ensure_entry = zjit_find_single_ensure_entry(cfp, &too_many);
+        if (too_many) return false;
+        if (ensure_entry) {
+            if (zjit_frame_inlined_into_caller_p(cfp)) return false;
+            any_ensure = true;
+        }
+
+        if (cfp->ep == target_lep && type == ISEQ_TYPE_METHOD) {
+            escape_cfp = cfp;
+            break;
+        }
+        cfp = RUBY_VM_PREVIOUS_CONTROL_FRAME(cfp);
+    }
+    if (!escape_cfp || native_frames == 0) return false;
+
+    rb_control_frame_t *target_cfp = RUBY_VM_PREVIOUS_CONTROL_FRAME(escape_cfp);
+    if (target_cfp >= eocfp || !CFP_ZJIT_FRAME_P(target_cfp)) return false;
+    if (zjit_frame_inlined_into_caller_p(escape_cfp)) return false;
+
+    VALUE sentinel = any_ensure ? (VALUE)THROW_DATA_NEW(throwobj, escape_cfp, TAG_RETURN) : Qundef;
+
+    cfp = reg_cfp;
+    while (true) {
+        bool too_many = false;
+        const struct iseq_catch_table_entry *ensure_entry = zjit_find_single_ensure_entry(cfp, &too_many);
+        if (ensure_entry) {
+            const zjit_jit_frame_t *jf = CFP_ZJIT_FRAME(cfp);
+            cfp->pc = jf->pc;
+            cfp->_iseq = (rb_iseq_t *)jf->iseq;
+            if (ZJIT_FRAME_MATERIALIZE_BLOCK_CODE_P(jf)) {
+                cfp->block_code = NULL;
+            }
+            zjit_frame_write_stack(ec, cfp, jf);
+            cfp->jit_return = 0;
+            ec->cfp = cfp;
+            enum ruby_tag_type ensure_state = zjit_exec_ensure(ec, cfp, ensure_entry, sentinel);
+            if (ensure_state != TAG_NONE) {
+                EC_JUMP_TAG(ec, ensure_state);
+            }
+            throwobj = THROW_DATA_VAL((struct vm_throw_data *)sentinel);
+        }
+        ec->cfp = cfp;
+        rb_vm_pop_frame(ec);
+        if (cfp == escape_cfp) break;
+        cfp = RUBY_VM_PREVIOUS_CONTROL_FRAME(cfp);
+    }
+
+    ec->zjit_unwind_cfp = target_cfp;
+    ec->zjit_unwind_val = throwobj;
+    ec->zjit_unwind_frames = native_frames - 1;
+    return true;
+}
+#endif
+
 /* misc */
 
 VALUE

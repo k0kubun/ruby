@@ -1481,6 +1481,11 @@ struct rb_execution_context_struct {
     /* temporary places */
     VALUE errinfo;
     VALUE passed_block_handler; /* for rb_iterate */
+#if USE_ZJIT
+    rb_control_frame_t *zjit_unwind_cfp;
+    VALUE zjit_unwind_val;
+    uint32_t zjit_unwind_frames;
+#endif
 
     uint8_t raised_flag; /* only 3 bits needed */
 

@@ -12506,6 +12506,42 @@ fn test_regression_stub_frame_block_code_cleared_for_gc() {
 }
 
 #[test]
+fn test_fast_throw_unwind_with_intermediate_ensure() {
+    assert_snapshot!(inspect(r#"
+        def inner_with_ensure(log)
+          begin
+            yield
+          ensure
+            log << :inner_ensure
+          end
+        end
+
+        def outer_with_ensure(log)
+          begin
+            inner_with_ensure(log) { yield }
+          ensure
+            log << :outer_ensure
+          end
+        end
+
+        def run_return(log, x)
+          outer_with_ensure(log) { return x * 10 }
+          :unreachable
+        end
+
+        def caller_method(log)
+          a = run_return(log, 3)
+          b = run_return(log, 4)
+          [a, b]
+        end
+
+        log = []
+        res = [caller_method(log), caller_method(log), caller_method(log)]
+        [res, log.size]
+    "#), @"[[[30, 40], [30, 40], [30, 40]], 12]");
+}
+
+#[test]
 fn test_string_setbyte_chilled_literal() {
     assert_snapshot!(inspect(r#"
         Warning[:deprecated] = true
