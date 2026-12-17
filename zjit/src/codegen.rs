@@ -756,7 +756,7 @@ fn gen_insn(cb: &mut CodeBlock, jit: &mut JITState, asm: &mut Assembler, functio
         &Insn::Send { cd, block: None, state, reason, .. } => gen_send_without_block(jit, asm, function, cd, &function.frame_state(state), reason),
         &Insn::Send { cd, block: Some(BlockHandler::BlockIseq(blockiseq)), state, reason, .. } => gen_send(jit, asm, function, cd, blockiseq, &function.frame_state(state), reason),
         &Insn::Send { cd, block: Some(BlockHandler::BlockArg), state, reason, .. } => gen_send(jit, asm, function, cd, std::ptr::null(), &function.frame_state(state), reason),
-        &Insn::Send { block: Some(BlockHandler::BlockArgProc(_)), .. } => unreachable!("BlockArgProc only appears in SendDirect"),
+        &Insn::Send { block: Some(BlockHandler::BlockArgProc(_) | BlockHandler::BlockArgProxy(_) | BlockHandler::BlockArgProxyOrNil(_, _)), .. } => unreachable!("specialized block arg only appears in SendDirect/CCall"),
         &Insn::SendForward { cd, blockiseq, state, reason, .. } => gen_send_forward(jit, asm, function, cd, blockiseq, &function.frame_state(state), reason),
         Insn::SendDirect(insn) => {
             let SendDirectData { cd, cme, iseq, recv, args, jit_entry_idx, block, state, exit_state, .. } = &**insn;
@@ -836,6 +836,9 @@ fn gen_insn(cb: &mut CodeBlock, jit: &mut JITState, asm: &mut Assembler, functio
             let val_type = function.type_of(val);
             gen_guard_subclass(jit, asm, function, opnd!(val), val_type, superclass, super_depth, reject_singleton, recompile, &function.frame_state(state))
         }
+        &Insn::GuardBlockParamProxyOrNil { val, state, recompile } => {
+            gen_guard_block_param_proxy_or_nil(jit, asm, function, opnd!(val), recompile, &function.frame_state(state))
+        }
         &Insn::GuardBitEquals { val, expected, ref reason, state, recompile } => gen_guard_bit_equals(jit, asm, function, opnd!(val), expected, **reason, recompile, &function.frame_state(state)),
         &Insn::GuardAnyBitSet { val, mask, ref reason, state, recompile, .. } => gen_guard_any_bit_set(jit, asm, function, opnd!(val), mask, **reason, recompile, &function.frame_state(state)),
         &Insn::GuardNoBitsSet { val, mask, ref reason, state, .. } => gen_guard_no_bits_set(jit, asm, function, opnd!(val), mask, **reason, &function.frame_state(state)),
@@ -845,12 +848,12 @@ fn gen_insn(cb: &mut CodeBlock, jit: &mut JITState, asm: &mut Assembler, functio
         Insn::PatchPoint { invariant, state } => no_output!(gen_patch_point(jit, asm, function, invariant, &function.frame_state(*state))),
         Insn::CCall { cfunc, recv, args, name, owner, return_type: _, elidable: _ } => gen_ccall(asm, *cfunc, *name, *owner, opnd!(recv), opnds!(args)),
         Insn::CCallWithFrame(insn) => {
-            let CCallWithFrameData { cfunc, recv, name, args, cme, state, block, .. } = &**insn;
-            gen_ccall_with_frame(jit, asm, function, *cfunc, *name, opnd!(recv), opnds!(args), *cme, *block, &function.frame_state(*state))
+            let CCallWithFrameData { cfunc, recv, name, args, cme, state, exit_state, block, .. } = &**insn;
+            gen_ccall_with_frame(jit, asm, function, *cfunc, *name, opnd!(recv), opnds!(args), *cme, block.map(|bh| lower_block_handler(jit, bh)), &function.frame_state(*state), &function.frame_state(*exit_state))
         }
         Insn::CCallVariadic(insn) => {
-            let CCallVariadicData { cfunc, recv, name, args, cme, state, block, .. } = &**insn;
-            gen_ccall_variadic(jit, asm, function, *cfunc, *name, opnd!(recv), opnds!(args), *cme, *block, &function.frame_state(*state))
+            let CCallVariadicData { cfunc, recv, name, args, cme, state, exit_state, block, .. } = &**insn;
+            gen_ccall_variadic(jit, asm, function, *cfunc, *name, opnd!(recv), opnds!(args), *cme, block.map(|bh| lower_block_handler(jit, bh)), &function.frame_state(*state), &function.frame_state(*exit_state))
         }
         Insn::GetIvar { self_val, id, ic, state } => gen_getivar(jit, asm, function, *self_val, opnd!(self_val), *id, *ic, &function.frame_state(*state)),
         Insn::SetGlobal { id, val, state } => no_output!(gen_setglobal(jit, asm, function, *id, opnd!(val), &function.frame_state(*state))),
@@ -1159,11 +1162,12 @@ fn gen_ccall_with_frame(
     recv: Opnd,
     args: Vec<Opnd>,
     cme: *const rb_callable_method_entry_t,
-    block: Option<BlockHandler>,
+    block: Option<lir::BlockHandler>,
     state: &FrameState,
+    exit_state: &FrameState,
 ) -> lir::Opnd {
     gen_incr_counter(asm, Counter::non_variadic_cfunc_optimized_send_count);
-    gen_stack_overflow_check(jit, asm, function, state, state.stack_size());
+    gen_stack_overflow_check(jit, asm, function, exit_state, state.stack_size());
 
     let args_with_recv_len = args.len() + 1;
     let caller_stack_size = state.stack().len() - args_with_recv_len;
@@ -1181,16 +1185,9 @@ fn gen_ccall_with_frame(
     asm.mov(Opnd::mem(64, NATIVE_BASE_PTR, jit.base_ptr_slot_native_base_ptr_offset()), SP);
     asm.stack_map(stack_map, jit_frame, state.depth);
 
-    let block_handler_specval = if let Some(BlockHandler::BlockIseq(block_iseq)) = block {
-        // Change cfp->block_code in the current frame. See vm_caller_setup_arg_block().
-        // VM_CFP_TO_CAPTURED_BLOCK then turns &cfp->self into a block handler.
-        // rb_captured_block->code.iseq aliases with cfp->block_code.
-        asm.store(Opnd::mem(64, CFP, RUBY_OFFSET_CFP_BLOCK_CODE), VALUE::from(block_iseq).into());
-        let cfp_self_addr = asm.lea(Opnd::mem(64, CFP, RUBY_OFFSET_CFP_SELF));
-        asm.or(cfp_self_addr, Opnd::Imm(1))
-    } else {
-        VM_BLOCK_HANDLER_NONE.into()
-    };
+    let block_handler_specval = block
+        .map(|bh| gen_block_handler_opnd(asm, bh))
+        .unwrap_or_else(|| VM_BLOCK_HANDLER_NONE.into());
 
     gen_push_frame(asm, args_with_recv_len, state, ControlFrame {
         recv,
@@ -1251,7 +1248,12 @@ fn lower_block_handler(jit: &JITState, bh: BlockHandler) -> lir::BlockHandler {
     match bh {
         BlockHandler::BlockIseq(blockiseq) => lir::BlockHandler::Iseq(blockiseq),
         BlockHandler::BlockArgProc(proc_id) => lir::BlockHandler::Proc(jit.get_opnd(proc_id)),
-        BlockHandler::BlockArg => unreachable!("BlockArg in a direct iseq call"),
+        BlockHandler::BlockArgProxy(ep_id) => lir::BlockHandler::Proxy(jit.get_opnd(ep_id)),
+        BlockHandler::BlockArgProxyOrNil(block_arg_id, ep_id) => lir::BlockHandler::ProxyOrNil {
+            block_arg: jit.get_opnd(block_arg_id),
+            ep: jit.get_opnd(ep_id),
+        },
+        BlockHandler::BlockArg => unreachable!("BlockArg in a direct call"),
     }
 }
 
@@ -1259,6 +1261,16 @@ fn gen_block_handler_opnd(asm: &mut Assembler, bh: lir::BlockHandler) -> Opnd {
     match bh {
         lir::BlockHandler::Iseq(blockiseq) => gen_block_handler_specval(asm, blockiseq),
         lir::BlockHandler::Proc(proc) => proc,
+        lir::BlockHandler::Proxy(ep) => {
+            let ep = asm.load_mem(ep);
+            asm.load(Opnd::mem(VALUE_BITS, ep, SIZEOF_VALUE_I32 * VM_ENV_DATA_INDEX_SPECVAL))
+        }
+        lir::BlockHandler::ProxyOrNil { block_arg, ep } => {
+            let ep = asm.load_mem(ep);
+            let specval = asm.load(Opnd::mem(VALUE_BITS, ep, SIZEOF_VALUE_I32 * VM_ENV_DATA_INDEX_SPECVAL));
+            asm.cmp(block_arg, Qnil.into());
+            asm.csel_e(VM_BLOCK_HANDLER_NONE.into(), specval)
+        }
     }
 }
 
@@ -1273,11 +1285,12 @@ fn gen_ccall_variadic(
     recv: Opnd,
     args: Vec<Opnd>,
     cme: *const rb_callable_method_entry_t,
-    block: Option<BlockHandler>,
+    block: Option<lir::BlockHandler>,
     state: &FrameState,
+    exit_state: &FrameState,
 ) -> lir::Opnd {
     gen_incr_counter(asm, Counter::variadic_cfunc_optimized_send_count);
-    gen_stack_overflow_check(jit, asm, function, state, state.stack_size());
+    gen_stack_overflow_check(jit, asm, function, exit_state, state.stack_size());
 
     let args_with_recv_len = args.len() + 1;
 
@@ -1299,11 +1312,9 @@ fn gen_ccall_variadic(
     asm.mov(Opnd::mem(64, NATIVE_BASE_PTR, jit.base_ptr_slot_native_base_ptr_offset()), SP);
     asm.stack_map(stack_map, jit_frame, state.depth);
 
-    let block_handler_specval = if let Some(BlockHandler::BlockIseq(blockiseq)) = block {
-        gen_block_handler_specval(asm, blockiseq)
-    } else {
-        VM_BLOCK_HANDLER_NONE.into()
-    };
+    let block_handler_specval = block
+        .map(|bh| gen_block_handler_opnd(asm, bh))
+        .unwrap_or_else(|| VM_BLOCK_HANDLER_NONE.into());
 
     gen_push_frame(asm, args_with_recv_len, state, ControlFrame {
         recv,
@@ -3388,6 +3399,32 @@ fn gen_cond_branch_has_type(jit: &mut JITState, asm: &mut Assembler, val: lir::O
 }
 
 /// Compile a type check with a side exit
+fn gen_guard_block_param_proxy_or_nil(
+    jit: &mut JITState,
+    asm: &mut Assembler,
+    function: &Function,
+    val: lir::Opnd,
+    recompile: Option<Recompile>,
+    state: &FrameState,
+) -> lir::Opnd {
+    let exit = side_exit_with_recompile(jit, function, state, SideExitReason::BlockArgNotNil, recompile);
+    let hir_block_id = asm.current_block().hir_block_id;
+    let rpo_idx = asm.current_block().rpo_index;
+    let hit_block = asm.new_block(hir_block_id, false, rpo_idx);
+    let hit_edge = Target::Block(Box::new(lir::BranchEdge { target: hit_block, args: vec![] }));
+
+    asm.cmp(val, Qnil.into());
+    asm.je(jit, hit_edge.clone());
+    asm.cmp(val, Opnd::Value(unsafe { rb_block_param_proxy }));
+    asm.jne(jit, exit);
+    asm.jmp(hit_edge);
+
+    asm.set_current_block(hit_block);
+    let lbl = jit.get_label(asm, hit_block, hir_block_id);
+    asm.write_label(lbl);
+    val
+}
+
 fn gen_guard_subclass(
     jit: &mut JITState,
     asm: &mut Assembler,

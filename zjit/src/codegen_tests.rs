@@ -12544,3 +12544,19 @@ fn test_guard_subclass_dispatch_and_invalidation() {
         [res1, res2, res3]
     "#), @r#"[[["Sub1", 1, 2, :base], ["Sub2", 2, 3, :base], ["Sub3", 3, 4, :base]], ["Sub1", 10, 999, :base], [["Sub1", 1, 2, :base], ["Sub2", 2, 102, :base], ["Sub3", 3, 4, :sub3]]]"#);
 }
+
+#[test]
+fn test_block_arg_proxy_forwarding_iseq_and_cfunc() {
+    assert_snapshot!(inspect(r#"
+        def inner_iseq(x) = block_given? ? yield(x) : :none
+        def fwd_iseq(x, &b) = inner_iseq(x, &b)
+        def fwd_cfunc(h, k, &b) = h.fetch(k, &b)
+        def fwd_def(x, &b) = inner_def(x, &b)
+        def inner_def(x) = [defined?(yield), block_given? ? yield(x) : nil]
+        r1 = [fwd_iseq(3) { |v| v * 2 }, fwd_iseq(3), fwd_iseq(4) { |v| v + 1 }, fwd_iseq(5)]
+        h = { a: 1 }
+        r2 = [fwd_cfunc(h, :a) { 99 }, fwd_cfunc(h, :b) { 99 }, fwd_cfunc(h, :a), fwd_cfunc(h, :b) { 77 }]
+        r3 = [fwd_def(2) { |v| v + 10 }, fwd_def(2)]
+        [r1, r2, r3]
+    "#), @r#"[[6, :none, 5, :none], [1, 99, 1, 77], [["yield", 12], [nil, nil]]]"#);
+}

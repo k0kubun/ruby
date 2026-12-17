@@ -920,6 +920,10 @@ pub enum BlockHandler {
     /// guarded Proc value, which becomes the callee frame's block handler
     /// (a Proc VALUE is itself a valid block handler).
     BlockArgProc(InsnId),
+    /// Block arg proven to be rb_block_param_proxy; the InsnId is the caller's LEP (GetEP).
+    BlockArgProxy(InsnId),
+    /// Block arg proven to be either nil or rb_block_param_proxy; (block_arg, caller LEP).
+    BlockArgProxyOrNil(InsnId, InsnId),
 }
 
 /// Identifier used by LoadField/StoreField/LoadArg for HIR dumps. Variants
@@ -973,6 +977,7 @@ pub struct CCallWithFrameData {
     pub cme: *const rb_callable_method_entry_t,
     pub name: ID,
     pub state: InsnId,
+    pub exit_state: InsnId,
     pub return_type: Type,
     pub elidable: bool,
     pub block: Option<BlockHandler>,
@@ -1083,6 +1088,7 @@ pub struct CCallVariadicData {
     pub cme: *const rb_callable_method_entry_t,
     pub name: ID,
     pub state: InsnId,
+    pub exit_state: InsnId,
     pub return_type: Type,
     pub elidable: bool,
     pub block: Option<BlockHandler>,
@@ -1452,6 +1458,8 @@ pub enum Insn {
     GuardType { val: InsnId, guard_type: Type, state: InsnId, recompile: Option<Recompile> },
     /// Side-exit if val is not an instance of `superclass` or one of its subclasses.
     GuardSubclass { val: InsnId, superclass: VALUE, super_depth: u16, reject_singleton: bool, state: InsnId, recompile: Option<Recompile> },
+    /// Side-exit if val is neither nil nor rb_block_param_proxy.
+    GuardBlockParamProxyOrNil { val: InsnId, state: InsnId, recompile: Option<Recompile> },
     /// Side-exit if val is not the expected Const.
     GuardBitEquals { val: InsnId, expected: Const, reason: Box<SideExitReason>, state: InsnId, recompile: Option<Recompile> },
     /// Side-exit if (val & mask) == 0
@@ -1620,6 +1628,7 @@ macro_rules! for_each_operand_impl {
             | Insn::ObjectAlloc { val, state }
             | Insn::GuardType { val, state, .. }
             | Insn::GuardSubclass { val, state, .. }
+            | Insn::GuardBlockParamProxyOrNil { val, state, .. }
             | Insn::GuardBitEquals { val, state, .. }
             | Insn::GuardAnyBitSet { val, state, .. }
             | Insn::GuardNoBitsSet { val, state, .. }
@@ -1758,8 +1767,15 @@ macro_rules! for_each_operand_impl {
             }
             Insn::PushInlineFrame { recv, state, exit_state, block, captured, .. } => {
                 $visit_one!(*recv);
-                if let Some(BlockHandler::BlockArgProc(id)) = &$($mut)? *block {
-                    $visit_one!(*id);
+                match &$($mut)? *block {
+                    Some(BlockHandler::BlockArgProc(id) | BlockHandler::BlockArgProxy(id)) => {
+                        $visit_one!(*id);
+                    }
+                    Some(BlockHandler::BlockArgProxyOrNil(arg_id, ep_id)) => {
+                        $visit_one!(*arg_id);
+                        $visit_one!(*ep_id);
+                    }
+                    _ => {}
                 }
                 $visit_one!(*state);
                 $visit_one!(*exit_state);
@@ -1773,8 +1789,15 @@ macro_rules! for_each_operand_impl {
             Insn::SendDirect(insn) => {
                 $visit_one!(insn.recv);
                 $visit_many!(insn.args);
-                if let Some(BlockHandler::BlockArgProc(id)) = &$($mut)? insn.block {
-                    $visit_one!(*id);
+                match &$($mut)? insn.block {
+                    Some(BlockHandler::BlockArgProc(id) | BlockHandler::BlockArgProxy(id)) => {
+                        $visit_one!(*id);
+                    }
+                    Some(BlockHandler::BlockArgProxyOrNil(arg_id, ep_id)) => {
+                        $visit_one!(*arg_id);
+                        $visit_one!(*ep_id);
+                    }
+                    _ => {}
                 }
                 $visit_one!(insn.state);
                 $visit_one!(insn.exit_state);
@@ -1782,12 +1805,34 @@ macro_rules! for_each_operand_impl {
             Insn::CCallWithFrame(insn) => {
                 $visit_one!(insn.recv);
                 $visit_many!(insn.args);
+                match &$($mut)? insn.block {
+                    Some(BlockHandler::BlockArgProc(id) | BlockHandler::BlockArgProxy(id)) => {
+                        $visit_one!(*id);
+                    }
+                    Some(BlockHandler::BlockArgProxyOrNil(arg_id, ep_id)) => {
+                        $visit_one!(*arg_id);
+                        $visit_one!(*ep_id);
+                    }
+                    _ => {}
+                }
                 $visit_one!(insn.state);
+                $visit_one!(insn.exit_state);
             }
             Insn::CCallVariadic(insn) => {
                 $visit_one!(insn.recv);
                 $visit_many!(insn.args);
+                match &$($mut)? insn.block {
+                    Some(BlockHandler::BlockArgProc(id) | BlockHandler::BlockArgProxy(id)) => {
+                        $visit_one!(*id);
+                    }
+                    Some(BlockHandler::BlockArgProxyOrNil(arg_id, ep_id)) => {
+                        $visit_one!(*arg_id);
+                        $visit_one!(*ep_id);
+                    }
+                    _ => {}
+                }
                 $visit_one!(insn.state);
+                $visit_one!(insn.exit_state);
             }
             Insn::InvokeBlock { args, state, .. } => {
                 $visit_many!(args);
@@ -2130,6 +2175,8 @@ impl Insn {
                 ),
             Insn::GuardSubclass { .. }
                 => Effect::read_write(abstract_heaps::Memory, abstract_heaps::Control),
+            Insn::GuardBlockParamProxyOrNil { .. }
+                => Effect::read_write(abstract_heaps::Empty, abstract_heaps::Control),
             Insn::GuardBitEquals { .. } => Effect::read_write(abstract_heaps::Empty, abstract_heaps::Control),
             Insn::GuardAnyBitSet { .. } => Effect::read_write(abstract_heaps::Empty, abstract_heaps::Control),
             Insn::GuardNoBitsSet { .. } => Effect::read_write(abstract_heaps::Empty, abstract_heaps::Control),
@@ -2201,6 +2248,8 @@ impl<'a> InsnPrinter<'a> {
     fn block_handler(&self, block: &BlockHandler) -> String {
         match block {
             BlockHandler::BlockArgProc(proc_id) => format!("&{proc_id}"),
+            BlockHandler::BlockArgProxy(ep_id) => format!("&proxy({ep_id})"),
+            BlockHandler::BlockArgProxyOrNil(arg_id, ep_id) => format!("&proxy_or_nil({arg_id}, {ep_id})"),
             BlockHandler::BlockIseq(blockiseq) => format!("{:p}", self.ptr_map.map_ptr(*blockiseq)),
             BlockHandler::BlockArg => "&block".to_string(),
         }
@@ -2472,8 +2521,8 @@ impl<'a> std::fmt::Display for InsnPrinter<'a> {
                         write!(f, "Send {recv}, {:p}, :{}", self.ptr_map.map_ptr(blockiseq), ruby_call_method_name(*cd))?,
                     Some(BlockHandler::BlockArg) =>
                         write!(f, "Send {recv}, &block, :{}", ruby_call_method_name(*cd))?,
-                    Some(BlockHandler::BlockArgProc(_)) =>
-                        unreachable!("BlockArgProc is not sent through Send"),
+                    Some(BlockHandler::BlockArgProc(_) | BlockHandler::BlockArgProxy(_) | BlockHandler::BlockArgProxyOrNil(_, _)) =>
+                        unreachable!("specialized block arg is not sent through Send"),
                     None =>
                         write!(f, "Send {recv}, :{}", ruby_call_method_name(*cd))?,
                 }
@@ -2566,6 +2615,13 @@ impl<'a> std::fmt::Display for InsnPrinter<'a> {
             Insn::GuardSubclass { val, superclass, recompile, .. } => {
                 let class_name = get_class_name(*superclass);
                 write!(f, "GuardSubclass {val}, {class_name}@{:p}", self.ptr_map.map_ptr(superclass.as_ptr::<VALUE>()))?;
+                if recompile.is_some() {
+                    write!(f, " recompile")?;
+                }
+                return Ok(())
+            },
+            Insn::GuardBlockParamProxyOrNil { val, recompile, .. } => {
+                write!(f, "GuardBlockParamProxyOrNil {val}")?;
                 if recompile.is_some() {
                     write!(f, " recompile")?;
                 }
@@ -4053,6 +4109,7 @@ impl Function {
             Insn::CheckMatch { .. } => types::BasicObject,
             Insn::GuardType { val, guard_type, .. } => self.type_of(*val).intersection(*guard_type),
             Insn::GuardSubclass { val, .. } => self.type_of(*val).intersection(types::HeapBasicObject),
+            Insn::GuardBlockParamProxyOrNil { val, .. } => self.type_of(*val),
             Insn::RefineType { val, new_type, .. } => self.type_of(*val).intersection(*new_type),
             Insn::GuardBitEquals { val, expected, .. } => self.type_of(*val).intersection(Type::from_const(*expected)),
             Insn::GuardAnyBitSet { val, .. } => self.type_of(*val),
@@ -4369,6 +4426,7 @@ impl Function {
         match self.insns[id] {
             Insn::GuardType { val, .. }
             | Insn::GuardSubclass { val, .. }
+            | Insn::GuardBlockParamProxyOrNil { val, .. }
             | Insn::GuardBitEquals { val, .. }
             | Insn::GuardAnyBitSet { val, .. }
             | Insn::GuardNoBitsSet { val, .. }
@@ -5099,7 +5157,7 @@ impl Function {
         match def_type {
             VM_METHOD_TYPE_ISEQ => !unspecializable_call_type(flags & !VM_CALL_ARGS_BLOCKARG),
             VM_METHOD_TYPE_BMETHOD => !has_block && !unspecializable_call_type(flags),
-            VM_METHOD_TYPE_CFUNC => !unspecializable_c_call_type(flags) && !unsafe { rb_zjit_method_tracing_currently_enabled() },
+            VM_METHOD_TYPE_CFUNC => !unspecializable_c_call_type(flags & !VM_CALL_ARGS_BLOCKARG) && !unsafe { rb_zjit_method_tracing_currently_enabled() },
             VM_METHOD_TYPE_IVAR => !has_block && argc == 0,
             VM_METHOD_TYPE_ATTRSET => !has_block && argc == 1 && (flags & VM_CALL_KWARG == 0),
             _ => false,
@@ -5534,10 +5592,18 @@ impl Function {
                             _ => panic!("Expected Send instruction"),
                         };
                         let mut stripped_block_arg = false;
-                        if send_block == Some(BlockHandler::BlockArg) && def_type == VM_METHOD_TYPE_ISEQ {
+                        let can_handle_cfunc_block_arg = def_type == VM_METHOD_TYPE_CFUNC
+                            && !unsafe { rb_zjit_method_tracing_currently_enabled() }
+                            && !unspecializable_c_call_type(flags & !VM_CALL_ARGS_BLOCKARG)
+                            && {
+                                let cfunc = unsafe { get_cme_def_body_cfunc(cme) };
+                                let cfunc_argc = unsafe { get_mct_argc(cfunc) };
+                                cfunc_argc == -1 || (cfunc_argc >= 0 && unsafe { vm_ci_argc(ci) } == cfunc_argc as u32)
+                            };
+                        if send_block == Some(BlockHandler::BlockArg) && (def_type == VM_METHOD_TYPE_ISEQ || can_handle_cfunc_block_arg) {
                             // Reject complex argument passing before emitting any block-arg guard;
                             // a guard in front of a send that stays dynamic gates nothing.
-                            if unspecializable_call_type(flags & !VM_CALL_ARGS_BLOCKARG) {
+                            if def_type == VM_METHOD_TYPE_ISEQ && unspecializable_call_type(flags & !VM_CALL_ARGS_BLOCKARG) {
                                 self.count_complex_call_features(block, insn_id, flags, state);
                                 self.set_dynamic_send_reason(insn_id, ComplexArgPass);
                                 self.push_insn_id(block, insn_id); continue;
@@ -5548,17 +5614,22 @@ impl Function {
                                 let statically_nil = self.is_a(block_arg, types::NilClass);
                                 let block_arg_profiled_type = self.profiled_type_of_at(block_arg, state);
                                 let profiled_nil = block_arg_profiled_type.map_or(false, |pt| pt.is_nil());
+                                let proxy_val = unsafe { rb_block_param_proxy };
+                                let proxy_class = proxy_val.class_of();
+                                let is_proxy_pt = |pt: ProfiledType| !pt.is_empty() && !pt.flags().is_immediate() && pt.class() == proxy_class;
+                                let frame_iseq = self.frame_state_iseq(state);
+                                let local_iseq = unsafe { rb_get_iseq_body_local_iseq(frame_iseq) };
+                                let local_is_method = unsafe { rb_get_iseq_body_type(local_iseq) } == ISEQ_TYPE_METHOD;
+                                let block_arg_summary = self.profiles.as_ref().map(|p| self.profile_summary(p, block_arg, state));
+                                let profiled_proxy = local_is_method
+                                    && block_arg_profiled_type.is_some_and(is_proxy_pt);
+                                let profiled_proxy_or_nil = local_is_method
+                                    && block_arg_summary.as_ref().is_some_and(|summary| {
+                                        (summary.is_polymorphic() || summary.is_skewed_polymorphic())
+                                            && summary.buckets().iter().filter(|pt| !pt.is_empty()).all(|&pt| pt.is_nil() || is_proxy_pt(pt))
+                                    });
                                 if statically_nil || profiled_nil {
                                     if !statically_nil {
-                                        // Guard needed when relying on profiled type. Uses the original
-                                        // `state` so a side exit re-executes the send with the block
-                                        // arg still on the VM stack.
-                                        //
-                                        // Recompile on exit so a site that starts seeing non-nil
-                                        // blocks re-profiles the block arg and drops this speculation
-                                        // (falling back to a dynamic send) instead of paying the guard
-                                        // side exit repeatedly. This matches the receiver GuardType
-                                        // below.
                                         self.push_insn(block, Insn::GuardBitEquals {
                                             val: block_arg,
                                             expected: Const::Value(Qnil),
@@ -5567,18 +5638,13 @@ impl Function {
                                             recompile: Some(Recompile),
                                         });
                                     }
-                                    // Strip nil block arg and treat as no block
                                     args = args[..args.len() - 1].to_vec();
                                     send_block = None;
                                     has_block = false;
                                     stripped_block_arg = true;
-                                    // Frame state for the direct send only: the block arg is removed
-                                    // from the stack so the callee frame is laid out correctly.
                                     let new_state = self.frame_state(state).with_replaced_args(&args, original_argc);
                                     send_frame_state = self.push_insn(block, Insn::Snapshot { state: Box::new(new_state) });
                                 } else if block_arg_profiled_type.is_some_and(|pt| pt.is_proc()) {
-                                    // Guard the Proc and pass it through as the callee frame's
-                                    // specval.
                                     let guarded = self.guard_type_recompile(
                                         block, block_arg,
                                         Type::from_profiled_type(block_arg_profiled_type.unwrap()),
@@ -5589,8 +5655,36 @@ impl Function {
                                     stripped_block_arg = true;
                                     let new_state = self.frame_state(state).with_replaced_args(&args, original_argc);
                                     send_frame_state = self.push_insn(block, Insn::Snapshot { state: Box::new(new_state) });
+                                } else if profiled_proxy {
+                                    self.push_insn(block, Insn::GuardBitEquals {
+                                        val: block_arg,
+                                        expected: Const::Value(proxy_val),
+                                        reason: Box::new(SideExitReason::BlockArgNotNil),
+                                        state,
+                                        recompile: Some(Recompile),
+                                    });
+                                    let ep = self.get_ep(block, get_lvar_level(frame_iseq));
+                                    self.insn_types[ep] = self.infer_type(ep);
+                                    _ = args.pop();
+                                    send_block = Some(BlockHandler::BlockArgProxy(ep));
+                                    stripped_block_arg = true;
+                                    let new_state = self.frame_state(state).with_replaced_args(&args, original_argc);
+                                    send_frame_state = self.push_insn(block, Insn::Snapshot { state: Box::new(new_state) });
+                                } else if profiled_proxy_or_nil {
+                                    let guarded = self.push_insn(block, Insn::GuardBlockParamProxyOrNil {
+                                        val: block_arg,
+                                        state,
+                                        recompile: Some(Recompile),
+                                    });
+                                    self.insn_types[guarded] = self.infer_type(guarded);
+                                    let ep = self.get_ep(block, get_lvar_level(frame_iseq));
+                                    self.insn_types[ep] = self.infer_type(ep);
+                                    _ = args.pop();
+                                    send_block = Some(BlockHandler::BlockArgProxyOrNil(guarded, ep));
+                                    stripped_block_arg = true;
+                                    let new_state = self.frame_state(state).with_replaced_args(&args, original_argc);
+                                    send_frame_state = self.push_insn(block, Insn::Snapshot { state: Box::new(new_state) });
                                 } else {
-                                    // Can't prove block arg is nil or a Proc
                                     self.set_dynamic_send_reason(insn_id, SendBlockArgNotNil);
                                     self.push_insn_id(block, insn_id); continue;
                                 }
@@ -5953,7 +6047,9 @@ impl Function {
                                 cd: *const rb_call_data,
                                 send_block: Option<BlockHandler>,
                                 args: Vec<InsnId>,
+                                send_frame_state: InsnId,
                                 state: InsnId,
+                                stripped_block_arg: bool,
                                 recv_class: VALUE,
                                 recv_guard: Option<(VALUE, u16, bool)>,
                                 profiled_type: Option<ProfiledType>,
@@ -5965,24 +6061,21 @@ impl Function {
                                 let argc = unsafe { vm_ci_argc(call_info) };
                                 let method_id = unsafe { rb_vm_ci_mid(call_info) };
 
-                                let ci_flags = unsafe { vm_ci_flag(call_info) };
+                                let raw_ci_flags = unsafe { vm_ci_flag(call_info) };
+                                let ci_flags = if stripped_block_arg { raw_ci_flags & !VM_CALL_ARGS_BLOCKARG } else { raw_ci_flags };
                                 // When seeing &block argument, fall back to dynamic dispatch for now
-                                // TODO: Support block forwarding
                                 if unspecializable_c_call_type(ci_flags) {
                                     // Only count features NOT already counted in type_specialize.
                                     if !unspecializable_call_type(ci_flags) {
-                                        fun.count_complex_call_features(block, send_insn_id, ci_flags, state);
+                                        fun.count_complex_call_features(block, send_insn_id, raw_ci_flags, state);
                                     }
                                     fun.set_dynamic_send_reason(send_insn_id, ComplexArgPass);
                                     return Err(());
                                 }
 
-                                let blockiseq = match send_block {
-                                    Some(BlockHandler::BlockArg) => unreachable!("unsupported &block should have been filtered out"),
-                                    Some(BlockHandler::BlockArgProc(_)) => unreachable!("BlockArgProc is only built for ISEQ callees"),
-                                    Some(BlockHandler::BlockIseq(blockiseq)) => Some(blockiseq),
-                                    None => None,
-                                };
+                                if matches!(send_block, Some(BlockHandler::BlockArg)) {
+                                    unreachable!("unsupported &block should have been filtered out");
+                                }
 
                                 let cfunc = unsafe { get_cme_def_body_cfunc(cme) };
                                 // Find the `argc` (arity) of the C method, which describes the parameters it expects
@@ -5997,7 +6090,7 @@ impl Function {
                                 }
                                 let props = props.unwrap_or_default();
                                 let return_type = props.return_type;
-                                let elidable = match blockiseq {
+                                let elidable = match send_block {
                                     Some(_) => false, // Don't consider cfuncs with block arguments as elidable for now
                                     None => props.elidable,
                                 };
@@ -6033,7 +6126,7 @@ impl Function {
                                         }
 
                                         // Try inlining the cfunc into HIR. Only inline if we don't have a block argument
-                                        if blockiseq.is_none() {
+                                        if send_block.is_none() {
                                             let tmp_block = fun.new_block(u32::MAX);
                                             if let Some(replacement) = (props.inline)(fun, tmp_block, recv, &args, state) {
                                                 // Copy contents of tmp_block to block
@@ -6069,10 +6162,11 @@ impl Function {
                                             args,
                                             cme,
                                             name,
-                                            state,
+                                            state: send_frame_state,
+                                            exit_state: state,
                                             return_type,
                                             elidable,
-                                            block: blockiseq.map(BlockHandler::BlockIseq),
+                                            block: send_block,
                                         })));
                                         fun.insn_types[ccall] = fun.infer_type(ccall);
                                         fun.make_equal_to(send_insn_id, ccall);
@@ -6103,7 +6197,7 @@ impl Function {
                                         }
 
                                         // Try inlining the cfunc into HIR. Only inline if we don't have a block argument
-                                        if blockiseq.is_none() {
+                                        if send_block.is_none() {
                                             let tmp_block = fun.new_block(u32::MAX);
                                             if let Some(replacement) = (props.inline)(fun, tmp_block, recv, &args, state) {
                                                 // Copy contents of tmp_block to block
@@ -6139,10 +6233,11 @@ impl Function {
                                             args,
                                             cme,
                                             name: method_id,
-                                            state,
+                                            state: send_frame_state,
+                                            exit_state: state,
                                             return_type,
                                             elidable,
-                                            block: blockiseq.map(BlockHandler::BlockIseq),
+                                            block: send_block,
                                         })));
                                         fun.insn_types[ccall] = fun.infer_type(ccall);
                                         fun.make_equal_to(send_insn_id, ccall);
@@ -6161,7 +6256,7 @@ impl Function {
                                 ReceiverGuard::Subclass { superclass, super_depth, reject_singleton } => Some((superclass, super_depth, reject_singleton)),
                                 _ => None,
                             };
-                            if reduce_send_to_ccall(self, block, insn_id, recv, cd, send_block, args, state, klass, subclass_guard, profiled_type, is_subclass, cme, lookup_cme).is_ok() {
+                            if reduce_send_to_ccall(self, block, insn_id, recv, cd, send_block, args, send_frame_state, state, stripped_block_arg, klass, subclass_guard, profiled_type, is_subclass, cme, lookup_cme).is_ok() {
                                 continue;
                             }
 
@@ -6437,6 +6532,7 @@ impl Function {
                                             cme: super_cme,
                                             name,
                                             state,
+                                            exit_state: state,
                                             return_type,
                                             elidable,
                                             block: None,
@@ -6483,6 +6579,7 @@ impl Function {
                                             cme: super_cme,
                                             name,
                                             state,
+                                            exit_state: state,
                                             return_type,
                                             elidable,
                                             block: None,
@@ -7748,6 +7845,7 @@ impl Function {
                 match &self.insns[canonical_id] {
                     Insn::GuardType      { val:  src, .. }
                     | Insn::GuardSubclass { val: src, .. }
+                    | Insn::GuardBlockParamProxyOrNil { val: src, .. }
                     | Insn::GuardBitEquals { val:  src, .. }
                     | Insn::GuardAnyBitSet { val:  src, .. }
                     | Insn::GuardNoBitsSet { val:  src, .. }
@@ -9096,6 +9194,7 @@ impl Function {
             | Insn::Throw { val, .. }
             | Insn::GuardType { val, .. }
             | Insn::GuardSubclass { val, .. }
+            | Insn::GuardBlockParamProxyOrNil { val, .. }
             | Insn::ToArray { val, .. }
             | Insn::ToNewArray { val, .. }
             | Insn::Defined { v: val, .. }
@@ -9127,8 +9226,14 @@ impl Function {
             }
             Insn::PushInlineFrame { recv, block, .. } => {
                 self.assert_subtype(insn_id, recv, types::BasicObject)?;
-                if let Some(BlockHandler::BlockArgProc(proc_id)) = block {
-                    self.assert_subtype(insn_id, proc_id, Type::from_class(unsafe { rb_cProc }))?;
+                match block {
+                    Some(BlockHandler::BlockArgProc(proc_id)) => self.assert_subtype(insn_id, proc_id, Type::from_class(unsafe { rb_cProc }))?,
+                    Some(BlockHandler::BlockArgProxy(ep_id)) => self.assert_subtype(insn_id, ep_id, types::CPtr)?,
+                    Some(BlockHandler::BlockArgProxyOrNil(arg_id, ep_id)) => {
+                        self.assert_subtype(insn_id, arg_id, types::BasicObject)?;
+                        self.assert_subtype(insn_id, ep_id, types::CPtr)?;
+                    }
+                    _ => {}
                 }
                 Ok(())
             }
@@ -9151,8 +9256,14 @@ impl Function {
                 for &arg in &insn.args {
                     self.assert_subtype(insn_id, arg, types::BasicObject)?;
                 }
-                if let Some(BlockHandler::BlockArgProc(proc_id)) = insn.block {
-                    self.assert_subtype(insn_id, proc_id, Type::from_class(unsafe { rb_cProc }))?;
+                match insn.block {
+                    Some(BlockHandler::BlockArgProc(proc_id)) => self.assert_subtype(insn_id, proc_id, Type::from_class(unsafe { rb_cProc }))?,
+                    Some(BlockHandler::BlockArgProxy(ep_id)) => self.assert_subtype(insn_id, ep_id, types::CPtr)?,
+                    Some(BlockHandler::BlockArgProxyOrNil(arg_id, ep_id)) => {
+                        self.assert_subtype(insn_id, arg_id, types::BasicObject)?;
+                        self.assert_subtype(insn_id, ep_id, types::CPtr)?;
+                    }
+                    _ => {}
                 }
                 Ok(())
             }
@@ -9161,12 +9272,30 @@ impl Function {
                 for &arg in &insn.args {
                     self.assert_subtype(insn_id, arg, types::BasicObject)?;
                 }
+                match insn.block {
+                    Some(BlockHandler::BlockArgProc(proc_id)) => self.assert_subtype(insn_id, proc_id, Type::from_class(unsafe { rb_cProc }))?,
+                    Some(BlockHandler::BlockArgProxy(ep_id)) => self.assert_subtype(insn_id, ep_id, types::CPtr)?,
+                    Some(BlockHandler::BlockArgProxyOrNil(arg_id, ep_id)) => {
+                        self.assert_subtype(insn_id, arg_id, types::BasicObject)?;
+                        self.assert_subtype(insn_id, ep_id, types::CPtr)?;
+                    }
+                    _ => {}
+                }
                 Ok(())
             }
             Insn::CCallVariadic(ref insn) => {
                 self.assert_subtype(insn_id, insn.recv, types::BasicObject)?;
                 for &arg in &insn.args {
                     self.assert_subtype(insn_id, arg, types::BasicObject)?;
+                }
+                match insn.block {
+                    Some(BlockHandler::BlockArgProc(proc_id)) => self.assert_subtype(insn_id, proc_id, Type::from_class(unsafe { rb_cProc }))?,
+                    Some(BlockHandler::BlockArgProxy(ep_id)) => self.assert_subtype(insn_id, ep_id, types::CPtr)?,
+                    Some(BlockHandler::BlockArgProxyOrNil(arg_id, ep_id)) => {
+                        self.assert_subtype(insn_id, arg_id, types::BasicObject)?;
+                        self.assert_subtype(insn_id, ep_id, types::CPtr)?;
+                    }
+                    _ => {}
                 }
                 Ok(())
             }
@@ -10692,11 +10821,9 @@ fn add_iseq_to_hir(
                         // Similar to gen_is_block_given
                         Insn::Const { val: Const::Value(Qnil) }
                     } else {
-                        if op_type == DEFINED_YIELD && local_iseq == iseq && matches!(mode, AddIseqMode::Inlined { .. }) {
-                            // If we are inlining a method that has a block (literal blockiseq or
-                            // a &proc argument), we can fold Defined(DEFINED_YIELD).
-                            // This doesn't apply to inlined blocks (local_iseq != iseq), whose `yield` goes to the
-                            // block of the enclosing method frame instead of a block passed to the inlined frame.
+                        if op_type == DEFINED_YIELD && local_iseq == iseq && matches!(mode, AddIseqMode::Inlined { block: None | Some(BlockHandler::BlockIseq(_) | BlockHandler::BlockArgProc(_)), .. }) {
+                            // If we are inlining a method that has a statically-known block presence
+                            // (none, literal blockiseq, or &proc), we can fold Defined(DEFINED_YIELD).
                             let has_block = matches!(mode, AddIseqMode::Inlined { block: Some(_), .. });
                             if has_block {
                                 Insn::Const { val: Const::Value(pushval) }
