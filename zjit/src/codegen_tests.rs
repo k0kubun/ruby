@@ -13123,6 +13123,42 @@ fn test_regression_stub_frame_block_code_cleared_for_gc() {
 }
 
 #[test]
+fn test_opt_send_static_symbol_dispatch() {
+    assert_snapshot!(inspect(r#"
+        class V
+          attr_accessor :tag
+          def initialize = (@tag = 0)
+          def a(x) = x + 1
+          def b(x) = x * 2
+          def c(x) = x - 3
+          def fwd_target(*a) = a
+          def fwd(...) = fwd_target(...)
+          private def secret(x) = x + 100
+          def dispatch(m, x) = send(m, x)
+          def dispatch_dunder(m, x) = __send__(m, x)
+        end
+        v = V.new
+        out = [
+          v.dispatch(:a, 5),
+          v.dispatch(:b, 5),
+          v.dispatch(:a, 6),
+          v.dispatch(:secret, 5),
+          v.dispatch(:c, 10),
+          v.dispatch("a", 5),
+          v.dispatch_dunder(:tag=, 42),
+          v.send(:tag),
+          v.send(:send, :a, 9),
+          v.send(:fwd, 1, 2),
+        ]
+        V.define_method(:a) { |x| x + 1000 }
+        out << v.dispatch(:a, 5)
+        V.define_method(:send) { |m, x| [:overridden, m, x] }
+        out << v.dispatch(:b, 5)
+        out
+    "#), @"[6, 10, 7, 105, 7, 6, 42, 42, 10, [1, 2], 1005, [:overridden, :b, 5]]");
+}
+
+#[test]
 fn test_string_setbyte_chilled_literal() {
     assert_snapshot!(inspect(r#"
         Warning[:deprecated] = true
