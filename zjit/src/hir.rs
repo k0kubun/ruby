@@ -6349,7 +6349,17 @@ impl Function {
         }
 
         // Check callee bytecode size against threshold.
-        let callee_size = unsafe { get_iseq_encoded_size(callee_iseq) } as usize;
+        // Optional keyword defaults emit checkkeyword/branchif prologues that fold away at
+        // SendDirect call sites (where kw_bits is constant), and wide keyword signatures also
+        // spill arguments to the native stack unless inlined.
+        let mut callee_size = unsafe { get_iseq_encoded_size(callee_iseq) } as usize;
+        let params = unsafe { callee_iseq.params() };
+        if params.flags.has_kw() && !params.flags.has_kwrest() {
+            let kw_num = unsafe { rb_get_iseq_body_param_kw_num(callee_iseq) } as usize;
+            let kw_required = unsafe { rb_get_iseq_body_param_kw_required_num(callee_iseq) } as usize;
+            let kw_optional = kw_num.saturating_sub(kw_required);
+            callee_size = callee_size.saturating_sub(kw_optional * 7);
+        }
         if callee_size > threshold {
             incr_counter!(inline_reject_too_large);
             return false;

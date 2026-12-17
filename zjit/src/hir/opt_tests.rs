@@ -31507,4 +31507,29 @@ mod hir_opt_tests {
           Return v56
         ");
     }
+
+    #[test]
+    fn test_inline_optional_kw_callee_over_raw_threshold() {
+        eval("
+            class KwNode
+              DEFAULT = [].freeze
+              def initialize(a: nil, b: DEFAULT, c: DEFAULT, d: DEFAULT, e: nil, f: nil)
+                @a = a
+                @b = b
+                @c = c
+                @d = d
+                @e = e
+                @f = f
+              end
+              def self.make(a, b, c, d, e, f)
+                self.new(a: a, b: b, c: c, d: d, e: e, f: f)
+              end
+            end
+            KwNode.make(1, 2, 3, 4, 5, 6)
+            KwNode.make(1, 2, 3, 4, 5, 6)
+        ");
+        let hir = hir_string_proc("KwNode.method(:make)");
+        assert!(hir.contains("PushInlineFrame :initialize"), "{hir}");
+        assert!(!hir.contains("SendDirect"), "{hir}");
+    }
 }
