@@ -832,6 +832,10 @@ fn gen_insn(cb: &mut CodeBlock, jit: &mut JITState, asm: &mut Assembler, functio
             let val_type = function.type_of(val);
             gen_guard_type(jit, asm, function, opnd!(val), val_type, guard_type, recompile, &function.frame_state(state))
         }
+        &Insn::GuardSubclass { val, superclass, super_depth, reject_singleton, state, recompile } => {
+            let val_type = function.type_of(val);
+            gen_guard_subclass(jit, asm, function, opnd!(val), val_type, superclass, super_depth, reject_singleton, recompile, &function.frame_state(state))
+        }
         &Insn::GuardBitEquals { val, expected, ref reason, state, recompile } => gen_guard_bit_equals(jit, asm, function, opnd!(val), expected, **reason, recompile, &function.frame_state(state)),
         &Insn::GuardAnyBitSet { val, mask, ref reason, state, recompile, .. } => gen_guard_any_bit_set(jit, asm, function, opnd!(val), mask, **reason, recompile, &function.frame_state(state)),
         &Insn::GuardNoBitsSet { val, mask, ref reason, state, .. } => gen_guard_no_bits_set(jit, asm, function, opnd!(val), mask, **reason, &function.frame_state(state)),
@@ -1116,6 +1120,9 @@ pub fn split_patch_point(asm: &mut Assembler, target: &Target, invariant: Invari
             }
             Invariant::MethodRedefined { klass: _, method: _, cme } => {
                 track_cme_assumption(cme, code_ptr, side_exit_ptr, version);
+            }
+            Invariant::SubclassMethodRedefined { superclass, method } => {
+                crate::invariants::track_subclass_method_redefined_assumption(superclass, method, code_ptr, side_exit_ptr, version);
             }
             Invariant::StableConstantNames { const_path, cref } => {
                 track_stable_constant_names_assumption(const_path, cref, code_ptr, side_exit_ptr, version);
@@ -3381,6 +3388,59 @@ fn gen_cond_branch_has_type(jit: &mut JITState, asm: &mut Assembler, val: lir::O
 }
 
 /// Compile a type check with a side exit
+fn gen_guard_subclass(
+    jit: &mut JITState,
+    asm: &mut Assembler,
+    function: &Function,
+    val: lir::Opnd,
+    val_type: Type,
+    superclass: VALUE,
+    super_depth: u16,
+    reject_singleton: bool,
+    recompile: Option<Recompile>,
+    state: &FrameState,
+) -> lir::Opnd {
+    let exit = side_exit_with_recompile(jit, function, state, SideExitReason::GuardType(types::HeapBasicObject), recompile);
+    let val = asm.load_mem(val);
+
+    if !val_type.is_subtype(types::HeapBasicObject) {
+        asm.test(val, Opnd::UImm(RUBY_IMMEDIATE_MASK.into()));
+        asm.jnz(jit, exit.clone());
+        asm.cmp(val, Qfalse.into());
+        asm.je(jit, exit.clone());
+    }
+
+    let klass = asm.load(Opnd::mem(VALUE_BITS, val, RUBY_OFFSET_RBASIC_KLASS));
+    if reject_singleton {
+        let flags = asm.load(Opnd::mem(VALUE_BITS, klass, RUBY_OFFSET_RBASIC_FLAGS));
+        asm.test(flags, Opnd::UImm(u64::try_from(RUBY_FL_SINGLETON).unwrap()));
+        asm.jnz(jit, exit.clone());
+    }
+
+    let hir_block_id = asm.current_block().hir_block_id;
+    let rpo_idx = asm.current_block().rpo_index;
+    let hit_block = asm.new_block(hir_block_id, false, rpo_idx);
+    let hit_edge = Target::Block(Box::new(lir::BranchEdge { target: hit_block, args: vec![] }));
+
+    asm.cmp(klass, Opnd::Value(superclass));
+    asm.je(jit, hit_edge.clone());
+
+    let depth = asm.load(Opnd::mem(16, klass, RCLASS_OFFSET_PRIME_SUPERCLASS_DEPTH as i32));
+    asm.cmp(depth, Opnd::UImm(super_depth.into()));
+    asm.jbe(jit, exit.clone());
+
+    let superclasses = asm.load(Opnd::mem(VALUE_BITS, klass, RCLASS_OFFSET_PRIME_SUPERCLASSES as i32));
+    let ancestor = asm.load(Opnd::mem(VALUE_BITS, superclasses, (usize::from(super_depth) * SIZEOF_VALUE) as i32));
+    asm.cmp(ancestor, Opnd::Value(superclass));
+    asm.jne(jit, exit);
+    asm.jmp(hit_edge);
+
+    asm.set_current_block(hit_block);
+    let lbl = jit.get_label(asm, hit_block, hir_block_id);
+    asm.write_label(lbl);
+    val
+}
+
 fn gen_guard_type(jit: &mut JITState, asm: &mut Assembler, function: &Function, val: lir::Opnd, val_type: Type, guard_type: Type, recompile: Option<Recompile>, state: &FrameState) -> lir::Opnd {
     let is_known_heap_basic_object = val_type.is_subtype(types::HeapBasicObject);
     gen_incr_counter(asm, Counter::guard_type_count);

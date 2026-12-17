@@ -2116,6 +2116,8 @@ pub type ruby_rstruct_flags = usize;
 pub const ROBJECT_OFFSET_AS_HEAP_FIELDS: jit_bindgen_constants = 16;
 pub const ROBJECT_OFFSET_AS_ARY: jit_bindgen_constants = 16;
 pub const RCLASS_OFFSET_PRIME_FIELDS_OBJ: jit_bindgen_constants = 40;
+pub const RCLASS_OFFSET_PRIME_SUPERCLASS_DEPTH: jit_bindgen_constants = 144;
+pub const RCLASS_OFFSET_PRIME_SUPERCLASSES: jit_bindgen_constants = 88;
 pub const TDATA_OFFSET_FIELDS_OBJ: jit_bindgen_constants = 16;
 pub const RUBY_OFFSET_RHASH_IFNONE: jit_bindgen_constants = 16;
 pub const RUBY_OFFSET_RHASH_AR_HINT: jit_bindgen_constants = 24;
@@ -2512,6 +2514,21 @@ unsafe extern "C" {
     pub fn rb_zjit_iseq_cref_rebound_p(iseq: *const rb_iseq_t) -> bool;
     pub fn rb_zjit_cref_may_search_class_p(cref: *const rb_cref_t, klass: VALUE) -> bool;
     pub fn rb_zjit_weak_references_new() -> VALUE;
+    pub fn rb_zjit_common_superclass(classes: *const VALUE, count: usize) -> VALUE;
+    pub fn rb_zjit_class_superclass_depth(klass: VALUE) -> u16;
+    pub fn rb_zjit_class_singleton_p(klass: VALUE) -> bool;
+    pub fn rb_zjit_class_super_walk_start(klass: VALUE) -> VALUE;
+    pub fn rb_zjit_class_raw_super(klass: VALUE) -> VALUE;
+    pub fn rb_zjit_class_has_method_override_p(
+        superclass: VALUE,
+        mid: ID,
+        expected_cme: *const rb_callable_method_entry_t,
+    ) -> bool;
+    pub fn rb_zjit_widen_superclass(
+        lca: VALUE,
+        mid: ID,
+        expected_cme: *const rb_callable_method_entry_t,
+    ) -> VALUE;
     pub fn rb_nil_to_s(obj: VALUE) -> VALUE;
     pub fn rb_true_to_s(obj: VALUE) -> VALUE;
     pub fn rb_false_to_s(obj: VALUE) -> VALUE;

@@ -144,6 +144,9 @@ pub struct Invariants {
     /// will have no singleton class.
     no_singleton_class_patch_points: HashMap<VALUE, HashSet<PatchPoint>>,
 
+    /// Map from method ID -> superclass -> patch points assuming no subclass overrides the method.
+    subclass_method_patch_points: HashMap<ID, HashMap<VALUE, HashSet<PatchPoint>>>,
+
     /// Set of patch points that assume only the root box is active
     root_box_patch_points: HashSet<PatchPoint>,
 
@@ -157,6 +160,7 @@ impl Invariants {
         self.update_no_ep_escape_iseq_patch_points();
         self.update_cme_patch_points();
         self.update_no_singleton_class_patch_points();
+        self.update_subclass_method_patch_points();
         self.update_constant_state_patch_points();
         self.update_iseq_crefs();
     }
@@ -194,6 +198,10 @@ impl Invariants {
     /// Forget a class when freeing it. See [Self::forget_iseq] for reasoning.
     pub fn forget_klass(&mut self, klass: VALUE) {
         self.no_singleton_class_patch_points.remove(&klass);
+        self.subclass_method_patch_points.retain(|_, by_class| {
+            by_class.remove(&klass);
+            !by_class.is_empty()
+        });
     }
 
     /// Update ISEQ references in Invariants::no_ep_escape_iseq_patch_points
@@ -228,6 +236,16 @@ impl Invariants {
             })
             .collect();
         self.no_singleton_class_patch_points = updated_no_singleton_class_patch_points;
+    }
+
+    fn update_subclass_method_patch_points(&mut self) {
+        for by_class in self.subclass_method_patch_points.values_mut() {
+            let updated = std::mem::take(by_class)
+                .into_iter()
+                .map(|(klass, patch_points)| (unsafe { rb_gc_location(klass) }, patch_points))
+                .collect();
+            *by_class = updated;
+        }
     }
 
     /// Update crefs in Invariants::constant_state_patch_points. They are all alive since
@@ -434,6 +452,71 @@ pub fn track_stable_constant_names_assumption(
             kept: false,
         });
     }
+}
+
+/// Track a patch point assuming no subclass of `superclass` overrides `method`.
+pub fn track_subclass_method_redefined_assumption(
+    superclass: VALUE,
+    method: ID,
+    patch_point_ptr: CodePtr,
+    side_exit_ptr: CodePtr,
+    version: IseqVersionRef,
+) {
+    let invariants = ZJITState::get_invariants();
+    invariants.subclass_method_patch_points
+        .entry(method)
+        .or_default()
+        .entry(superclass)
+        .or_default()
+        .insert(PatchPoint::new(patch_point_ptr, side_exit_ptr, version));
+}
+
+/// Called from vm_method.c when a method cache is cleared on `klass` for `mid`.
+#[unsafe(no_mangle)]
+pub extern "C" fn rb_zjit_method_cache_clear(klass: VALUE, mid: ID) {
+    if !zjit_enabled_p() {
+        return;
+    }
+
+    with_vm_lock_lazy_barrier(src_loc!(), |lock| {
+        if !ZJITState::get_invariants().subclass_method_patch_points.contains_key(&mid) {
+            return;
+        }
+
+        let mut matched = Vec::new();
+        {
+            let by_class = &ZJITState::get_invariants().subclass_method_patch_points[&mid];
+            let mut cur = unsafe { crate::cruby::rb_zjit_class_super_walk_start(klass) };
+            while cur != VALUE(0) && cur != Qfalse {
+                if by_class.contains_key(&cur) {
+                    matched.push(cur);
+                }
+                cur = unsafe { crate::cruby::rb_zjit_class_raw_super(cur) };
+            }
+        }
+        if matched.is_empty() {
+            return;
+        }
+
+        lock.barrier_and_disable_gc();
+        let invariants = ZJITState::get_invariants();
+        let mut patch_points = HashSet::new();
+        if let Some(by_class) = invariants.subclass_method_patch_points.get_mut(&mid) {
+            for k in matched {
+                if let Some(pps) = by_class.remove(&k) {
+                    patch_points.extend(pps);
+                }
+            }
+            if by_class.is_empty() {
+                invariants.subclass_method_patch_points.remove(&mid);
+            }
+        }
+        if !patch_points.is_empty() {
+            let cb = ZJITState::get_code_block();
+            compile_patch_points!(cb, patch_points, CME, "Subclass method redefined: {:?}", mid);
+            cb.mark_all_executable();
+        }
+    });
 }
 
 /// Track a patch point for objects of a given class will have no singleton class.

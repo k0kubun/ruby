@@ -641,6 +641,7 @@ pub fn side_exit_counter(reason: crate::hir::SideExitReason) -> Counter {
         PatchPoint(Invariant::BOPRedefined { .. })
                                       => exit_patchpoint_bop_redefined,
         PatchPoint(Invariant::MethodRedefined { .. })
+        | PatchPoint(Invariant::SubclassMethodRedefined { .. })
                                       => exit_patchpoint_method_redefined,
         PatchPoint(Invariant::StableConstantNames { .. })
                                       => exit_patchpoint_stable_constant_names,

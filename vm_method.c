@@ -509,6 +509,7 @@ invalidate_complemented_method_entry_in_callable_m_table(VALUE klass, rb_classex
 static void
 clear_method_cache_by_id_in_class(VALUE klass, ID mid)
 {
+    rb_zjit_method_cache_clear(klass, mid);
     VM_ASSERT_TYPE2(klass, T_CLASS, T_ICLASS);
     if (rb_objspace_garbage_object_p(klass)) return;
 

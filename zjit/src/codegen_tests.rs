@@ -12519,3 +12519,28 @@ fn test_string_setbyte_chilled_literal() {
         $labels
     "#), @r#"["String#setbyte", "Object#set_b"]"#);
 }
+
+#[test]
+fn test_guard_subclass_dispatch_and_invalidation() {
+    assert_snapshot!(inspect(r#"
+        class Base
+          attr_reader :x
+          def initialize(x) = (@x = x)
+          def val = x + 1
+          def self.tag = :base
+        end
+        class Sub1 < Base; end
+        class Sub2 < Base; end
+        class Sub3 < Base; end
+        def run(o) = [o.class.name, o.x, o.val, o.class.tag]
+        a = [Sub1.new(1), Sub2.new(2), Sub3.new(3)]
+        res1 = a.map { |o| run(o) }
+        s = Sub1.new(10)
+        def s.val = 999
+        res2 = run(s)
+        Sub2.define_method(:val) { x + 100 }
+        Sub3.define_singleton_method(:tag) { :sub3 }
+        res3 = a.map { |o| run(o) }
+        [res1, res2, res3]
+    "#), @r#"[[["Sub1", 1, 2, :base], ["Sub2", 2, 3, :base], ["Sub3", 3, 4, :base]], ["Sub1", 10, 999, :base], [["Sub1", 1, 2, :base], ["Sub2", 2, 102, :base], ["Sub3", 3, 4, :sub3]]]"#);
+}
