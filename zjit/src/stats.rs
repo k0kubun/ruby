@@ -619,6 +619,7 @@ pub fn side_exit_counter(reason: crate::hir::SideExitReason) -> Counter {
         FixnumDivByZero               => exit_fixnum_div_by_zero,
         BoxFixnumOverflow             => exit_box_fixnum_overflow,
         GuardType(_)                  => exit_guard_type_failure,
+        GuardSubclass(_)              => exit_guard_type_failure,
         GuardShape(_)                 => exit_guard_shape_failure,
         ExpandArray                   => exit_expandarray_failure,
         GuardNotFrozen                => exit_guard_not_frozen_failure,
@@ -641,6 +642,7 @@ pub fn side_exit_counter(reason: crate::hir::SideExitReason) -> Counter {
         PatchPoint(Invariant::BOPRedefined { .. })
                                       => exit_patchpoint_bop_redefined,
         PatchPoint(Invariant::MethodRedefined { .. })
+        | PatchPoint(Invariant::SubclassMethodRedefined { .. })
                                       => exit_patchpoint_method_redefined,
         PatchPoint(Invariant::StableConstantNames { .. })
                                       => exit_patchpoint_stable_constant_names,

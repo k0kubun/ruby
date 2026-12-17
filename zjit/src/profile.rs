@@ -181,12 +181,18 @@ fn profile_operands(profiler: &mut Profiler, profile: &mut IseqProfile, n: usize
 fn observe_profiled_type(profiler: &Profiler, distribution: &mut TypeDistribution, obj: VALUE, ty: ProfiledType) {
     let class = ty.class();
 
-    // A singleton class belongs to one object, so specializing on it doesn't help other objects.
+    // A singleton class belongs to one object, so record its real class without retaining the singleton.
     if class.is_singleton_class()
         && obj != unsafe { rb_vm_top_self() }
         && obj != unsafe { rb_block_param_proxy }
         && !unsafe { RB_TYPE_P(obj, RUBY_T_CLASS) || RB_TYPE_P(obj, RUBY_T_MODULE) }
     {
+        let real_class = unsafe { rb_class_real(class) };
+        if real_class != Qfalse && !real_class.is_singleton_class() {
+            VALUE::from(profiler.iseq).write_barrier(real_class);
+            distribution.observe(ProfiledType::singleton_real_class(real_class));
+            return;
+        }
         distribution.observe_other();
         return;
     }
@@ -300,6 +306,8 @@ impl Flags {
     const IS_PROC_BLOCK_HANDLER: u32 = 1 << 6;
     /// Only the shape and layout flags were recorded; the class is not retained.
     const IS_SHAPE_ONLY: u32 = 1 << 7;
+    /// Object had a singleton class; `class` stores `rb_class_real(singleton_class)`.
+    const IS_SINGLETON_REAL_CLASS: u32 = 1 << 8;
 
     pub fn none() -> Self { Self(Self::NONE) }
 
@@ -311,6 +319,7 @@ impl Flags {
     pub fn is_ifunc_block_handler(self) -> bool { (self.0 & Self::IS_IFUNC_BLOCK_HANDLER) != 0 }
     pub fn is_proc_block_handler(self) -> bool { (self.0 & Self::IS_PROC_BLOCK_HANDLER) != 0 }
     pub fn is_shape_only(self) -> bool { (self.0 & Self::IS_SHAPE_ONLY) != 0 }
+    pub fn is_singleton_real_class(self) -> bool { (self.0 & Self::IS_SINGLETON_REAL_CLASS) != 0 }
 }
 
 /// opt_send_without_block/opt_plus/... should store:
@@ -338,6 +347,17 @@ impl Default for ProfiledType {
 }
 
 impl ProfiledType {
+    /// Record the non-singleton real class of a singleton-class instance.
+    fn singleton_real_class(real_class: VALUE) -> Self {
+        let mut flags = Flags::none();
+        flags.0 |= Flags::IS_SINGLETON_REAL_CLASS;
+        Self { class: real_class, shape: INVALID_SHAPE_ID, flags }
+    }
+
+    pub fn is_singleton_real_class(self) -> bool {
+        self.flags.is_singleton_real_class()
+    }
+
     /// Profile the object itself
     fn object(obj: VALUE) -> Self {
         let mut flags = Flags::none();

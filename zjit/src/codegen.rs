@@ -14,7 +14,7 @@ use crate::backend::current::ALLOC_REGS;
 use crate::invariants::{
     track_bop_assumption, track_cme_assumption, track_no_ep_escape_assumption, track_no_trace_point_assumption,
     track_single_ractor_assumption, track_stable_constant_names_assumption, track_no_singleton_class_assumption,
-    track_root_box_assumption, track_no_newobj_hook_assumption
+    track_root_box_assumption, track_no_newobj_hook_assumption, track_subclass_method_assumption,
 };
 use crate::gc::append_gc_offsets;
 use crate::jit_frame::PendingJITFrame;
@@ -832,6 +832,10 @@ fn gen_insn(cb: &mut CodeBlock, jit: &mut JITState, asm: &mut Assembler, functio
             let val_type = function.type_of(val);
             gen_guard_type(jit, asm, function, opnd!(val), val_type, guard_type, recompile, &function.frame_state(state))
         }
+        &Insn::GuardSubclass { val, superclass, state, recompile } => {
+            let val_type = function.type_of(val);
+            gen_guard_subclass(jit, asm, function, opnd!(val), val_type, superclass, recompile, &function.frame_state(state))
+        }
         &Insn::GuardBitEquals { val, expected, ref reason, state, recompile } => gen_guard_bit_equals(jit, asm, function, opnd!(val), expected, **reason, recompile, &function.frame_state(state)),
         &Insn::GuardBlockParamProxyOrNil { val, state, recompile } => gen_guard_block_param_proxy_or_nil(jit, asm, function, opnd!(val), recompile, &function.frame_state(state)),
         &Insn::GuardAnyBitSet { val, mask, ref reason, state, recompile, .. } => gen_guard_any_bit_set(jit, asm, function, opnd!(val), mask, **reason, recompile, &function.frame_state(state)),
@@ -1117,6 +1121,9 @@ pub fn split_patch_point(asm: &mut Assembler, target: &Target, invariant: Invari
             }
             Invariant::MethodRedefined { klass: _, method: _, cme } => {
                 track_cme_assumption(cme, code_ptr, side_exit_ptr, version);
+            }
+            Invariant::SubclassMethodRedefined { superclass, method, cme } => {
+                track_subclass_method_assumption(superclass, method, cme, code_ptr, side_exit_ptr, version);
             }
             Invariant::StableConstantNames { const_path, cref } => {
                 track_stable_constant_names_assumption(const_path, cref, code_ptr, side_exit_ptr, version);
@@ -3436,6 +3443,54 @@ fn gen_cond_branch_has_type(jit: &mut JITState, asm: &mut Assembler, val: lir::O
 
     asm.push_insn(jcc(true_target));
     asm.jmp(false_target);
+}
+
+/// Guard that `val`'s class is `superclass` or a subclass of it (including singleton classes).
+fn gen_guard_subclass(
+    jit: &mut JITState,
+    asm: &mut Assembler,
+    function: &Function,
+    val: Opnd,
+    val_type: Type,
+    superclass: VALUE,
+    recompile: Option<Recompile>,
+    state: &FrameState,
+) -> Opnd {
+    let val = asm.load_mem(val);
+    let hir_block_id = asm.current_block().hir_block_id;
+    let rpo_idx = asm.current_block().rpo_index;
+    let done_block = asm.new_block(hir_block_id, false, rpo_idx);
+    let done_edge = || Target::Block(Box::new(lir::BranchEdge { target: done_block, args: vec![] }));
+    let side_exit = side_exit_with_recompile(jit, function, state, SideExitReason::GuardSubclass(superclass), recompile);
+
+    if !val_type.is_subtype(types::HeapBasicObject) {
+        asm.test(val, Opnd::UImm(RUBY_IMMEDIATE_MASK as u64));
+        asm.jnz(jit, side_exit.clone());
+        asm.cmp(val, Qfalse.into());
+        asm.je(jit, side_exit.clone());
+    }
+
+    let klass = asm.load(Opnd::mem(VALUE_BITS, val, RUBY_OFFSET_RBASIC_KLASS));
+    asm.cmp(klass, Opnd::Value(superclass));
+    asm.je(jit, done_edge());
+
+    let target_depth = unsafe { rb_zjit_class_superclass_depth(superclass) };
+    let depth_offset = unsafe { rb_zjit_runtime_offsets.rclass_superclass_depth };
+    let supers_offset = unsafe { rb_zjit_runtime_offsets.rclass_superclasses };
+    let depth = asm.load(Opnd::mem(16, klass, depth_offset));
+    asm.cmp(depth, Opnd::UImm((target_depth + 1) as u64));
+    asm.jl(jit, side_exit.clone());
+
+    let supers = asm.load(Opnd::mem(VALUE_BITS, klass, supers_offset));
+    let ancestor = asm.load(Opnd::mem(VALUE_BITS, supers, (target_depth as i32) * SIZEOF_VALUE_I32));
+    asm.cmp(ancestor, Opnd::Value(superclass));
+    asm.jne(jit, side_exit);
+    asm.jmp(done_edge());
+
+    asm.set_current_block(done_block);
+    let label = jit.get_label(asm, done_block, hir_block_id);
+    asm.write_label(label);
+    val
 }
 
 /// Compile a type check with a side exit
