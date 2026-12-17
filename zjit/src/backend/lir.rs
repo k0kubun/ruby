@@ -618,11 +618,12 @@ impl From<VALUE> for Opnd {
     }
 }
 
-/// `hir::BlockHandler` lowered for codegen: a block ISEQ (encoded as a specval
-/// at frame push) or an already-guarded Proc VALUE.
+/// `hir::BlockHandler` lowered for codegen.
 pub enum BlockHandler {
     Iseq(IseqPtr),
     Proc(Opnd),
+    Proxy { lep_level: u32 },
+    ProxyOrNil { block_arg: Opnd, lep_level: u32 },
 }
 
 /// Context for a side exit. If `SideExit` matches, it reuses the same code.

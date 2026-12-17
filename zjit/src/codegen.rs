@@ -756,7 +756,9 @@ fn gen_insn(cb: &mut CodeBlock, jit: &mut JITState, asm: &mut Assembler, functio
         &Insn::Send { cd, block: None, state, reason, .. } => gen_send_without_block(jit, asm, function, cd, &function.frame_state(state), reason),
         &Insn::Send { cd, block: Some(BlockHandler::BlockIseq(blockiseq)), state, reason, .. } => gen_send(jit, asm, function, cd, blockiseq, &function.frame_state(state), reason),
         &Insn::Send { cd, block: Some(BlockHandler::BlockArg), state, reason, .. } => gen_send(jit, asm, function, cd, std::ptr::null(), &function.frame_state(state), reason),
-        &Insn::Send { block: Some(BlockHandler::BlockArgProc(_)), .. } => unreachable!("BlockArgProc only appears in SendDirect"),
+        &Insn::Send { block: Some(BlockHandler::BlockArgProc(_) | BlockHandler::BlockArgProxy { .. } | BlockHandler::BlockArgProxyOrNil { .. }), .. } => {
+            unreachable!("specialized BlockArg only appears in SendDirect")
+        }
         &Insn::SendForward { cd, blockiseq, state, reason, .. } => gen_send_forward(jit, asm, function, cd, blockiseq, &function.frame_state(state), reason),
         Insn::SendDirect(insn) => {
             let SendDirectData { cd, cme, iseq, recv, args, jit_entry_idx, block, state, exit_state, .. } = &**insn;
@@ -1244,6 +1246,10 @@ fn lower_block_handler(jit: &JITState, bh: BlockHandler) -> lir::BlockHandler {
     match bh {
         BlockHandler::BlockIseq(blockiseq) => lir::BlockHandler::Iseq(blockiseq),
         BlockHandler::BlockArgProc(proc_id) => lir::BlockHandler::Proc(jit.get_opnd(proc_id)),
+        BlockHandler::BlockArgProxy { lep_level } => lir::BlockHandler::Proxy { lep_level },
+        BlockHandler::BlockArgProxyOrNil { block_arg, lep_level } => {
+            lir::BlockHandler::ProxyOrNil { block_arg: jit.get_opnd(block_arg), lep_level }
+        }
         BlockHandler::BlockArg => unreachable!("BlockArg in a direct iseq call"),
     }
 }
@@ -1252,6 +1258,16 @@ fn gen_block_handler_opnd(asm: &mut Assembler, bh: lir::BlockHandler) -> Opnd {
     match bh {
         lir::BlockHandler::Iseq(blockiseq) => gen_block_handler_specval(asm, blockiseq),
         lir::BlockHandler::Proc(proc) => proc,
+        lir::BlockHandler::Proxy { lep_level } => {
+            let lep = gen_get_ep(asm, lep_level);
+            asm.load(Opnd::mem(VALUE_BITS, lep, SIZEOF_VALUE_I32 * VM_ENV_DATA_INDEX_SPECVAL))
+        }
+        lir::BlockHandler::ProxyOrNil { block_arg, lep_level } => {
+            let lep = gen_get_ep(asm, lep_level);
+            let bh = asm.load(Opnd::mem(VALUE_BITS, lep, SIZEOF_VALUE_I32 * VM_ENV_DATA_INDEX_SPECVAL));
+            asm.cmp(block_arg, Qnil.into());
+            asm.csel_e(VM_BLOCK_HANDLER_NONE.into(), bh)
+        }
     }
 }
 
@@ -3475,6 +3491,7 @@ fn gen_guard_bit_equals(jit: &mut JITState, asm: &mut Assembler, function: &Func
         hir::Const::CInt64(v) => { v.into() }
         hir::Const::CPtr(v) => { Opnd::const_ptr(v) }
         hir::Const::CShape(v) => { Opnd::UImm(v.0 as u64) }
+        hir::Const::CBool(v) => { Opnd::UImm(v.into()) }
         _ => panic!("gen_guard_bit_equals: unexpected hir::Const {expected:?}"),
     };
     asm.cmp(val, expected_opnd);

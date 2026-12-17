@@ -9498,6 +9498,75 @@ fn test_profiled_singleton_class_does_not_retain_young_object() {
 }
 
 #[test]
+fn test_block_arg_proxy_forwarding() {
+    assert_snapshot!(inspect("
+        def leaf(x)
+          defined?(yield) ? yield(x) : :none
+        end
+        def mid(x, &block)
+          leaf(x, &block)
+        end
+        def outer(x, &block)
+          mid(x, &block)
+        end
+        def from_nested(x, &block)
+          [x].map { |v| leaf(v, &block) }
+        end
+        p = proc { |v| v * 10 }
+        [
+          outer(1) { |v| v + 1 },
+          outer(2) { |v| v + 1 },
+          outer(3),
+          outer(4) { |v| v + 2 },
+          outer(5),
+          outer(6, &p),
+          outer(7, &:to_s),
+          from_nested(8) { |v| v + 3 },
+          from_nested(9),
+        ]
+    "), @"[2, 3, :none, 6, :none, 60, \"7\", [11], [:none]]");
+}
+
+#[test]
+fn test_block_arg_proxy_edge_cases() {
+    assert_snapshot!(inspect("
+        def with_rest(*args)
+          [args, defined?(yield) ? yield : nil]
+        end
+        def forward_rest(*args, &block)
+          with_rest(*args, &block)
+        end
+        def no_block(&nil)
+          :ok
+        end
+        def forward_no_block(&block)
+          no_block(&block)
+        end
+        def modified(&block)
+          block = proc { :replaced }
+          with_rest(1, &block)
+        end
+        def with_break(&block)
+          with_rest(1, &block)
+        end
+        err = begin
+          forward_no_block { 1 }
+        rescue ArgumentError
+          :arg_error
+        end
+        brk = with_break { break :broke }
+        [
+          forward_rest(1, 2) { :blk },
+          forward_rest(1, 2),
+          forward_no_block,
+          err,
+          modified { :orig },
+          brk,
+        ]
+    "), @"[[[1, 2], :blk], [[1, 2], nil], :ok, :arg_error, [[1], :replaced], :broke]");
+}
+
+#[test]
 fn test_profiled_block_param_proxy_in_ractor() {
     // rb_block_param_proxy is unshareable and belongs to the main Ractor, so
     // rb_class_attached_object() on its singleton class raises in other Ractors.
