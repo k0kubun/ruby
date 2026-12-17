@@ -1347,6 +1347,8 @@ pub enum Insn {
         /// Guarded `struct rb_captured_block *` (block handler with the ISEQ tag masked off).
         captured: InsnId,
         args: Vec<InsnId>,
+        /// Number of arguments on the caller's VM stack (differs from `args.len()` for Array auto-splat).
+        caller_argc: u16,
         state: InsnId,
     },
 
@@ -3358,18 +3360,20 @@ fn block_iseq_has_return(iseq: IseqPtr) -> bool {
 
 /// Ok if `yield` with `argc` positional args can dispatch by inlining the block ISEQ
 /// frame. The block must take the simple callee-setup path (`rb_simple_iseq_p`)
-/// with an exact arity match, avoid arg0 auto-splat, and contain no `throw` (break /
-/// non-local return) unless `allow_throw`. Anything else falls back to the generic
+/// with an exact arity match (or a single Array argument auto-splatted to `lead_num >= 2`
+/// when `allow_auto_splat`), avoid arg0 auto-splat when `lead_num == 1`, and contain no `throw`
+/// (break / non-local return) unless `allow_throw`. Anything else falls back to the generic
 /// `invokeblock` dispatch, with the returned reason attached to the fallback instruction.
-fn can_direct_invoke_block_iseq(iseq: IseqPtr, argc: usize, allow_throw: bool) -> Result<(), SendFallbackReason> {
+fn can_direct_invoke_block_iseq(iseq: IseqPtr, argc: usize, allow_throw: bool, allow_auto_splat: bool) -> Result<(), SendFallbackReason> {
     if !unsafe { rb_simple_iseq_p(iseq) } {
         return Err(InvokeBlockNotSpecialized);
     }
     let lead_num = unsafe { rb_get_iseq_body_param_lead_num(iseq) } as usize;
-    if argc != lead_num {
+    let is_auto_splat = allow_auto_splat && argc == 1 && lead_num >= 2;
+    if argc != lead_num && !is_auto_splat {
         return Err(InvokeBlockNotSpecialized);
     }
-    if argc == 1 && !unsafe { rb_get_iseq_flags_ambiguous_param0(iseq) } {
+    if argc == 1 && lead_num == 1 && !unsafe { rb_get_iseq_flags_ambiguous_param0(iseq) } {
         return Err(InvokeBlockNotSpecialized);
     }
     if !allow_throw && crate::codegen::block_iseq_may_throw(iseq) {
@@ -3486,6 +3490,47 @@ impl Function {
         self.push_insn(block, Insn::IntAnd { left: block_handler, right: untag_mask })
     }
 
+    /// Emit `Insn::InvokeBlockIseqDirect`, auto-splatting a single Array argument into
+    /// `lead_num` elements when invoking a multi-parameter non-lambda block with 1 argument.
+    fn emit_invoke_block_iseq_direct(
+        &mut self,
+        block: BlockId,
+        block_iseq: IseqPtr,
+        captured: InsnId,
+        args: Vec<InsnId>,
+        state: InsnId,
+    ) -> InsnId {
+        let caller_argc: u16 = args.len().try_into().expect("invokeblock argc fits in u16");
+        let lead_num = unsafe { rb_get_iseq_body_param_lead_num(block_iseq) } as usize;
+        let args = if args.len() == 1 && lead_num >= 2 {
+            let arr = if self.is_a(args[0], types::ArrayExact) {
+                args[0]
+            } else {
+                self.push_insn(block, Insn::GuardType {
+                    val: args[0],
+                    guard_type: types::ArrayExact,
+                    state,
+                    recompile: Some(Recompile),
+                })
+            };
+            let len = self.push_insn(block, Insn::ArrayLength { array: arr });
+            let min_len = self.push_insn(block, Insn::Const { val: Const::CInt64(lead_num as i64) });
+            self.push_insn(block, Insn::GuardGreaterEq {
+                left: len,
+                right: min_len,
+                reason: Box::new(SideExitReason::GuardGreaterEq),
+                state,
+            });
+            (0..lead_num).map(|i| {
+                let idx = self.push_insn(block, Insn::Const { val: Const::CInt64(i as i64) });
+                self.push_insn(block, Insn::ArrayAref { array: arr, index: idx })
+            }).collect()
+        } else {
+            args
+        };
+        self.push_insn(block, Insn::InvokeBlockIseqDirect { iseq: block_iseq, captured, args, caller_argc, state })
+    }
+
     /// Dispatch `yield` to a known ISEQ block without guarding tag or ISEQ. When the enclosing method is
     /// inlined and the caller passed a literal block, [`Insn::PushInlineFrame`] wrote that exact
     /// block into this frame's EP from a compile-time constant, so both guards are unnecessary.
@@ -3495,7 +3540,7 @@ impl Function {
         let ep = self.get_ep(block, level);
         let block_handler = self.load_ep_env_field(block, ep, FieldName::VM_ENV_DATA_INDEX_SPECVAL, VM_ENV_DATA_INDEX_SPECVAL, types::CInt64);
         let captured = self.untag_block_handler(block, block_handler);
-        self.push_insn(block, Insn::InvokeBlockIseqDirect { iseq: block_iseq, captured, args, state })
+        self.emit_invoke_block_iseq_direct(block, block_iseq, captured, args, state)
     }
 
     /// Dispatch `yield` to the profiled ISEQ blocks. If `monomorphic_iseq`, it guards on a single ISEQ
@@ -3533,7 +3578,7 @@ impl Function {
             let captured_iseq = self.load_captured_code_iseq(block, captured);
             self.push_insn(block, Insn::GuardBitEquals { val: captured_iseq, expected: Const::Value(VALUE::from(block_iseq)), reason: Box::new(SideExitReason::InvokeBlockIseqChanged), state, recompile: Some(Recompile) });
 
-            let result = self.push_insn(block, Insn::InvokeBlockIseqDirect { iseq: block_iseq, captured, args, state });
+            let result = self.emit_invoke_block_iseq_direct(block, block_iseq, captured, args, state);
             return (block, result);
         }
 
@@ -3566,7 +3611,7 @@ impl Function {
                 if_true: BranchEdge { target: direct_block, args: vec![] },
                 if_false: BranchEdge { target: miss_block, args: vec![] },
             });
-            let direct_result = self.push_insn(direct_block, Insn::InvokeBlockIseqDirect { iseq: block_iseq, captured, args: args.clone(), state });
+            let direct_result = self.emit_invoke_block_iseq_direct(direct_block, block_iseq, captured, args.clone(), state);
             self.push_insn(direct_block, Insn::Jump(BranchEdge { target: join_block, args: vec![direct_result] }));
             compare_block = miss_block;
         }
@@ -6372,9 +6417,9 @@ impl Function {
                         (InlineCall::Send { recv }, cme, iseq, jit_entry_idx, block, state, exit_state, data.args.len())
                     }
                     // `can_direct_invoke_block_iseq` only accepts blocks with lead parameters, so it uses
-                    // JIT entry 0 (no optional arguments). A stack overflow exists with `state` to rerun the `yield`.
-                    &Insn::InvokeBlockIseqDirect { iseq, captured, ref args, state } =>
-                        (InlineCall::InvokeBlock { captured }, ptr::null(), iseq, 0, None, state, state, args.len()),
+                    // JIT entry 0 (no optional arguments). A stack overflow exits with `state` to rerun the `yield`.
+                    &Insn::InvokeBlockIseqDirect { iseq, captured, caller_argc, state, .. } =>
+                        (InlineCall::InvokeBlock { captured }, ptr::null(), iseq, 0, None, state, state, usize::from(caller_argc)),
                     _ => unreachable!("position {send_insn_id} is not a SendDirect or InvokeBlockIseqDirect"),
                 };
                 // TODO(max): If we accept BlockArg here, we need to change the folding of Defined
@@ -6602,7 +6647,7 @@ impl Function {
                 let return_val_param = self.push_insn(continuation, Insn::Param);
                 self.push_insn(continuation, Insn::PopInlineFrame {
                     iseq,
-                    argc: args.len(),
+                    argc: args_len,
                     state,
                 });
 
@@ -6621,7 +6666,7 @@ impl Function {
                 // Insert PushLightweightFrame and jump to callee body entry.
                 let captured = if let InlineCall::InvokeBlock { captured } = inline_call { Some(captured) } else { None };
                 self.push_insn(block, Insn::PushInlineFrame {
-                    iseq, cme, recv, num_args: args.len().try_into().unwrap(), block: call_block, state, exit_state, captured,
+                    iseq, cme, recv, num_args: args_len.try_into().unwrap(), block: call_block, state, exit_state, captured,
                 });
                 self.count(block, if captured.is_some() { Counter::inline_block_optimized_send_count } else { Counter::inline_iseq_optimized_send_count });
                 self.push_insn(block, Insn::Jump(BranchEdge {
@@ -11401,6 +11446,12 @@ fn add_iseq_to_hir(
                     let mut fallback_reason = InvokeBlockNotSpecialized;
                     // The first entry of buckets is the most common type, so it will be inserted to direct_iseqs first too.
                     let mut direct_iseqs: Vec<IseqPtr> = vec![];
+                    let arg_could_be_array = args.len() == 1 && match fun.find_ref(args[0]) {
+                        Insn::Const { val: Const::Value(v) } => Type::from_value(*v).is_subtype(types::ArrayExact),
+                        Insn::Const { .. } => false,
+                        _ => true,
+                    };
+                    let allow_auto_splat = !fun.policy.no_side_exits && arg_could_be_array;
                     if let Some(summary) = block_handler_summary.as_ref().filter(|_| !inlined_blockarg_proc) {
                         if can_direct_invoke_block(flags)
                             && (summary.is_monomorphic() || summary.is_polymorphic() || summary.is_skewed_polymorphic()) {
@@ -11411,7 +11462,7 @@ fn add_iseq_to_hir(
                                 let obj = profiled_type.class();
                                 if unsafe { rb_IMEMO_TYPE_P(obj, imemo_iseq) == 1 } {
                                     let iseq = obj.as_iseq();
-                                    match can_direct_invoke_block_iseq(iseq, args.len(), false) {
+                                    match can_direct_invoke_block_iseq(iseq, args.len(), false, allow_auto_splat) {
                                         // Push an ISEQ that can be dispatched directly, deduplicating direct_iseqs.
                                         Ok(()) => if !direct_iseqs.contains(&iseq) {
                                             direct_iseqs.push(iseq);
@@ -11434,7 +11485,7 @@ fn add_iseq_to_hir(
                             && get_lvar_level(exit_state.iseq) == 0 {
                             // Allow a literal block that may `throw`. Its `break` and non-local `return` unwind the
                             // frames like the interpreter, and the iterations that don't throw skip the generic dispatch.
-                            match can_direct_invoke_block_iseq(bi, args.len(), true) {
+                            match can_direct_invoke_block_iseq(bi, args.len(), true, allow_auto_splat) {
                                 Ok(()) => Some(bi),
                                 Err(reason) => {
                                     fallback_reason = reason;

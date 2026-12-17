@@ -12519,3 +12519,44 @@ fn test_string_setbyte_chilled_literal() {
         $labels
     "#), @r#"["String#setbyte", "Object#set_b"]"#);
 }
+
+#[test]
+fn test_invoke_block_array_auto_splat() {
+    eval(r#"
+        def sum_pairs(pairs)
+          total = 0
+          pairs.each do |a, b, c|
+            total += a + b + c
+          end
+          total
+        end
+        def find_match(entries, target)
+          entries.each do |k, v|
+            return v if k == target
+          end
+          nil
+        end
+        DATA_AUTO_SPLAT = [[1, 2, 3], [4, 5, 6, 99]]
+        ENTRIES_AUTO_SPLAT = [[:a, 10], [:b, 20]]
+        2.times do
+          sum_pairs(DATA_AUTO_SPLAT)
+          find_match(ENTRIES_AUTO_SPLAT, :b)
+          find_match(ENTRIES_AUTO_SPLAT, :c)
+        end
+    "#);
+    assert_snapshot!(assert_compiles(r#"
+        [sum_pairs(DATA_AUTO_SPLAT), find_match(ENTRIES_AUTO_SPLAT, :b), find_match(ENTRIES_AUTO_SPLAT, :c)]
+    "#), @"[21, 20, nil]");
+
+    // Short arrays and non-Arrays must side-exit and preserve Ruby's nil-padding/to_ary semantics.
+    assert_snapshot!(assert_compiles_allowing_exits(r#"
+        def unpack(arr)
+          out = []
+          arr.each { |a, b| out << [a, b] }
+          out
+        end
+        unpack([[1, 2]])
+        unpack([[1, 2]])
+        [unpack([[3]]), unpack([42])]
+    "#), @"[[[3, nil]], [[42, nil]]]");
+}
