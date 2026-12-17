@@ -12519,3 +12519,32 @@ fn test_string_setbyte_chilled_literal() {
         $labels
     "#), @r#"["String#setbyte", "Object#set_b"]"#);
 }
+
+#[test]
+fn test_is_a_struct_and_class_hierarchy() {
+    assert_snapshot!(inspect(r#"
+        class Base; end
+        class Mid < Base; end
+        class Leaf < Mid; end
+        class Other; end
+        Point = Struct.new(:x, :y)
+
+        def classify(obj)
+          [
+            Struct === obj,
+            Regexp === obj,
+            Base === obj,
+            Mid === obj,
+            Leaf === obj,
+            Time === obj,
+            Numeric === obj,
+          ]
+        end
+
+        with_singleton = Mid.new
+        def with_singleton.extra = 1
+        samples = [Point.new(1, 2), /abc/, Base.new, Mid.new, Leaf.new, with_singleton, Other.new, Time.at(0), 42, 1.5, :sym, true, false, nil]
+        samples.each { |s| classify(s) }
+        samples.map { |s| classify(s) }
+    "#), @"[[true, false, false, false, false, false, false], [false, true, false, false, false, false, false], [false, false, true, false, false, false, false], [false, false, true, true, false, false, false], [false, false, true, true, true, false, false], [false, false, true, true, false, false, false], [false, false, false, false, false, false, false], [false, false, false, false, false, true, false], [false, false, false, false, false, false, true], [false, false, false, false, false, false, true], [false, false, false, false, false, false, false], [false, false, false, false, false, false, false], [false, false, false, false, false, false, false], [false, false, false, false, false, false, false]]");
+}

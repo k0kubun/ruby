@@ -423,6 +423,24 @@ rb_zjit_iseq_break_lands_p(const rb_iseq_t *iseq, const rb_iseq_t *block_iseq, u
     return false;
 }
 
+int32_t
+rb_zjit_offsetof_rclass_superclasses(void)
+{
+    return (int32_t)offsetof(struct RClass_and_rb_classext_t, classext.superclasses);
+}
+
+int32_t
+rb_zjit_offsetof_rclass_superclass_depth(void)
+{
+    return (int32_t)offsetof(struct RClass_and_rb_classext_t, classext.superclass_depth);
+}
+
+uint16_t
+rb_zjit_rclass_superclass_depth(VALUE klass)
+{
+    return RCLASS_SUPERCLASS_DEPTH(klass);
+}
+
 bool rb_zjit_cme_is_cfunc(const rb_callable_method_entry_t *me, const void *func);
 
 const struct rb_callable_method_entry_struct *

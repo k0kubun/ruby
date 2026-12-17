@@ -2755,12 +2755,23 @@ fn gen_is_a(jit: &mut JITState, asm: &mut Assembler, obj: Opnd, class: Opnd) -> 
         Opnd::Value(value) if value == unsafe { rb_cString } => (None, Some(RUBY_T_STRING)),
         Opnd::Value(value) if value == unsafe { rb_cArray } => (None, Some(RUBY_T_ARRAY)),
         Opnd::Value(value) if value == unsafe { rb_cHash } => (None, Some(RUBY_T_HASH)),
+        Opnd::Value(value) if value == unsafe { rb_cStruct } => (None, Some(RUBY_T_STRUCT)),
+        Opnd::Value(value) if value == unsafe { rb_cRegexp } => (None, Some(RUBY_T_REGEXP)),
         Opnd::Value(value) if value == unsafe { rb_cInteger } => (Some(types::Fixnum), Some(RUBY_T_BIGNUM)),
         Opnd::Value(value) if value == unsafe { rb_cFloat } => (Some(types::Flonum), Some(RUBY_T_FLOAT)),
         Opnd::Value(value) if value == unsafe { rb_cSymbol } => (Some(types::StaticSymbol), Some(RUBY_T_SYMBOL)),
         _ => (None, None)
     };
 
+    let target_class_depth = match class {
+        Opnd::Value(target_val) if target_val.heap_object_p()
+            && target_val.builtin_type() == RUBY_T_CLASS
+            && target_val != unsafe { rb_cNumeric } => {
+            let depth = unsafe { rb_zjit_rclass_superclass_depth(target_val) };
+            (2..u16::MAX).contains(&depth).then_some((target_val, depth))
+        }
+        _ => None,
+    };
     if let Some(builtin_type) = builtin_type {
         asm_comment!(asm, "IsA by matching builtin type");
         let hir_block_id = asm.current_block().hir_block_id;
@@ -2806,6 +2817,53 @@ fn gen_is_a(jit: &mut JITState, asm: &mut Assembler, obj: Opnd, class: Opnd) -> 
         asm.jmp(result_edge(result));
 
         // Result block -- receives the value via block parameter (phi node)
+        asm.set_current_block(result_block);
+        let label = jit.get_label(asm, result_block, hir_block_id);
+        asm.write_label(label);
+        let param = asm.new_block_param(VALUE_BITS);
+        asm.current_block().add_parameter(param);
+        param
+    } else if let Some((target_val, c_depth)) = target_class_depth {
+        // O(1) class hierarchy check mirroring rb_obj_is_kind_of() / class_search_class_ancestor().
+        // All classes with depth >= 2 other than Numeric and the immediate classes handled above
+        // can never match any immediate VALUE.
+        asm_comment!(asm, "IsA via RClass superclasses display");
+        let depth_offset = unsafe { rb_zjit_offsetof_rclass_superclass_depth() };
+        let superclasses_offset = unsafe { rb_zjit_offsetof_rclass_superclasses() };
+        let hir_block_id = asm.current_block().hir_block_id;
+        let rpo_idx = asm.current_block().rpo_index;
+
+        let result_block = asm.new_block(hir_block_id, false, rpo_idx);
+        let result_edge = |v| Target::Block(Box::new(lir::BranchEdge {
+            target: result_block,
+            args: vec![v],
+        }));
+
+        let val = asm.load_mem(obj);
+
+        // Immediates and Qfalse cannot be instances of a non-immediate T_CLASS with depth >= 2.
+        asm.test(val, Opnd::UImm(RUBY_IMMEDIATE_MASK as u64));
+        asm.jnz(jit, result_edge(Qfalse.into()));
+        asm.cmp(val, Qfalse.into());
+        asm.je(jit, result_edge(Qfalse.into()));
+
+        // Load RBASIC_CLASS(val) and check exact class match first.
+        let cl = asm.load(Opnd::mem(VALUE_BITS, val, RUBY_OFFSET_RBASIC_KLASS));
+        let target_class = asm.load(Opnd::Value(target_val));
+        asm.cmp(cl, target_class);
+        asm.je(jit, result_edge(Qtrue.into()));
+
+        // Proper superclass check: cl_depth > c_depth && superclasses[c_depth] == target_class.
+        let cl_depth = asm.load(Opnd::mem(16, cl, depth_offset));
+        asm.cmp(cl_depth.with_num_bits(16), Opnd::UImm(u64::from(c_depth)));
+        asm.jbe(jit, result_edge(Qfalse.into()));
+
+        let superclasses = asm.load(Opnd::mem(VALUE_BITS, cl, superclasses_offset));
+        let ancestor = asm.load(Opnd::mem(VALUE_BITS, superclasses, i32::from(c_depth) * SIZEOF_VALUE_I32));
+        asm.cmp(ancestor, target_class);
+        let result = asm.csel_e(Qtrue.into(), Qfalse.into());
+        asm.jmp(result_edge(result));
+
         asm.set_current_block(result_block);
         let label = jit.get_label(asm, result_block, hir_block_id);
         asm.write_label(label);
