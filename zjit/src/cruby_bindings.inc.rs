@@ -2512,6 +2512,13 @@ unsafe extern "C" {
     pub fn rb_zjit_iseq_cref_rebound_p(iseq: *const rb_iseq_t) -> bool;
     pub fn rb_zjit_cref_may_search_class_p(cref: *const rb_cref_t, klass: VALUE) -> bool;
     pub fn rb_zjit_weak_references_new() -> VALUE;
+    pub fn rb_zjit_num_lt(x: VALUE, y: VALUE) -> VALUE;
+    pub fn rb_zjit_num_le(x: VALUE, y: VALUE) -> VALUE;
+    pub fn rb_zjit_num_gt(x: VALUE, y: VALUE) -> VALUE;
+    pub fn rb_zjit_num_ge(x: VALUE, y: VALUE) -> VALUE;
+    pub fn rb_zjit_num_add(x: VALUE, y: VALUE) -> VALUE;
+    pub fn rb_zjit_num_sub(x: VALUE, y: VALUE) -> VALUE;
+    pub fn rb_zjit_num_mul(x: VALUE, y: VALUE) -> VALUE;
     pub fn rb_nil_to_s(obj: VALUE) -> VALUE;
     pub fn rb_true_to_s(obj: VALUE) -> VALUE;
     pub fn rb_false_to_s(obj: VALUE) -> VALUE;

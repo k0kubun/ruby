@@ -12506,6 +12506,26 @@ fn test_regression_stub_frame_block_code_cleared_for_gc() {
 }
 
 #[test]
+fn test_mixed_flonum_fixnum_ops() {
+    assert_snapshot!(inspect(r#"
+        def add(a, b) = a + b
+        def sub(a, b) = a - b
+        def mul(a, b) = a * b
+        def cmp(a, b) = [a < b, a <= b, a > b, a >= b]
+        big = (1 << 53) + 1
+        big_f = (1 << 53).to_f
+        [
+          add(1.5, 2), add(2, 1.5), add(0, 1.5), add(1.5, 2.5),
+          sub(5.5, 2), sub(5, 1.5), sub(0, 1.5),
+          mul(2.5, 4), mul(4, 2.5),
+          cmp(1.5, 2), cmp(2, 1.5), cmp(2.0, 2),
+          cmp(big_f, big), cmp(big, big_f),
+          cmp(Float::NAN, 1), cmp(1, Float::NAN),
+        ]
+    "#), @r#"[3.5, 3.5, 1.5, 4.0, 3.5, 3.5, -1.5, 10.0, 10.0, [true, true, false, false], [false, false, true, true], [false, true, false, true], [true, true, false, false], [false, false, true, true], [false, false, false, false], [false, false, false, false]]"#);
+}
+
+#[test]
 fn test_string_setbyte_chilled_literal() {
     assert_snapshot!(inspect(r#"
         Warning[:deprecated] = true

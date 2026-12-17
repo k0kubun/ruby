@@ -785,9 +785,9 @@ fn gen_insn(cb: &mut CodeBlock, jit: &mut JITState, asm: &mut Assembler, functio
         Insn::FixnumSub { left, right, state } => gen_fixnum_sub(jit, asm, function, opnd!(left), opnd!(right), &function.frame_state(*state)),
         Insn::FixnumMult { left, right, state } => gen_fixnum_mult(jit, asm, function, opnd!(left), opnd!(right), &function.frame_state(*state)),
         Insn::FixnumDiv { left, right, state } => gen_fixnum_div(jit, asm, function, opnd!(left), opnd!(right), &function.frame_state(*state)),
-        Insn::FloatAdd { recv, other, state } => gen_float_add(asm, opnd!(recv), opnd!(other), &function.frame_state(*state)),
-        Insn::FloatSub { recv, other, state } => gen_float_sub(asm, opnd!(recv), opnd!(other), &function.frame_state(*state)),
-        Insn::FloatMul { recv, other, state } => gen_float_mul(asm, opnd!(recv), opnd!(other), &function.frame_state(*state)),
+        Insn::FloatAdd { recv, other, state } => gen_float_add(asm, opnd!(recv), function.type_of(*recv), opnd!(other), &function.frame_state(*state)),
+        Insn::FloatSub { recv, other, state } => gen_float_sub(asm, opnd!(recv), function.type_of(*recv), opnd!(other), &function.frame_state(*state)),
+        Insn::FloatMul { recv, other, state } => gen_float_mul(asm, opnd!(recv), function.type_of(*recv), opnd!(other), &function.frame_state(*state)),
         Insn::FloatDiv { recv, other, state } => gen_float_div(asm, opnd!(recv), opnd!(other), &function.frame_state(*state)),
         Insn::FloatToInt { recv, state } => gen_float_to_int(asm, opnd!(recv), &function.frame_state(*state)),
         Insn::FixnumEq { left, right } => gen_fixnum_eq(asm, opnd!(left), opnd!(right)),
@@ -3108,22 +3108,34 @@ fn gen_fixnum_div(jit: &mut JITState, asm: &mut Assembler, function: &Function, 
     asm_ccall!(asm, rb_jit_fix_div_fix, left, right)
 }
 
-/// Compile Float + Float
-fn gen_float_add(asm: &mut Assembler, recv: lir::Opnd, other: lir::Opnd, state: &FrameState) -> lir::Opnd {
+/// Compile Float + (Float|Fixnum) or mixed (Flonum|Fixnum) + (Flonum|Fixnum)
+fn gen_float_add(asm: &mut Assembler, recv: lir::Opnd, recv_type: Type, other: lir::Opnd, state: &FrameState) -> lir::Opnd {
     gen_prepare_leaf_call_with_gc(asm, state);
-    asm_ccall!(asm, rb_float_plus, recv, other)
+    if recv_type.is_subtype(types::Flonum) {
+        asm_ccall!(asm, rb_float_plus, recv, other)
+    } else {
+        asm_ccall!(asm, rb_zjit_num_add, recv, other)
+    }
 }
 
-/// Compile Float - Float
-fn gen_float_sub(asm: &mut Assembler, recv: lir::Opnd, other: lir::Opnd, state: &FrameState) -> lir::Opnd {
+/// Compile Float - (Float|Fixnum) or mixed (Flonum|Fixnum) - (Flonum|Fixnum)
+fn gen_float_sub(asm: &mut Assembler, recv: lir::Opnd, recv_type: Type, other: lir::Opnd, state: &FrameState) -> lir::Opnd {
     gen_prepare_leaf_call_with_gc(asm, state);
-    asm_ccall!(asm, rb_float_minus, recv, other)
+    if recv_type.is_subtype(types::Flonum) {
+        asm_ccall!(asm, rb_float_minus, recv, other)
+    } else {
+        asm_ccall!(asm, rb_zjit_num_sub, recv, other)
+    }
 }
 
-/// Compile Float * Float
-fn gen_float_mul(asm: &mut Assembler, recv: lir::Opnd, other: lir::Opnd, state: &FrameState) -> lir::Opnd {
+/// Compile Float * (Float|Fixnum) or mixed (Flonum|Fixnum) * (Flonum|Fixnum)
+fn gen_float_mul(asm: &mut Assembler, recv: lir::Opnd, recv_type: Type, other: lir::Opnd, state: &FrameState) -> lir::Opnd {
     gen_prepare_leaf_call_with_gc(asm, state);
-    asm_ccall!(asm, rb_float_mul, recv, other)
+    if recv_type.is_subtype(types::Flonum) {
+        asm_ccall!(asm, rb_float_mul, recv, other)
+    } else {
+        asm_ccall!(asm, rb_zjit_num_mul, recv, other)
+    }
 }
 
 /// Compile Float / Float
@@ -3392,6 +3404,10 @@ fn gen_guard_type(jit: &mut JITState, asm: &mut Assembler, function: &Function, 
         let masked = asm.and(val, Opnd::UImm(RUBY_FLONUM_MASK as u64));
         asm.cmp(masked, Opnd::UImm(RUBY_FLONUM_FLAG as u64));
         asm.jne(jit, side_exit_with_recompile(jit, function, state, GuardType(guard_type), recompile));
+    } else if guard_type.bit_equal(types::Flonum.union(types::Fixnum)) {
+        const _: () = assert!(RUBY_FIXNUM_FLAG == 1 && RUBY_FLONUM_FLAG == 2 && RUBY_FLONUM_MASK == 3);
+        asm.test(val, Opnd::UImm(RUBY_FLONUM_MASK as u64));
+        asm.jz(jit, side_exit_with_recompile(jit, function, state, GuardType(guard_type), recompile));
     } else if guard_type.is_subtype(types::StaticSymbol) {
         // Static symbols have (val & 0xff) == RUBY_SYMBOL_FLAG
         // Use 8-bit comparison like YJIT does.
