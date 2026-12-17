@@ -5850,6 +5850,188 @@ impl Function {
                             self.push_insn_id(block, insn_id); continue;
                         }
                     }
+                    &Insn::SendForward { mut recv, cd, blockiseq, state, .. } => {
+                        let ci = unsafe { (*cd).ci };
+                        let flags = unsafe { rb_vm_ci_flag(ci) };
+                        let forwarding = (flags & VM_CALL_FORWARDING) != 0;
+                        let site_args_all = match resolved.insn(self) {
+                            Insn::SendForward { args, .. } => args.to_vec(),
+                            _ => unreachable!(),
+                        };
+                        let frame_iseq = self.frame_state(state).iseq;
+                        let local_iseq = unsafe { rb_get_iseq_body_local_iseq(frame_iseq) };
+                        let is_method_local = unsafe { rb_get_iseq_body_type(local_iseq) } == ISEQ_TYPE_METHOD;
+                        let is_simple_0arg_fwd = !self.policy.no_side_exits
+                            && forwarding
+                            && blockiseq.is_null()
+                            && is_method_local
+                            && (flags & (VM_CALL_ARGS_SPLAT | VM_CALL_KW_SPLAT | VM_CALL_KWARG | VM_CALL_ARGS_BLOCKARG)) == 0
+                            && !site_args_all.is_empty()
+                            && {
+                                let payload = get_or_create_iseq_payload(frame_iseq);
+                                payload.profile.get_splat_length_summary(self.frame_state(state).insn_idx())
+                                    .is_some_and(|summary| {
+                                        summary.is_monomorphic() && summary.bucket(0) == Some(0)
+                                    })
+                            };
+                        if !is_simple_0arg_fwd {
+                            self.push_insn_id(block, insn_id);
+                            continue;
+                        }
+                        let (klass, profiled_type) = match self.resolve_receiver_type(recv, self.type_of(recv), state) {
+                            ReceiverTypeResolution::StaticallyKnown { class } => (class, None),
+                            ReceiverTypeResolution::Monomorphic { profiled_type }
+                            | ReceiverTypeResolution::SkewedPolymorphic { profiled_type } => (profiled_type.class(), Some(profiled_type)),
+                            _ => {
+                                self.push_insn_id(block, insn_id);
+                                continue;
+                            }
+                        };
+                        let mid = unsafe { vm_ci_mid(ci) };
+                        let mut cme = unsafe { rb_callable_method_entry(klass, mid) };
+                        if cme.is_null() {
+                            self.push_insn_id(block, insn_id);
+                            continue;
+                        }
+                        let visibility = unsafe { METHOD_ENTRY_VISI(cme) };
+                        if !matches!((visibility, flags & VM_CALL_FCALL != 0), (METHOD_VISI_PUBLIC, _) | (METHOD_VISI_PRIVATE | METHOD_VISI_PROTECTED, true)) {
+                            self.push_insn_id(block, insn_id);
+                            continue;
+                        }
+                        let lookup_cme = cme;
+                        let mut def_type = unsafe { get_cme_def_type(cme) };
+                        while def_type == VM_METHOD_TYPE_ALIAS {
+                            cme = unsafe { rb_aliased_callable_method_entry(cme) };
+                            def_type = unsafe { get_cme_def_type(cme) };
+                        }
+                        let original_argc = site_args_all.len();
+                        let caller_ci = site_args_all[original_argc - 1];
+                        let site_args = site_args_all[..original_argc - 1].to_vec();
+
+                        let emit_fwd_0arg_guards = |fun: &mut Function, block: BlockId| -> InsnId {
+                            fun.push_insn(block, Insn::GuardAnyBitSet {
+                                val: caller_ci,
+                                mask: Const::CUInt64(1),
+                                mask_name: None,
+                                reason: Box::new(SideExitReason::GuardType(types::Fixnum)),
+                                state,
+                                recompile: Some(Recompile),
+                            });
+                            fun.push_insn(block, Insn::GuardNoBitsSet {
+                                val: caller_ci,
+                                mask: Const::CUInt64(crate::profile::PACKED_CI_NON_SIMPLE_0ARG_MASK),
+                                mask_name: None,
+                                reason: Box::new(SideExitReason::GuardType(types::Fixnum)),
+                                state,
+                            });
+                            let lep = fun.get_ep(block, get_lvar_level(frame_iseq));
+                            let bh = fun.load_ep_env_field(block, lep, FieldName::VM_ENV_DATA_INDEX_SPECVAL, VM_ENV_DATA_INDEX_SPECVAL, types::CInt64);
+                            fun.push_insn(block, Insn::GuardBitEquals {
+                                val: bh,
+                                expected: Const::CInt64(VM_BLOCK_HANDLER_NONE.into()),
+                                reason: Box::new(SideExitReason::BlockArgNotNil),
+                                state,
+                                recompile: Some(Recompile),
+                            });
+                            let new_state = fun.frame_state(state).with_replaced_args(&site_args, original_argc);
+                            fun.push_insn(block, Insn::Snapshot { state: Box::new(new_state) })
+                        };
+
+                        if def_type == VM_METHOD_TYPE_ISEQ {
+                            let iseq = unsafe { get_def_iseq_ptr((*cme).def) };
+                            if unsafe { iseq.params() }.flags.forwardable() {
+                                self.push_insn_id(block, insn_id);
+                                continue;
+                            }
+                            let caller_args = CallerArguments {
+                                original: &site_args,
+                                flags: flags & !VM_CALL_FORWARDING,
+                                kwarg_count: 0,
+                                kwarg: std::ptr::null(),
+                                splat_arg_idx: None,
+                            };
+                            let Ok(call) = self.build_send_direct_args(&caller_args, None, iseq, false) else {
+                                self.push_insn_id(block, insn_id);
+                                continue;
+                            };
+                            if !self.assume_no_singleton_classes(block, klass, state) {
+                                self.push_insn_id(block, insn_id);
+                                continue;
+                            }
+                            let send_frame_state = emit_fwd_0arg_guards(self, block);
+                            self.push_insn(block, Insn::PatchPoint { invariant: Invariant::MethodRedefined { klass, method: mid, cme: lookup_cme }, state });
+                            if let Some(profiled_type) = profiled_type {
+                                recv = self.guard_type_recompile(block, recv, Type::from_profiled_type(profiled_type), state, Recompile);
+                            }
+                            let SendDirectArgs { state: send_state, args: send_args, jit_entry_idx } =
+                                self.emit_send_direct_args(block, call, &site_args, send_frame_state, state);
+                            let replacement = self.try_inline_send_direct(block, Insn::SendDirect(Box::new(SendDirectData { recv, cd, cme, iseq, args: send_args, jit_entry_idx, state: send_state, exit_state: state, block: None })));
+                            self.make_equal_to(insn_id, replacement);
+                        } else if def_type == VM_METHOD_TYPE_IVAR && site_args.is_empty() {
+                            if !self.assume_no_singleton_classes(block, klass, state) {
+                                self.push_insn_id(block, insn_id);
+                                continue;
+                            }
+                            let _ = emit_fwd_0arg_guards(self, block);
+                            self.push_insn(block, Insn::PatchPoint { invariant: Invariant::MethodRedefined { klass, method: mid, cme: lookup_cme }, state });
+                            let id = unsafe { get_cme_def_body_attr_id(cme) };
+                            if let Some(profiled_type) = profiled_type {
+                                recv = self.guard_type_recompile(block, recv, Type::from_profiled_type(profiled_type), state, Recompile);
+                                let replacement = self.try_emit_optimized_getivar(block, recv, id, profiled_type, state).unwrap_or_else(|counter| {
+                                    self.count(block, counter);
+                                    self.push_insn(block, Insn::GetIvar { self_val: recv, id, ic: std::ptr::null(), state })
+                                });
+                                self.make_equal_to(insn_id, replacement);
+                            } else {
+                                let getivar = self.push_insn(block, Insn::GetIvar { self_val: recv, id, ic: std::ptr::null(), state });
+                                self.make_equal_to(insn_id, getivar);
+                            }
+                        } else if def_type == VM_METHOD_TYPE_BMETHOD {
+                            let procv = unsafe { rb_get_def_bmethod_proc((*cme).def) };
+                            let proc = unsafe { rb_jit_get_proc_ptr(procv) };
+                            let proc_block = unsafe { (*proc).block.as_ref() };
+                            if proc_block.type_() != block_type_iseq {
+                                self.push_insn_id(block, insn_id);
+                                continue;
+                            }
+                            let capture = unsafe { proc_block.as_.captured.as_ref() };
+                            let iseq = unsafe { *capture.code.iseq.as_ref() };
+                            if unsafe { iseq.params() }.flags.forwardable() {
+                                self.push_insn_id(block, insn_id);
+                                continue;
+                            }
+                            let caller_args = CallerArguments {
+                                original: &site_args,
+                                flags: flags & !VM_CALL_FORWARDING,
+                                kwarg_count: 0,
+                                kwarg: std::ptr::null(),
+                                splat_arg_idx: None,
+                            };
+                            let Ok(call) = self.build_send_direct_args(&caller_args, None, iseq, false) else {
+                                self.push_insn_id(block, insn_id);
+                                continue;
+                            };
+                            if !procv.shareable_p() && !self.assume_single_ractor_mode(block, state) {
+                                self.push_insn_id(block, insn_id);
+                                continue;
+                            }
+                            if !self.assume_no_singleton_classes(block, klass, state) {
+                                self.push_insn_id(block, insn_id);
+                                continue;
+                            }
+                            let send_frame_state = emit_fwd_0arg_guards(self, block);
+                            self.push_insn(block, Insn::PatchPoint { invariant: Invariant::MethodRedefined { klass, method: mid, cme: lookup_cme }, state });
+                            if let Some(profiled_type) = profiled_type {
+                                recv = self.guard_type_recompile(block, recv, Type::from_profiled_type(profiled_type), state, Recompile);
+                            }
+                            let SendDirectArgs { state: send_state, args: send_args, jit_entry_idx } =
+                                self.emit_send_direct_args(block, call, &site_args, send_frame_state, state);
+                            let replacement = self.try_inline_send_direct(block, Insn::SendDirect(Box::new(SendDirectData { recv, cd, cme, iseq, args: send_args, jit_entry_idx, state: send_state, exit_state: state, block: None })));
+                            self.make_equal_to(insn_id, replacement);
+                        } else {
+                            self.push_insn_id(block, insn_id);
+                        }
+                    }
                     &Insn::IsMethodCfunc { val, cd, cfunc, state } if self.type_of(val).ruby_object_known() => {
                         let class = self.type_of(val).ruby_object().unwrap();
                         let cd_owner = self.frame_state_iseq(state);

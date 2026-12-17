@@ -9498,6 +9498,31 @@ fn test_profiled_singleton_class_does_not_retain_young_object() {
 }
 
 #[test]
+fn test_sendforward_0arg_specialization() {
+    assert_snapshot!(inspect("
+        class Target
+          attr_reader :x
+          def initialize(x) = @x = x
+          def zero = @x + 1
+          def one(a) = @x + a
+          def with_blk = block_given? ? yield(@x) : @x
+        end
+        class Wrapper
+          def initialize(t) = @t = t
+          def zero(...) = @t.zero(...)
+          def x(...) = @t.x(...)
+          def with_blk(...) = @t.with_blk(...)
+          def one(...) = @t.one(...)
+        end
+        w = Wrapper.new(Target.new(10))
+        r1 = [w.zero, w.zero, w.zero, w.x, w.x, w.x]
+        r2 = [w.with_blk, w.with_blk, w.with_blk { |v| v * 2 }]
+        r3 = [w.one(5), w.one(6)]
+        [r1, r2, r3]
+    "), @"[[11, 11, 11, 10, 10, 10], [10, 10, 20], [15, 16]]");
+}
+
+#[test]
 fn test_fast_native_throw_return_and_break() {
     assert_snapshot!(inspect("
         def deep_yield(x)
