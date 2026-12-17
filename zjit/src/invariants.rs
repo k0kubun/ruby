@@ -328,6 +328,7 @@ pub extern "C" fn rb_zjit_invalidate_no_ep_escape(iseq: IseqPtr) {
             // JIT-to-JIT calls so the interpreter takes over permanently.
             let payload = get_or_create_iseq_payload(iseq);
             patched_versions.extend(payload.versions.last());
+            patched_versions.extend(payload.osr_versions.iter().map(|(_, v)| *v));
             for mut version in patched_versions {
                 use crate::payload::IseqStatus;
                 let owner_iseq = unsafe { version.as_ref() }.iseq;
@@ -649,6 +650,9 @@ pub extern "C" fn rb_zjit_tracing_invalidate_all() {
             let payload = get_or_create_iseq_payload(iseq);
 
             if let Some(version) = payload.versions.last_mut() {
+                unsafe { version.as_mut() }.status = IseqStatus::Invalidated;
+            }
+            for (_, version) in payload.osr_versions.iter_mut() {
                 unsafe { version.as_mut() }.status = IseqStatus::Invalidated;
             }
             unsafe { rb_iseq_reset_jit_func(iseq) };

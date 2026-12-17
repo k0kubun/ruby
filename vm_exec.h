@@ -193,6 +193,42 @@ default:                        \
     } \
 } while (0)
 
+#if USE_ZJIT
+#if OPT_CALL_THREADED_CODE
+#define ZJIT_OSR_RETURN(ec, val) do { \
+    rb_ec_thread_ptr(ec)->retval = (val); \
+    return 0; \
+} while (0)
+#else
+#define ZJIT_OSR_RETURN(ec, val) return (val)
+#endif
+
+// Enter ZJIT mid-frame on hot backward branches when the operand stack is empty.
+#define ZJIT_OSR(ec, dst) do { \
+    rb_zjit_func_t zjit_entry; \
+    if ((dst) < 0 && (zjit_entry = (rb_zjit_func_t)rb_zjit_entry) && GET_SP() == vm_base_ptr(GET_CFP())) { \
+        rb_jit_func_t func = zjit_compile_osr(ec); \
+        if (func) { \
+            VALUE finish_flag = VM_ENV_FLAGS(GET_EP(), VM_FRAME_FLAG_FINISH); \
+            VALUE val = zjit_entry(ec, GET_CFP(), func); \
+            if (UNDEF_P(val)) { \
+                RESTORE_REGS(); \
+                NEXT_INSN(); \
+            } \
+            RUBY_VM_CHECK_INTS(ec); \
+            if (finish_flag) { \
+                ZJIT_OSR_RETURN(ec, val); \
+            } \
+            RESTORE_REGS(); \
+            PUSH(val); \
+            NEXT_INSN(); \
+        } \
+    } \
+} while (0)
+#else
+#define ZJIT_OSR(ec, dst) ((void)0)
+#endif
+
 #define SCREG(r) (reg_##r)
 
 #define VM_DEBUG_STACKOVERFLOW 0

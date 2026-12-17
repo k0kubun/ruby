@@ -180,6 +180,25 @@ rb_zjit_compile_iseq(const rb_iseq_t *iseq, rb_execution_context_t *ec, bool jit
     }
 }
 
+void *
+rb_zjit_compile_iseq_osr(const rb_iseq_t *iseq, rb_execution_context_t *ec, const VALUE *pc)
+{
+    // If EP escaped before ZJIT was enabled, record it before compiling.
+    if (!VM_ENV_LOCAL_P(ec->cfp->ep) && !FL_TEST_RAW((VALUE)iseq, ISEQ_JIT_EP_ESCAPE_RECORDED)) {
+        rb_zjit_invalidate_no_ep_escape(iseq);
+    }
+
+    void *osr_ptr = NULL;
+    RB_VM_LOCKING() {
+        rb_vm_barrier();
+
+        uint32_t insn_idx = (uint32_t)(pc - ISEQ_BODY(iseq)->iseq_encoded);
+        uint8_t *rb_zjit_iseq_gen_osr_entry_point(const rb_iseq_t *iseq, rb_execution_context_t *ec, uint32_t insn_idx);
+        osr_ptr = rb_zjit_iseq_gen_osr_entry_point(iseq, ec, insn_idx);
+    }
+    return osr_ptr;
+}
+
 // This is used by a function stub to install compiled code as the ISEQ's entry point.
 void
 rb_zjit_iseq_set_jit_entry(const rb_iseq_t *iseq, void *code_ptr)

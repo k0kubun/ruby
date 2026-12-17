@@ -1388,6 +1388,8 @@ pub enum Insn {
 
     /// Set up frame. Remember the address as the JIT entry for the insn_idx in `jit_entry_insns()[jit_entry_idx]`.
     EntryPoint { jit_entry_idx: Option<usize> },
+    /// Set up frame for an OSR entry at `insn_idx`.
+    OsrEntryPoint { insn_idx: u32 },
     /// Control flow instructions
     Return { val: InsnId },
     /// Non-local control flow. See the throw YARV instruction
@@ -1487,6 +1489,7 @@ macro_rules! for_each_operand_impl {
             | Insn::LoadArg { .. }
             | Insn::Entries { .. }
             | Insn::EntryPoint { .. }
+            | Insn::OsrEntryPoint { .. }
             | Insn::LoadPC
             | Insn::LoadSP
             | Insn::LoadEC
@@ -1859,7 +1862,7 @@ impl Insn {
             | Insn::Jump(_)
             | Insn::Entries { .. }
             | Insn::CondBranch { .. } | Insn::CondBranchHasType { .. } | Insn::CondBranchTest { .. }
-            | Insn::EntryPoint { .. } | Insn::Return { .. }
+            | Insn::EntryPoint { .. } | Insn::OsrEntryPoint { .. } | Insn::Return { .. }
             | Insn::PatchPoint { .. } | Insn::SetIvar { .. } | Insn::SetClassVar { .. } | Insn::ArrayExtend { .. }
             | Insn::ArrayPush { .. } | Insn::SideExit { .. } | Insn::SetGlobal { .. }
             | Insn::SetLocal { .. } | Insn::Throw { .. } | Insn::IncrCounter(_) | Insn::IncrCounterPtr { .. }
@@ -2076,7 +2079,7 @@ impl Insn {
                 abstract_heaps::Other,
             ),
             Insn::InvokeBuiltin { .. } => effects::Any,
-            Insn::EntryPoint { .. } => effects::Any,
+            Insn::EntryPoint { .. } | Insn::OsrEntryPoint { .. } => effects::Any,
             Insn::Return { .. } => effects::Any,
             Insn::Throw { .. } => effects::Any,
             Insn::FixnumAdd { .. } => effects::Empty,
@@ -2511,6 +2514,7 @@ impl<'a> std::fmt::Display for InsnPrinter<'a> {
             }
             &Insn::EntryPoint { jit_entry_idx: Some(idx) } => write!(f, "EntryPoint JIT({idx})"),
             &Insn::EntryPoint { jit_entry_idx: None } => write!(f, "EntryPoint interpreter"),
+            &Insn::OsrEntryPoint { insn_idx } => write!(f, "OsrEntryPoint({insn_idx})"),
             Insn::Return { val } => { write!(f, "Return {val}") }
             Insn::FixnumAdd  { left, right, .. } => { write!(f, "FixnumAdd {left}, {right}") },
             Insn::FixnumSub  { left, right, .. } => { write!(f, "FixnumSub {left}, {right}") },
@@ -3953,6 +3957,7 @@ impl Function {
             Insn::Param => unimplemented!("params should not be present in block.insns"),
             Insn::LoadArg { val_type, .. } => *val_type,
             Insn::SetGlobal { .. } | Insn::Jump(_) | Insn::Entries { .. } | Insn::EntryPoint { .. }
+            | Insn::OsrEntryPoint { .. }
             | Insn::Comment { .. }
             | Insn::CondBranch { .. } | Insn::CondBranchHasType { .. } | Insn::CondBranchTest { .. }
             | Insn::Return { .. } | Insn::Throw { .. }
@@ -6460,7 +6465,7 @@ impl Function {
                 if !cme.is_null() {
                     update_cref(iseq, unsafe { rb_zjit_cme_cref(cme) });
                 }
-                let add_result = match add_iseq_to_hir(self, iseq, mode) {
+                let add_result = match add_iseq_to_hir(self, iseq, mode, None) {
                     Ok(r) => r,
                     Err(_) => {
                         self.insns.truncate(pre_insns_len);
@@ -8756,6 +8761,7 @@ impl Function {
             | Insn::Jump { .. }
             | Insn::Entries { .. }
             | Insn::EntryPoint { .. }
+            | Insn::OsrEntryPoint { .. }
             | Insn::PatchPoint { .. }
             | Insn::SideExit { .. }
             | Insn::IncrCounter { .. }
@@ -9925,6 +9931,11 @@ struct AddIseqResult {
 
 /// Compile ISEQ into High-level IR
 pub fn iseq_to_hir(iseq: *const rb_iseq_t) -> Result<Function, ParseError> {
+    iseq_to_hir_with_osr(iseq, None)
+}
+
+/// Convert an ISEQ into HIR, optionally adding an OSR entry at `osr_insn_idx`.
+pub fn iseq_to_hir_with_osr(iseq: *const rb_iseq_t, osr_insn_idx: Option<u32>) -> Result<Function, ParseError> {
     if !ZJITState::can_compile_iseq(iseq) {
         return Err(ParseError::NotAllowed);
     }
@@ -9933,7 +9944,7 @@ pub fn iseq_to_hir(iseq: *const rb_iseq_t) -> Result<Function, ParseError> {
     fun.was_invalidated_for_singleton_class_creation = payload.was_invalidated_for_singleton_class_creation;
     fun.self_is_heap_object = payload.self_is_heap_object;
 
-    let result = add_iseq_to_hir(&mut fun, iseq, AddIseqMode::Standalone)?;
+    let result = add_iseq_to_hir(&mut fun, iseq, AddIseqMode::Standalone, osr_insn_idx)?;
     fun.profiles = Some(result.profiles);
 
     if let Err(err) = crate::stats::trace_compile_phase("validate", || fun.validate()) {
@@ -9964,6 +9975,7 @@ fn add_iseq_to_hir(
     fun: &mut Function,
     iseq: *const rb_iseq_t,
     mode: AddIseqMode,
+    osr_insn_idx: Option<u32>,
 ) -> Result<AddIseqResult, ParseError> {
     let payload = get_or_create_iseq_payload(iseq);
     // An ISEQ that is bound to a cref again may run with another cref than the recorded one
@@ -9995,10 +10007,14 @@ fn add_iseq_to_hir(
         AddIseqMode::Standalone => 0,
         AddIseqMode::Inlined { jit_entry_idx, .. } => jit_entry_idx,
     };
-    let jit_entry_insns = unsafe { iseq.opt_table_slice() }
-        .get(jit_entry_start..)
-        .expect("JIT entry index must be within the callee opt table")
-        .iter().copied().map(VALUE::as_u32).collect::<Vec<_>>();
+    let jit_entry_insns = if let Some(osr_idx) = osr_insn_idx {
+        vec![osr_idx]
+    } else {
+        unsafe { iseq.opt_table_slice() }
+            .get(jit_entry_start..)
+            .expect("JIT entry index must be within the callee opt table")
+            .iter().copied().map(VALUE::as_u32).collect::<Vec<_>>()
+    };
     // Check if the EP is escaped for the ISEQ from the beginning. We give up
     // optimizing locals in that case because they're shared with other frames.
     let ep_starts_escaped = iseq_ep_starts_escaped(iseq);
@@ -10009,7 +10025,9 @@ fn add_iseq_to_hir(
 
     let BytecodeInfo { jump_targets } = compute_bytecode_info(iseq, &jit_entry_insns);
 
-    let compile_jit_entries = matches!(mode, AddIseqMode::Standalone) && iseq_supports_jit_entry(iseq);
+    let compile_jit_entries = matches!(mode, AddIseqMode::Standalone)
+        && osr_insn_idx.is_none()
+        && iseq_supports_jit_entry(iseq);
 
     // Make all empty basic blocks. The ordering of the BBs matters for getting fallthrough jumps
     // in good places, but it's not necessary for correctness. TODO: Higher quality scheduling during lowering.
@@ -10046,17 +10064,21 @@ fn add_iseq_to_hir(
     };
 
     if matches!(mode, AddIseqMode::Standalone) {
-        // Compile an entry_block for the interpreter
-        compile_entry_block(fun, jit_entry_insns.as_slice(), &insn_idx_to_block);
+        if let Some(osr_idx) = osr_insn_idx {
+            compile_osr_entry_block(fun, osr_idx, insn_idx_to_block[&osr_idx]);
+        } else {
+            // Compile an entry_block for the interpreter
+            compile_entry_block(fun, jit_entry_insns.as_slice(), &insn_idx_to_block);
 
-        if compile_jit_entries {
-            // Compile all JIT-to-JIT entry blocks
-            for (jit_entry_idx, insn_idx) in jit_entry_insns.iter().enumerate() {
-                let target_block = insn_idx_to_block.get(insn_idx)
-                    .copied()
-                    .expect("we make a block for each jump target and \
-                             each entry in the ISEQ opt_table is a jump target");
-                compile_jit_entry_block(fun, jit_entry_idx, target_block);
+            if compile_jit_entries {
+                // Compile all JIT-to-JIT entry blocks
+                for (jit_entry_idx, insn_idx) in jit_entry_insns.iter().enumerate() {
+                    let target_block = insn_idx_to_block.get(insn_idx)
+                        .copied()
+                        .expect("we make a block for each jump target and \
+                                 each entry in the ISEQ opt_table is a jump target");
+                    compile_jit_entry_block(fun, jit_entry_idx, target_block);
+                }
             }
         }
     }
@@ -11917,6 +11939,32 @@ fn compile_entry_block(fun: &mut Function, jit_entry_insns: &[u32], insn_idx_to_
         .expect("we make a block for each jump target and \
                  each entry in the ISEQ opt_table is a jump target");
     fun.push_insn(entry_block, Insn::Jump(BranchEdge { target: target_block, args: entry_state.as_args(self_param) }));
+}
+
+/// Compile an OSR entry block that loads self and all live locals from EP and jumps to target_block.
+fn compile_osr_entry_block(fun: &mut Function, osr_insn_idx: u32, target_block: BlockId) {
+    let osr_block = fun.entry_block;
+    fun.push_insn(osr_block, Insn::OsrEntryPoint { insn_idx: osr_insn_idx });
+
+    let iseq = fun.iseq;
+    let self_param = fun.load_self(osr_block);
+    let mut entry_state = FrameState::new(iseq);
+    let local_count = num_locals(iseq);
+    if local_count > 0 {
+        let ep = fun.get_ep(osr_block, 0);
+        for local_idx in 0..local_count {
+            let ep_offset = local_idx_to_ep_offset(iseq, local_idx);
+            let ep_offset_u32 = u32::try_from(ep_offset)
+                .unwrap_or_else(|_| panic!("Could not convert ep_offset {ep_offset} to u32"));
+            let val = fun.get_local_from_ep(osr_block, iseq, ep, ep_offset_u32, 0, types::BasicObject);
+            entry_state.locals.push(val);
+        }
+    }
+
+    if get_option!(stats) {
+        fun.count_iseq_calls(osr_block);
+    }
+    fun.push_insn(osr_block, Insn::Jump(BranchEdge { target: target_block, args: entry_state.as_args(self_param) }));
 }
 
 /// Compile initial locals for an entry_block for the interpreter

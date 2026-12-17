@@ -31462,4 +31462,52 @@ mod hir_opt_tests {
           Return v10
         ");
     }
+
+    #[test]
+    fn test_osr_entry_block() {
+        eval("
+            def test(n)
+              i = 0
+              s = 0
+              while i < n
+                s += i
+                i += 1
+              end
+              s
+            end
+            test(100)
+        ");
+        let iseq = crate::cruby::with_rubyvm(|| get_method_iseq("self", "test"));
+        unsafe { crate::cruby::rb_zjit_profile_disable(iseq) };
+        let payload = crate::payload::get_or_create_iseq_payload(iseq);
+        let osr_idx = payload.osr_versions.first().map(|(idx, _)| *idx).unwrap();
+        let mut function = iseq_to_hir_with_osr(iseq, Some(osr_idx)).unwrap();
+        function.optimize();
+        function.validate().unwrap();
+        assert_snapshot!(hir_string_function(&function), @"
+        fn test@<compiled>:3:
+        bb1():
+          OsrEntryPoint(12)
+          v2:CPtr = GetEP 0
+          v3:BasicObject = LoadField v2, :n@0x1000
+          v4:BasicObject = LoadField v2, :i@0x1001
+          v5:BasicObject = LoadField v2, :s@0x1002
+          Jump bb2(v4, v5)
+        bb2(v9:BasicObject, v10:BasicObject):
+          PatchPoint MethodRedefined(Integer@0x1008, +@0x1010, cme:0x1018)
+          v55:Fixnum = GuardType v10, Fixnum recompile
+          v56:Fixnum = GuardType v9, Fixnum recompile
+          v57:Fixnum = FixnumAdd v55, v56
+          v22:Fixnum[1] = Const Value(1)
+          v61:Fixnum = FixnumAdd v56, v22
+          PatchPoint MethodRedefined(Integer@0x1008, <@0x1040, cme:0x1048)
+          v65:Fixnum = GuardType v3, Fixnum recompile
+          v66:BoolExact = FixnumLt v61, v65
+          CheckInterrupts
+          CondBranchTest v66, bb2(v61, v57), bb4()
+        bb4():
+          CheckInterrupts
+          Return v57
+        ");
+    }
 }

@@ -707,6 +707,9 @@ rb_iseq_reset_jit_func(const rb_iseq_t *iseq)
         // we'd like to re-compile ISEQs that haven't been converted to trace_* insns.
         jit_data->entry_calls = 0;
         jit_data->exception_calls = 0;
+#if USE_ZJIT
+        jit_data->osr_calls = 0;
+#endif
     }
 }
 

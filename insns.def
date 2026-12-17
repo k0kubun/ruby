@@ -1268,6 +1268,7 @@ jump
 {
     RUBY_VM_CHECK_INTS(ec);
     JUMP(dst);
+    ZJIT_OSR(ec, dst);
 }
 
 /* if val is not false or nil, set PC to (PC + dst). */
@@ -1278,10 +1279,12 @@ branchif
 ()
 /* Same discussion as jump. */
 // attr bool leaf = false; /* has rb_threadptr_execute_interrupts() */
+// attr bool handles_sp = true;
 {
     if (RTEST(val)) {
         RUBY_VM_CHECK_INTS(ec);
         JUMP(dst);
+        ZJIT_OSR(ec, dst);
     }
 }
 
@@ -1293,10 +1296,12 @@ branchunless
 ()
 /* Same discussion as jump. */
 // attr bool leaf = false; /* has rb_threadptr_execute_interrupts() */
+// attr bool handles_sp = true;
 {
     if (!RTEST(val)) {
         RUBY_VM_CHECK_INTS(ec);
         JUMP(dst);
+        ZJIT_OSR(ec, dst);
     }
 }
 

@@ -12519,3 +12519,61 @@ fn test_string_setbyte_chilled_literal() {
         $labels
     "#), @r#"["String#setbyte", "Object#set_b"]"#);
 }
+
+#[test]
+fn test_osr_loop() {
+    assert_snapshot!(inspect(r#"
+        def sum_while(n)
+          i = 0
+          s = 0
+          while i < n
+            s += i
+            i += 1
+          end
+          s
+        end
+
+        def sum_until(n)
+          i = 0
+          s = 0
+          until i >= n
+            s += i
+            i += 1
+          end
+          s
+        end
+
+        def sum_escaped(n)
+          i = 0
+          s = 0
+          getter = -> { s }
+          while i < n
+            s += i
+            i += 1
+          end
+          [s, getter.call]
+        end
+
+        def sum_side_exit(n)
+          i = 0
+          s = 0
+          while i < n
+            s += (i == 50 ? 1.5 : 1)
+            i += 1
+          end
+          s
+        end
+
+        block_sum = [1].map do |x|
+          i = 0
+          s = 0
+          while i < 100
+            s += i + x
+            i += 1
+          end
+          s
+        end
+
+        [sum_while(100), sum_until(100), sum_escaped(100), sum_side_exit(100), block_sum]
+    "#), @"[4950, 4950, [4950, 4950], 100.5, [5050]]");
+}

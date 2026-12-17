@@ -951,6 +951,9 @@ struct rb_iseq_jit_data {
 #if USE_YJIT
     unsigned int yjit_calls_at_interv; // used to estimate how frequently this ISEQ gets called
 #endif
+#if USE_ZJIT
+    unsigned int osr_calls; // backward branches taken in interpreter before OSR
+#endif
 };
 #endif
 

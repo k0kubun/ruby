@@ -618,8 +618,34 @@ zjit_compile(rb_execution_context_t *ec)
     }
     return jit_entry;
 }
+
+static inline rb_jit_func_t
+zjit_compile_osr(rb_execution_context_t *ec)
+{
+    const rb_iseq_t *iseq = CFP_ISEQ(ec->cfp);
+    struct rb_iseq_jit_data *jit_data = rb_iseq_jit_data(iseq);
+    if ((jit_data && jit_data->jit_entry != NULL) || !rb_zjit_compiling_p) {
+        return NULL;
+    }
+    if (!jit_data) jit_data = rb_iseq_jit_data_alloc(iseq);
+    unsigned int osr_calls = ++jit_data->osr_calls;
+    unsigned int num_profiles = rb_zjit_call_threshold > rb_zjit_profile_threshold
+        ? rb_zjit_call_threshold - rb_zjit_profile_threshold : 0;
+    unsigned int osr_threshold = rb_zjit_call_threshold > UINT_MAX / 10
+        ? UINT_MAX : rb_zjit_call_threshold * 10;
+    unsigned int osr_profile_threshold = osr_threshold - num_profiles;
+
+    if (osr_calls == osr_profile_threshold) {
+        rb_zjit_profile_enable(iseq);
+    }
+    if (osr_calls == osr_threshold) {
+        return (rb_jit_func_t)rb_zjit_compile_iseq_osr(iseq, ec, ec->cfp->pc);
+    }
+    return NULL;
+}
 #else
 # define zjit_compile(ec) ((rb_jit_func_t)0)
+# define zjit_compile_osr(ec) ((rb_jit_func_t)0)
 #endif
 
 // Return the call threshold of the enabled JIT, or 0 when no JIT is enabled.

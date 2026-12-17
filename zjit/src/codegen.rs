@@ -26,7 +26,7 @@ use crate::stats::{CompileError, exit_counter_for_compile_error, exit_counter_fo
 use crate::stats::{counter_ptr, with_compile_time_stat, trace_compile_phase, trace_compile_phase_with, Counter, Counter::{compile_time_ns, exit_compile_error}};
 use crate::{asm::CodeBlock, cruby::*, options::debug, virtualmem::CodePtr};
 use crate::backend::lir::{self, Assembler, CArgLocation, C_ARG_OPNDS, C_RET_OPND, CFP, EC, NATIVE_BASE_PTR, NATIVE_STACK_PTR, Opnd, SP, SideExit, SideExitRecompile, SideExitStackMap, SideExitTarget, StackMapEntry, Target, asm_ccall, asm_comment};
-use crate::hir::{self, iseq_to_hir, BlockId, Invariant, RangeType, SideExitReason::{self, *}, SpecialBackrefSymbol, SpecialObjectType};
+use crate::hir::{self, iseq_to_hir_with_osr, BlockId, Invariant, RangeType, SideExitReason::{self, *}, SpecialBackrefSymbol, SpecialObjectType};
 use crate::hir::{BlockHandler, CCallVariadicData, CCallWithFrameData, CondBranchHasTypeData, Const, FieldName, FrameState, Function, Insn, InsnId, Recompile, SendDirectData, SendFallbackReason, qualified_method_name};
 use crate::hir_type::{types, Type};
 use crate::options::{get_option, InlineDepth, DEFAULT_MAX_VERSIONS};
@@ -241,6 +241,62 @@ pub extern "C" fn rb_zjit_iseq_gen_entry_point(iseq: IseqPtr, ec: EcPtr, jit_exc
         // We need to do this even if code_ptr is None because gen_iseq() may have already used asm.compile().
         cb.mark_all_executable();
 
+        code_ptr.map_or(std::ptr::null(), |ptr| ptr.raw_ptr(cb))
+    })
+}
+
+/// CRuby API to compile an ISEQ with an OSR entry point at `insn_idx`.
+#[unsafe(no_mangle)]
+pub extern "C" fn rb_zjit_iseq_gen_osr_entry_point(iseq: IseqPtr, ec: EcPtr, insn_idx: u32) -> *const u8 {
+    if unsafe { rb_ec_stack_check(ec as _) } != 0 {
+        incr_counter!(skipped_native_stack_full);
+        return std::ptr::null();
+    }
+
+    with_vm_lock(src_loc!(), || {
+        if !can_start_compile() {
+            return std::ptr::null();
+        }
+
+        let cb = ZJITState::get_code_block();
+        let payload = get_or_create_iseq_payload(iseq);
+        if let Some((_, version)) = payload.osr_versions.iter().rev().find(|(idx, _)| *idx == insn_idx) {
+            match &unsafe { version.as_ref() }.status {
+                IseqStatus::Compiled(code_ptrs) => return code_ptrs.start_ptr.raw_ptr(cb),
+                IseqStatus::CantCompile(_) => return std::ptr::null(),
+                _ => {}
+            }
+        }
+        if payload.osr_versions.len() >= max_iseq_versions() {
+            return std::ptr::null();
+        }
+
+        update_self_is_heap_object(iseq, unsafe { get_ec_cfp(ec) });
+        update_cref(iseq, unsafe { rb_zjit_frame_cref(get_ec_cfp(ec)) });
+
+        let code_ptr = with_compile_time_stat(compile_time_ns, || {
+            trace_compile_phase_with(|| iseq_get_location(iseq, insn_idx), || {
+                let mut version = IseqVersion::new(iseq);
+                let start_pos = cb.get_write_pos();
+                let result = compile_iseq_with_osr(iseq, Some(insn_idx))
+                    .and_then(|function| gen_iseq_body(cb, iseq, version, Some(&function)));
+                match &result {
+                    Ok(code_ptrs) => {
+                        unsafe { version.as_mut() }.status = IseqStatus::Compiled(code_ptrs.clone());
+                        incr_counter!(compiled_iseq_count);
+                        trace_compile_size_with(cb, || iseq_get_location(iseq, insn_idx), start_pos);
+                    }
+                    Err(err) => {
+                        unsafe { version.as_mut() }.status = IseqStatus::CantCompile(err.clone());
+                        incr_counter!(failed_iseq_count);
+                    }
+                }
+                payload.osr_versions.push((insn_idx, version));
+                result.map(|code_ptrs| code_ptrs.start_ptr)
+            })
+        });
+
+        cb.mark_all_executable();
         code_ptr.map_or(std::ptr::null(), |ptr| ptr.raw_ptr(cb))
     })
 }
@@ -780,6 +836,7 @@ fn gen_insn(cb: &mut CodeBlock, jit: &mut JITState, asm: &mut Assembler, functio
         Insn::InvokeBuiltin { bf, leaf, args, state, .. } => gen_invokebuiltin(jit, asm, function, &function.frame_state(*state), unsafe { &**bf }, *leaf, opnds!(args)),
         Insn::InvokeBlockIseqDirect { iseq, captured, args, state } => gen_invoke_block_iseq_direct(cb, jit, asm, function, *iseq, opnd!(captured), opnds!(args), &function.frame_state(*state)),
         &Insn::EntryPoint { jit_entry_idx } => no_output!(gen_entry_point(jit, asm, jit_entry_idx)),
+        &Insn::OsrEntryPoint { insn_idx } => no_output!(gen_osr_entry_point(jit, asm, insn_idx)),
         Insn::Return { val } => no_output!(gen_return(asm, opnd!(val))),
         Insn::FixnumAdd { left, right, state } => gen_fixnum_add(jit, asm, function, opnd!(left), opnd!(right), &function.frame_state(*state)),
         Insn::FixnumSub { left, right, state } => gen_fixnum_sub(jit, asm, function, opnd!(left), opnd!(right), &function.frame_state(*state)),
@@ -3030,6 +3087,16 @@ fn gen_entry_point(jit: &mut JITState, asm: &mut Assembler, jit_entry_idx: Optio
     asm.mov(Opnd::mem(64, EC, RUBY_OFFSET_EC_CFP), CFP);
 }
 
+/// Compile frame setup for an OSR entry at `insn_idx`.
+fn gen_osr_entry_point(jit: &mut JITState, asm: &mut Assembler, insn_idx: u32) {
+    asm.frame_setup(&[]);
+
+    let jit_frame = JITFrame::new_iseq(unsafe { rb_iseq_pc_at_idx(jit.iseq(), insn_idx) }, jit.iseq());
+    asm.mov(Opnd::mem(64, NATIVE_BASE_PTR, -SIZEOF_VALUE_I32), Opnd::const_ptr(jit_frame));
+    asm.mov(Opnd::mem(64, CFP, RUBY_OFFSET_CFP_JIT_RETURN), NATIVE_BASE_PTR);
+    asm.mov(Opnd::mem(64, EC, RUBY_OFFSET_EC_CFP), CFP);
+}
+
 /// Compile code that exits from JIT code with a return value
 fn gen_return(asm: &mut Assembler, val: lir::Opnd) {
     // Pop the current frame (ec->cfp++)
@@ -3977,6 +4044,10 @@ fn gen_stack_overflow_check(jit: &mut JITState, asm: &mut Assembler, function: &
 
 /// Convert ISEQ into High-level IR
 fn compile_iseq(iseq: IseqPtr) -> Result<Function, CompileError> {
+    compile_iseq_with_osr(iseq, None)
+}
+
+fn compile_iseq_with_osr(iseq: IseqPtr, osr_insn_idx: Option<u32>) -> Result<Function, CompileError> {
     // Convert ZJIT instructions back to bare instructions
     unsafe { crate::cruby::rb_zjit_profile_disable(iseq) };
 
@@ -3989,7 +4060,7 @@ fn compile_iseq(iseq: IseqPtr) -> Result<Function, CompileError> {
     }
 
     let function = trace_compile_phase("build_hir", ||
-        crate::stats::with_time_stat(Counter::compile_hir_build_time_ns, || iseq_to_hir(iseq))
+        crate::stats::with_time_stat(Counter::compile_hir_build_time_ns, || iseq_to_hir_with_osr(iseq, osr_insn_idx))
     );
     let mut function = match function {
         Ok(function) => function,
