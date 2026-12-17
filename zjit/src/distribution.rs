@@ -98,6 +98,19 @@ impl<T: Copy + PartialEq + Default + std::fmt::Debug, const N: usize> Distributi
         Self { kind: DistributionKind::Monomorphic, buckets }
     }
 
+    /// Construct a summary from a slice of profiled items.
+    pub fn from_buckets(items: &[T]) -> Self {
+        let mut buckets = [Default::default(); N];
+        let len = items.len().min(N);
+        buckets[..len].copy_from_slice(&items[..len]);
+        let kind = match len {
+            0 => DistributionKind::Empty,
+            1 => DistributionKind::Monomorphic,
+            _ => DistributionKind::Polymorphic,
+        };
+        Self { kind, buckets }
+    }
+
     pub fn new(dist: &Distribution<T, N>) -> Self {
         #[cfg(debug_assertions)]
         {
