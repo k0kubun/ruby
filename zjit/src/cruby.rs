@@ -1364,6 +1364,7 @@ mod manual_defs {
     pub const RUBY_OFFSET_RSTRUCT_AS_ARY: i32 = 24; // struct RStruct, subfield "as.ary"
 
     pub const RUBY_OFFSET_RSTRING_AS_HEAP_PTR: i32 = 24; // struct RString, subfield "as.heap.ptr"
+    pub const RUBY_OFFSET_RSTRING_AS_HEAP_CAPA: i32 = 32; // struct RString, subfield "as.heap.aux.capa"
     pub const RUBY_OFFSET_RSTRING_AS_ARY: i32 = 24; // struct RString, subfield "as.embed.ary"
 
     // Constants from rb_control_frame_t vm_core.h

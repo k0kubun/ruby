@@ -12519,3 +12519,39 @@ fn test_string_setbyte_chilled_literal() {
         $labels
     "#), @r#"["String#setbyte", "Object#set_b"]"#);
 }
+
+#[test]
+fn test_string_append_fastpath() {
+    assert_snapshot!(inspect(r#"
+        def append_lit(buf) = buf << "hello".freeze
+        def append_big_lit(buf) = buf << "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789".freeze
+        def append_dyn(buf, s) = buf << s
+
+        buf = String.new("x" * 40, capacity: 256)
+        3.times do
+          append_lit(buf)
+          append_dyn(buf, "!")
+          append_dyn(buf, "")
+        end
+        append_big_lit(buf)
+
+        utf8 = String.new("a" * 40, capacity: 256, encoding: "UTF-8")
+        utf8 << "日本"
+        2.times do
+          append_lit(utf8)
+          append_dyn(utf8, "語")
+        end
+
+        frozen_err = begin
+          append_lit(("x" * 40).freeze)
+          false
+        rescue FrozenError
+          true
+        end
+
+        self_buf = String.new("ab" * 20, capacity: 256)
+        append_dyn(self_buf, self_buf)
+
+        [buf.bytesize, buf.end_with?("hello!0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"), utf8.end_with?("日本hello語hello語"), utf8.valid_encoding?, frozen_err, self_buf.bytesize]
+    "#), @"[130, true, true, true, true, 80]");
+}

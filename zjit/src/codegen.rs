@@ -744,7 +744,7 @@ fn gen_insn(cb: &mut CodeBlock, jit: &mut JITState, asm: &mut Assembler, functio
         &Insn::StringGetbyte { string, index } => gen_string_getbyte(asm, opnd!(string), opnd!(index)),
         Insn::StringByteslice { string, beg, len, state } => gen_string_byteslice(asm, opnd!(string), opnd!(beg), opnd!(len), &function.frame_state(*state)),
         Insn::StringSetbyteFixnum { string, index, value } => gen_string_setbyte_fixnum(asm, opnd!(string), opnd!(index), opnd!(value)),
-        Insn::StringAppend { recv, other, state } => gen_string_append(jit, asm, function, opnd!(recv), opnd!(other), &function.frame_state(*state)),
+        Insn::StringAppend { recv, other, state } => gen_string_append(jit, asm, function, *other, opnd!(recv), opnd!(other), &function.frame_state(*state)),
         Insn::StringAppendCodepoint { recv, other, state } => gen_string_append_codepoint(jit, asm, function, opnd!(recv), opnd!(other), &function.frame_state(*state)),
         Insn::StringEqual { left, right } => gen_string_equal(asm, opnd!(left), opnd!(right)),
         &Insn::LoadFixnum { ptr, num_bytes, byteswap } => gen_load_fixnum(asm, opnd!(ptr), num_bytes, byteswap),
@@ -4610,10 +4610,172 @@ fn gen_string_setbyte_fixnum(asm: &mut Assembler, string: Opnd, index: Opnd, val
     asm_ccall!(asm, rb_str_setbyte, string, index, value)
 }
 
-fn gen_string_append(jit: &mut JITState, asm: &mut Assembler, function: &Function, string: Opnd, val: Opnd, state: &FrameState) -> Opnd {
+fn gen_string_append(
+    jit: &mut JITState,
+    asm: &mut Assembler,
+    function: &Function,
+    other_id: InsnId,
+    string: Opnd,
+    val: Opnd,
+    state: &FrameState,
+) -> Opnd {
+    // Heap string with no flags that prevent in-place mutation (frozen, chilled, tmplocked, shared, nofree).
+    const STR_SHARED: u64 = RUBY_FL_USER0 as u64;
+    const STR_CHILLED: u64 = RUBY_FL_USER2 as u64;
+    const STR_SHARED_ROOT: u64 = RUBY_FL_USER5 as u64;
+    const STR_TMPLOCK: u64 = RUBY_FL_USER7 as u64;
+    const STR_NOFREE: u64 = RUBY_FL_USER18 as u64;
+    const HEAP_INDEPENDENT_MASK: u64 = (RUBY_FL_FREEZE as u64)
+        | STR_SHARED
+        | (RSTRING_NOEMBED as u64)
+        | STR_CHILLED
+        | STR_SHARED_ROOT
+        | STR_TMPLOCK
+        | STR_NOFREE;
+    const FASTPATH_ENC_LIMIT: u64 = ((RUBY_ENCINDEX_US_ASCII as u64) + 1) << RUBY_ENCODING_SHIFT;
+    const ENC_AND_CR_MASK: u64 = (RUBY_ENCODING_MASK as u64) | (RUBY_ENC_CODERANGE_MASK as u64);
+    const INLINE_LITERAL_MAX_BYTES: usize = 64;
+
+    let hir_block_id = asm.current_block().hir_block_id;
+    let rpo_idx = asm.current_block().rpo_index;
+    let miss_block = asm.new_block(hir_block_id, false, rpo_idx);
+    let done_block = asm.new_block(hir_block_id, false, rpo_idx);
+    let miss_edge = || Target::Block(Box::new(lir::BranchEdge { target: miss_block, args: vec![] }));
+    let done_edge = |v: Opnd| Target::Block(Box::new(lir::BranchEdge { target: done_block, args: vec![v] }));
+
+    let string = asm.load_mem(string);
+    let buf_flags = asm.load(Opnd::mem(VALUE_BITS, string, RUBY_OFFSET_RBASIC_FLAGS));
+    let masked = asm.and(buf_flags, Opnd::UImm(HEAP_INDEPENDENT_MASK));
+    asm.cmp(masked, Opnd::UImm(u64::from(RSTRING_NOEMBED)));
+    asm.jne(jit, miss_edge());
+
+    // Fastpath encodings (ASCII-8BIT, UTF-8, US-ASCII) have a 1-byte NUL terminator and accept any 7-bit append.
+    let buf_enc = asm.and(buf_flags, Opnd::UImm(u64::from(RUBY_ENCODING_MASK)));
+    asm.cmp(buf_enc, Opnd::UImm(FASTPATH_ENC_LIMIT));
+    asm.jge(jit, miss_edge());
+
+    let buf_cr = asm.and(buf_flags, Opnd::UImm(u64::from(RUBY_ENC_CODERANGE_MASK)));
+    asm.cmp(buf_cr, Opnd::UImm(u64::from(RUBY_ENC_CODERANGE_BROKEN)));
+    asm.je(jit, miss_edge());
+
+    // Compile-time frozen 7-bit string literals can be stored directly without loading from `val` or calling memcpy.
+    let inline_literal = function.type_of(other_id).ruby_object().and_then(|src| {
+        if !src.is_frozen() {
+            return None;
+        }
+        let flags = src.builtin_flags();
+        let enc = (flags & usize::try_from(RUBY_ENCODING_MASK).ok()?) >> RUBY_ENCODING_SHIFT;
+        if enc > usize::try_from(RUBY_ENCINDEX_US_ASCII).ok()? {
+            return None;
+        }
+        let bytes = unsafe { src.as_rstring_byte_slice() }?;
+        if bytes.len() <= INLINE_LITERAL_MAX_BYTES && bytes.is_ascii() {
+            Some(bytes.to_vec())
+        } else {
+            None
+        }
+    });
+
+    if let Some(bytes) = inline_literal {
+        if bytes.is_empty() {
+            asm.jmp(done_edge(string));
+        } else {
+            let add_len = u64::try_from(bytes.len()).unwrap();
+            let olen = asm.load(Opnd::mem(64, string, RUBY_OFFSET_RSTRING_LEN));
+            let capa = asm.load(Opnd::mem(64, string, RUBY_OFFSET_RSTRING_AS_HEAP_CAPA));
+            let new_len = asm.add(olen, Opnd::UImm(add_len));
+            asm.jo(jit, miss_edge());
+            asm.cmp(capa, new_len);
+            asm.jl(jit, miss_edge());
+
+            let sptr = asm.load(Opnd::mem(64, string, RUBY_OFFSET_RSTRING_AS_HEAP_PTR));
+            let dst = asm.add(sptr, olen);
+            let mut with_nul = bytes;
+            with_nul.push(0);
+            let mut off = 0usize;
+            while off < with_nul.len() {
+                let rem = with_nul.len() - off;
+                let off_i32 = i32::try_from(off).unwrap();
+                if rem >= 8 {
+                    let word = u64::from_le_bytes(with_nul[off..off + 8].try_into().unwrap());
+                    asm.store(Opnd::mem(64, dst, off_i32), Opnd::UImm(word));
+                    off += 8;
+                } else if rem >= 4 {
+                    let word = u32::from_le_bytes(with_nul[off..off + 4].try_into().unwrap());
+                    asm.store(Opnd::mem(32, dst, off_i32), Opnd::UImm(u64::from(word)));
+                    off += 4;
+                } else if rem >= 2 {
+                    let word = u16::from_le_bytes(with_nul[off..off + 2].try_into().unwrap());
+                    asm.store(Opnd::mem(16, dst, off_i32), Opnd::UImm(u64::from(word)));
+                    off += 2;
+                } else {
+                    asm.store(Opnd::mem(8, dst, off_i32), Opnd::UImm(u64::from(with_nul[off])));
+                    off += 1;
+                }
+            }
+            asm.store(Opnd::mem(64, string, RUBY_OFFSET_RSTRING_LEN), new_len);
+            asm.jmp(done_edge(string));
+        }
+    } else {
+        let val = asm.load_mem(val);
+        asm.cmp(string, val);
+        asm.je(jit, miss_edge());
+
+        let copy_block = asm.new_block(hir_block_id, false, rpo_idx);
+        let copy_edge = || Target::Block(Box::new(lir::BranchEdge { target: copy_block, args: vec![] }));
+
+        let other_flags = asm.load(Opnd::mem(VALUE_BITS, val, RUBY_OFFSET_RBASIC_FLAGS));
+        let other_cr = asm.and(other_flags, Opnd::UImm(u64::from(RUBY_ENC_CODERANGE_MASK)));
+        asm.cmp(other_cr, Opnd::UImm(u64::from(RUBY_ENC_CODERANGE_7BIT)));
+        asm.je(jit, copy_edge());
+
+        // Also allow appending a VALID string when both share the same encoding and buf is already VALID.
+        asm.cmp(other_cr, Opnd::UImm(u64::from(RUBY_ENC_CODERANGE_VALID)));
+        asm.jne(jit, miss_edge());
+        let buf_enc_cr = asm.and(buf_flags, Opnd::UImm(ENC_AND_CR_MASK));
+        let other_enc_cr = asm.and(other_flags, Opnd::UImm(ENC_AND_CR_MASK));
+        asm.cmp(buf_enc_cr, other_enc_cr);
+        asm.jne(jit, miss_edge());
+        asm.jmp(copy_edge());
+
+        asm.set_current_block(copy_block);
+        let copy_label = jit.get_label(asm, copy_block, hir_block_id);
+        asm.write_label(copy_label);
+
+        let other_len = asm.load(Opnd::mem(64, val, RUBY_OFFSET_RSTRING_LEN));
+        asm.test(other_len, other_len);
+        asm.jz(jit, done_edge(string));
+
+        let olen = asm.load(Opnd::mem(64, string, RUBY_OFFSET_RSTRING_LEN));
+        let capa = asm.load(Opnd::mem(64, string, RUBY_OFFSET_RSTRING_AS_HEAP_CAPA));
+        let new_len = asm.add(olen, other_len);
+        asm.jo(jit, miss_edge());
+        asm.cmp(capa, new_len);
+        asm.jl(jit, miss_edge());
+
+        let sptr = asm.load(Opnd::mem(64, string, RUBY_OFFSET_RSTRING_AS_HEAP_PTR));
+        let dst = asm.add(sptr, olen);
+        let src = get_string_ptr(asm, val);
+        asm.ccall(memcpy as *const u8, vec![dst, src, other_len]);
+        let term = asm.add(sptr, new_len);
+        asm.store(Opnd::mem(8, term, 0), Opnd::UImm(0));
+        asm.store(Opnd::mem(64, string, RUBY_OFFSET_RSTRING_LEN), new_len);
+        asm.jmp(done_edge(string));
+    }
+
+    asm.set_current_block(miss_block);
+    let miss_label = jit.get_label(asm, miss_block, hir_block_id);
+    asm.write_label(miss_label);
     gen_prepare_non_leaf_call(jit, asm, function, state);
-    // With a string argument, rb_str_concat() is rb_str_buf_append()
-    asm_ccall!(asm, rb_str_buf_append, string, val)
+    let res = asm_ccall!(asm, rb_str_buf_append, string, val);
+    asm.jmp(done_edge(res));
+
+    asm.set_current_block(done_block);
+    let done_label = jit.get_label(asm, done_block, hir_block_id);
+    asm.write_label(done_label);
+    let param = asm.new_block_param(VALUE_BITS);
+    asm.current_block().add_parameter(param);
+    param
 }
 
 fn gen_string_append_codepoint(jit: &mut JITState, asm: &mut Assembler, function: &Function, string: Opnd, val: Opnd, state: &FrameState) -> Opnd {
