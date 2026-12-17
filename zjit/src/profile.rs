@@ -98,6 +98,11 @@ fn profile_insn_sample(
         YARVINSN_expandarray   => profile_operands(profiler, profile, 1),
         YARVINSN_invokeblock   => profile_block_handler(profiler, profile),
         YARVINSN_invokesuper   => profile_invokesuper(profiler, profile),
+        YARVINSN_opt_new => {
+            let cd: *const rb_call_data = profiler.insn_opnd(0).as_ptr();
+            let argc = num_arguments_on_stack(cd);
+            profile_opt_new(profiler, profile, argc);
+        }
         YARVINSN_opt_send_without_block | YARVINSN_send => {
             let cd: *const rb_call_data = profiler.insn_opnd(0).as_ptr();
             let argc = num_arguments_on_stack(cd);
@@ -174,6 +179,21 @@ fn profile_operands(profiler: &mut Profiler, profile: &mut IseqProfile, n: usize
         // drop them or something
         let ty = ProfiledType::new(obj);
         observe_profiled_type(profiler, profile_type, obj, ty);
+    }
+}
+
+/// Profile the receiver class of `opt_new` (at `TOPN(argc)`).
+fn profile_opt_new(profiler: &mut Profiler, profile: &mut IseqProfile, argc: usize) {
+    let entry = profile.entry_mut(profiler.insn_idx);
+    if entry.opnd_types.is_empty() {
+        entry.opnd_types = vec![TypeDistribution::new()];
+    }
+    let obj = profiler.peek_at_stack(argc as isize);
+    if unsafe { RB_TYPE_P(obj, RUBY_T_CLASS) } {
+        VALUE::from(profiler.iseq).write_barrier(obj);
+        entry.opnd_types[0].observe(ProfiledType::object(obj));
+    } else {
+        entry.opnd_types[0].observe_other();
     }
 }
 

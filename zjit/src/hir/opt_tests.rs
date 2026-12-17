@@ -31462,4 +31462,49 @@ mod hir_opt_tests {
           Return v10
         ");
     }
+
+    #[test]
+    fn test_opt_new_profiled_class() {
+        eval("
+            class OptNewNode
+              def initialize(a) = (@a = a)
+              def self.make(a) = self.new(a)
+            end
+            OptNewNode.make(1)
+            OptNewNode.make(2)
+        ");
+        assert_snapshot!(hir_string_proc("OptNewNode.method(:make)"), @"
+        fn make@<compiled>:4:
+        bb1():
+          EntryPoint interpreter
+          v1:BasicObject = LoadSelf
+          v2:CPtr = LoadSP
+          v3:BasicObject = LoadField v2, :a@0x1000
+          Jump bb3(v1, v3)
+        bb2():
+          EntryPoint JIT(0)
+          v6:BasicObject = LoadArg :self@0
+          v7:BasicObject = LoadArg :a@1
+          Jump bb3(v6, v7)
+        bb3(v9:BasicObject, v10:BasicObject):
+          v14:NilClass = Const Value(nil)
+          v52:ClassSubclass[OptNewNode@0x1001] = GuardBitEquals v9, Value(VALUE(0x1001)) recompile
+          PatchPoint MethodRedefined(OptNewNode@0x1001, new@0x1002, cme:0x1008)
+          v56:ObjectSubclass[class_exact:OptNewNode] = ObjectAllocClass OptNewNode:VALUE(0x1001)
+          PatchPoint NoEPEscape(make)
+          PatchPoint NoSingletonClass(OptNewNode@0x1001)
+          PatchPoint MethodRedefined(OptNewNode@0x1001, initialize@0x1030, cme:0x1038)
+          PushInlineFrame :initialize, v56 (0x1060), num_args=1
+          v70:CShape = LoadField v56, :shape_id@0x1080
+          v71:CShape[0x1081] = GuardBitEquals v70, CShape(0x1081) recompile
+          StoreField v56, :@a@0x1082, v10
+          WriteBarrier v56, v10
+          v74:CShape[0x1083] = Const CShape(0x1083)
+          StoreField v56, :shape_id@0x1080, v74
+          PatchPoint NoEPEscape(initialize)
+          PopInlineFrame
+          CheckInterrupts
+          Return v56
+        ");
+    }
 }

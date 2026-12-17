@@ -12519,3 +12519,22 @@ fn test_string_setbyte_chilled_literal() {
         $labels
     "#), @r#"["String#setbyte", "Object#set_b"]"#);
 }
+
+#[test]
+fn test_opt_new_profiled_class() {
+    assert_snapshot!(inspect(r#"
+        class BaseNode
+          attr_reader :x
+          def initialize(x) = (@x = x)
+          def self.make(x) = self.new(x)
+        end
+        class SubNode < BaseNode; end
+
+        a = BaseNode.make(1)
+        b = BaseNode.make(2)
+        c = SubNode.make(3)
+        def BaseNode.new(x) = [:custom, x]
+        d = BaseNode.make(4)
+        [a.class, a.x, b.x, c.class, c.x, d]
+    "#), @"[BaseNode, 1, 2, SubNode, 3, [:custom, 4]]");
+}

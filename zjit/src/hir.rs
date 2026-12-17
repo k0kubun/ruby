@@ -4818,6 +4818,20 @@ impl Function {
         TypeDistributionSummary::empty()
     }
 
+    fn profiled_class_object(&self, val: InsnId, state: InsnId) -> Option<VALUE> {
+        let profiles = self.profiles.as_ref()?;
+        let summary = self.profile_summary(profiles, val, state);
+        if !summary.is_monomorphic() {
+            return None;
+        }
+        let ty = summary.bucket(0);
+        if ty.flags().is_object_profiling() && unsafe { RB_TYPE_P(ty.class(), RUBY_T_CLASS) } {
+            Some(ty.class())
+        } else {
+            None
+        }
+    }
+
     fn polymorphic_summary(&self, profiles: &ProfileOracle, recv: InsnId, state: InsnId) -> Option<TypeDistributionSummary> {
         let Some(entries) = profiles.get(state) else {
             return None;
@@ -5850,21 +5864,61 @@ impl Function {
                             self.push_insn_id(block, insn_id); continue;
                         }
                     }
-                    &Insn::IsMethodCfunc { val, cd, cfunc, state } if self.type_of(val).ruby_object_known() => {
-                        let class = self.type_of(val).ruby_object().unwrap();
-                        let cd_owner = self.frame_state_iseq(state);
-                        let cme = unsafe { rb_zjit_vm_search_method(cd_owner.into(), cd as *mut rb_call_data, class) };
-                        let is_expected_cfunc = unsafe { rb_zjit_cme_is_cfunc(cme, cfunc as *const c_void) };
-                        let method = unsafe { rb_vm_ci_mid((*cd).ci) };
-                        self.push_insn(block, Insn::PatchPoint { invariant: Invariant::MethodRedefined { klass: class, method, cme }, state });
-                        let replacement = self.push_insn(block, Insn::Const { val: Const::CBool(is_expected_cfunc) });
-                        self.insn_types[replacement] = self.infer_type(replacement);
-                        self.make_equal_to(insn_id, replacement);
+                    &Insn::IsMethodCfunc { val, cd, cfunc, state } => {
+                        let class = if let Some(class) = self.type_of(val).ruby_object() {
+                            Some(class)
+                        } else if !self.policy.no_side_exits {
+                            self.profiled_class_object(val, state).map(|class| {
+                                let guard = self.push_insn(block, Insn::GuardBitEquals {
+                                    val,
+                                    expected: Const::Value(class),
+                                    reason: Box::new(SideExitReason::GuardType(Type::from_value(class))),
+                                    state,
+                                    recompile: Some(Recompile),
+                                });
+                                self.insn_types[guard] = self.infer_type(guard);
+                                class
+                            })
+                        } else {
+                            None
+                        };
+                        if let Some(class) = class {
+                            let cd_owner = self.frame_state_iseq(state);
+                            let cme = unsafe { rb_zjit_vm_search_method(cd_owner.into(), cd as *mut rb_call_data, class) };
+                            let is_expected_cfunc = unsafe { rb_zjit_cme_is_cfunc(cme, cfunc as *const c_void) };
+                            let method = unsafe { rb_vm_ci_mid((*cd).ci) };
+                            self.push_insn(block, Insn::PatchPoint { invariant: Invariant::MethodRedefined { klass: class, method, cme }, state });
+                            let replacement = self.push_insn(block, Insn::Const { val: Const::CBool(is_expected_cfunc) });
+                            self.insn_types[replacement] = self.infer_type(replacement);
+                            self.make_equal_to(insn_id, replacement);
+                        } else {
+                            self.push_insn_id(block, insn_id);
+                        }
                     }
                     &Insn::ObjectAlloc { val, state } => {
                         if let Some(replacement) = self.try_inline_object_alloc(block, val, state) {
                             self.insn_types[replacement] = self.infer_type(replacement);
                             self.make_equal_to(insn_id, replacement);
+                        } else if !self.policy.no_side_exits {
+                            if let Some(class) = self.profiled_class_object(val, state) {
+                                if class_has_leaf_allocator(class) {
+                                    let guard = self.push_insn(block, Insn::GuardBitEquals {
+                                        val,
+                                        expected: Const::Value(class),
+                                        reason: Box::new(SideExitReason::GuardType(Type::from_value(class))),
+                                        state,
+                                        recompile: Some(Recompile),
+                                    });
+                                    self.insn_types[guard] = self.infer_type(guard);
+                                    let replacement = self.push_insn(block, Insn::ObjectAllocClass { class, state });
+                                    self.insn_types[replacement] = self.infer_type(replacement);
+                                    self.make_equal_to(insn_id, replacement);
+                                } else {
+                                    self.push_insn_id(block, insn_id);
+                                }
+                            } else {
+                                self.push_insn_id(block, insn_id);
+                            }
                         } else {
                             self.push_insn_id(block, insn_id);
                         }
@@ -9788,6 +9842,17 @@ impl ProfileOracle {
         }
     }
 
+    /// Map the interpreter-recorded receiver class of `opt_new` onto `stack_topn(argc)`.
+    fn profile_opt_new(&mut self, snapshot: InsnId, state: &FrameState, argc: usize) {
+        let payload = get_or_create_iseq_payload(state.iseq);
+        let Some(operand_types) = payload.profile.get_operand_types(state.insn_idx) else { return };
+        if let Some(dist) = operand_types.first() {
+            if let Ok(recv) = state.stack_topn(argc) {
+                self.types.entry(snapshot).or_default().push((recv, TypeDistributionSummary::new(dist)));
+            }
+        }
+    }
+
     /// Map the interpreter-recorded types of self onto the HIR self
     fn profile_self(&mut self, snapshot: InsnId, state: &FrameState, self_param: InsnId) {
         let iseq_insn_idx = state.insn_idx;
@@ -10135,6 +10200,10 @@ fn add_iseq_to_hir(
                 // Do nothing
             } else if opcode == YARVINSN_getblockparamproxy || opcode == YARVINSN_trace_getblockparamproxy {
                 // Do nothing
+            } else if opcode == YARVINSN_opt_new || opcode == YARVINSN_trace_opt_new {
+                let cd: *const rb_call_data = get_arg(pc, 0).as_ptr();
+                let argc = crate::profile::num_arguments_on_stack(cd);
+                profiles.profile_opt_new(exit_id, &exit_state, argc);
             } else {
                 profiles.profile_stack(exit_id, &exit_state);
             }
