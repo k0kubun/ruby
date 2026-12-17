@@ -1,6 +1,6 @@
 //! Runtime state of ZJIT.
 
-use crate::codegen::{gen_entry_trampoline, gen_exit_trampoline, gen_function_stub_hit_trampoline, gen_materialize_exit_trampoline, gen_materialize_exit_trampoline_with_counter, trace_compile_size};
+use crate::codegen::{gen_ary_push_trampoline, gen_entry_trampoline, gen_exit_trampoline, gen_function_stub_hit_trampoline, gen_materialize_exit_trampoline, gen_materialize_exit_trampoline_with_counter, gen_send_call_trampoline, gen_wb_trampoline, trace_compile_size};
 use crate::cruby::{self, rb_bug_panic_hook, rb_vm_insn_count, src_loc, EcPtr, Qnil, Qtrue, rb_profile_frames, rb_profile_frame_full_label, rb_profile_frame_absolute_path, rb_profile_frame_path, VALUE, VM_INSTRUCTION_SIZE, with_vm_lock, rust_str_to_id, rb_funcallv, rb_const_get, rb_cRubyVM};
 use crate::cruby_methods;
 use cruby::{ID, rb_callable_method_entry, get_def_method_serial, rb_gc_register_mark_object, rb_zjit_weak_references_new, ruby_str_to_rust_string_result};
@@ -126,6 +126,15 @@ pub struct ZJITState {
     /// Trampoline to call function_stub_hit
     function_stub_hit_trampoline: CodePtr,
 
+    /// Trampoline to indirect-jump to a dynamic JIT target in R9
+    send_call_trampoline: CodePtr,
+
+    /// Preserve-all-regs trampoline for slow-path write barriers (args in R11=recv, R10=val)
+    wb_trampoline: CodePtr,
+
+    /// Preserve-all-regs trampoline for slow-path rb_ary_push (args in R11=ary, R10=val)
+    ary_push_trampoline: CodePtr,
+
     /// Counter pointers for full frame C functions
     full_frame_cfunc_counter_pointers: HashMap<String, Box<u64>>,
 
@@ -208,6 +217,9 @@ impl ZJITState {
         let entry_trampoline = gen_entry_trampoline(&mut cb).unwrap().raw_ptr(&cb);
         let exit_trampoline = gen_exit_trampoline(&mut cb).unwrap();
         let function_stub_hit_trampoline = gen_function_stub_hit_trampoline(&mut cb).unwrap();
+        let send_call_trampoline = gen_send_call_trampoline(&mut cb).unwrap();
+        let wb_trampoline = gen_wb_trampoline(&mut cb).unwrap();
+        let ary_push_trampoline = gen_ary_push_trampoline(&mut cb).unwrap();
 
         let perfetto_tracer = if get_option!(trace_side_exits).is_some() || get_option!(trace_compiles) || get_option!(trace_invalidation) || get_option!(trace_fallbacks) {
             Some(PerfettoTracer::new())
@@ -230,6 +242,9 @@ impl ZJITState {
             method_annotations,
             exit_trampoline,
             function_stub_hit_trampoline,
+            send_call_trampoline,
+            wb_trampoline,
+            ary_push_trampoline,
             full_frame_cfunc_counter_pointers: HashMap::new(),
             not_annotated_frame_cfunc_counter_pointers: HashMap::new(),
             ccall_counter_pointers: HashMap::new(),
@@ -402,6 +417,18 @@ impl ZJITState {
     /// Return a code pointer to the side-exit trampoline
     pub fn get_exit_trampoline() -> CodePtr {
         ZJITState::get_instance().exit_trampoline
+    }
+
+    pub fn get_send_call_trampoline() -> CodePtr {
+        ZJITState::get_instance().send_call_trampoline
+    }
+
+    pub fn get_wb_trampoline() -> CodePtr {
+        ZJITState::get_instance().wb_trampoline
+    }
+
+    pub fn get_ary_push_trampoline() -> CodePtr {
+        ZJITState::get_instance().ary_push_trampoline
     }
 
     /// Return a code pointer to the materialize_exit trampoline

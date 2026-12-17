@@ -387,6 +387,71 @@ class Integer
         self
       end
     end
+
+    if Primitive.rb_builtin_basic_definition_p(:step)
+      def step(limit = (limit_omitted = true; nil), step = (step_omitted = true; 1), to: (to_omitted = true; nil), by: (by_omitted = true; nil)) # :nodoc:
+        Primitive.attr! :inline_block, :always_inline, :c_trace, :without_interrupts
+
+        if defined?(yield) && !limit_omitted && to_omitted && by_omitted &&
+           Integer === limit && Integer === step
+          if step > 0
+            i = self
+            if i <= limit
+              while true
+                yield i
+                i += step
+                break if i > limit
+              end
+            end
+            return self
+          elsif step < 0
+            i = self
+            if i >= limit
+              while true
+                yield i
+                i += step
+                break if i < limit
+              end
+            end
+            return self
+          end
+        end
+
+        if to_omitted && by_omitted
+          if limit_omitted
+            super()
+          elsif step_omitted
+            super(limit)
+          else
+            super(limit, step)
+          end
+        elsif to_omitted
+          if limit_omitted
+            super(by: by)
+          elsif step_omitted
+            super(limit, by: by)
+          else
+            super(limit, step, by: by)
+          end
+        elsif by_omitted
+          if limit_omitted
+            super(to: to)
+          elsif step_omitted
+            super(limit, to: to)
+          else
+            super(limit, step, to: to)
+          end
+        else
+          if limit_omitted
+            super(to: to, by: by)
+          elsif step_omitted
+            super(limit, to: to, by: by)
+          else
+            super(limit, step, to: to, by: by)
+          end
+        end
+      end
+    end
   end
 end
 

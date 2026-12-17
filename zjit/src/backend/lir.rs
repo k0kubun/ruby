@@ -6,7 +6,7 @@ use std::mem::take;
 use std::rc::Rc;
 use crate::bitset::BitSet;
 use crate::perf;
-use crate::cruby::{IseqPtr, RUBY_OFFSET_CFP_SP, SIZEOF_VALUE_I32, VALUE, vm_stack_canary, zjit_jit_frame};
+use crate::cruby::{IseqPtr, RUBY_OFFSET_CFP_BLOCK_CODE, RUBY_OFFSET_CFP_EP, RUBY_OFFSET_CFP_JIT_RETURN, RUBY_OFFSET_CFP_SELF, RUBY_OFFSET_CFP_SP, RUBY_OFFSET_EC_CFP, RUBY_SIZEOF_CONTROL_FRAME, SIZEOF_VALUE_I32, VALUE, VM_BLOCK_HANDLER_NONE, rb_callable_method_entry_t, vm_stack_canary, zjit_jit_frame};
 use crate::hir::{Invariant, SideExitReason};
 use crate::hir;
 use crate::options::{TraceExits, get_option};
@@ -132,6 +132,9 @@ pub struct BasicBlock {
     // RPO position of the source HIR block
     pub rpo_index: usize,
 
+    // Whether this block is a cold slow-path that should be laid out at the end of the function
+    pub is_cold: bool,
+
     // Range of instruction IDs in this block
     pub from: InsnId,
     pub to: InsnId,
@@ -149,6 +152,7 @@ impl BasicBlock {
             insn_ids: vec![],
             parameters: vec![],
             rpo_index,
+            is_cold: false,
             from: InsnId(0),
             to: InsnId(0),
         }
@@ -256,6 +260,9 @@ pub use crate::backend::current::{
     C_ARG_OPNDS, C_RET_OPND,
 };
 
+#[cfg(target_arch = "x86_64")]
+pub static JIT_PRESERVED_REGS: &[Opnd] = &[CFP, SP, EC, Opnd::Reg(crate::asm::x86_64::R14_REG), Opnd::Reg(crate::asm::x86_64::R15_REG)];
+#[cfg(not(target_arch = "x86_64"))]
 pub static JIT_PRESERVED_REGS: &[Opnd] = &[CFP, SP, EC];
 
 /// Where the C calling convention passes an argument.
@@ -625,6 +632,30 @@ pub enum BlockHandler {
     Proc(Opnd),
 }
 
+/// Information needed to materialize a virtual-CFP leaf callee's OWN depth-0 CFP on a cold SideExit.
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+pub struct VirtualLeafFrameExit {
+    pub cme: *const rb_callable_method_entry_t,
+    pub recv: Opnd,
+    pub ep_offset: i32,
+    pub frame_type: u64,
+    pub write_block_code: bool,
+}
+
+/// Information needed to materialize an elided (virtual) inline frame lazily on a cold SideExit.
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+pub struct VirtualFrameExit {
+    pub caller_jit_frame: Opnd,
+    pub caller_saved_sp_bytes: i32,
+    pub caller_depth: usize,
+    pub cme: *const rb_callable_method_entry_t,
+    pub recv: Opnd,
+    pub captured: Option<Opnd>,
+    pub ep_offset: i32,
+    pub frame_type: u64,
+    pub write_block_code: bool,
+}
+
 /// Context for a side exit. If `SideExit` matches, it reuses the same code.
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub struct SideExit {
@@ -633,6 +664,10 @@ pub struct SideExit {
     pub iseq: IseqPtr,
     /// Stack map for the top-most frame and any inlined frames below.
     pub stack_map: SideExitStackMap,
+    /// Deferred (virtual) inline frames to materialize lazily before saving the top-most frame.
+    pub virtual_frames: Vec<VirtualFrameExit>,
+    /// Optional depth-0 CFP to materialize first when exiting from a virtual-CFP leaf callee.
+    pub virtual_leaf_frame: Option<VirtualLeafFrameExit>,
     /// If set, the side exit will invalidate the compiled ISEQ for recompilation.
     pub recompile: Option<SideExitRecompile>,
 }
@@ -919,6 +954,43 @@ pub enum Insn {
     // A low-level instruction that loads a value into a register.
     Load { opnd: Opnd, out: Opnd },
 
+    /// Swap 64B [array+0x10..0x4F] with 64B [array+0x50..0x8F] using 128-bit SSE2 movdqu (0 GP regs).
+    ArrayRotate8Simd { array: Opnd },
+
+    /// Load 8 VALUEs from [rhs+0x10..0x4F] into xmm0..3 and return bitwise AND of all 8 values in `out`.
+    ArrayTagCheck8Simd { rhs: Opnd, out: Opnd },
+
+    /// Store xmm0..3 (loaded by ArrayTagCheck8Simd) into [dst+0x10..0x4F] using 4x 128-bit movdqu.
+    ArrayStore8Simd { dst: Opnd },
+
+    /// Store `captured->ep | 1` (block specval) to `dest` on a cold side-exit path.
+    StoreBlockSpecval { dest: Opnd, captured: Opnd },
+
+    /// Zero-clobber, zero-block-split write barrier: 2-insn inline immediate test + out-of-line preserve-all-regs trampoline.
+    WriteBarrierFast { recv: Opnd, val: Opnd },
+
+    /// Zero-clobber, zero-block-split Array#<< fast path + out-of-line preserve-all-regs rb_ary_push trampoline.
+    ArrayPushFast {
+        array: Opnd,
+        val: Opnd,
+        val_is_imm: bool,
+        live_sp_bytes: i32,
+        live_jit_frame: *const zjit_jit_frame,
+        live_depth: usize,
+    },
+
+    /// Load a 64-bit VALUE from `[base + tagged_index * 4 + disp]` (tagged Fixnum index, zero unbox!).
+    LoadIndexedTagged { base: Opnd, tagged_index: Opnd, disp: i32, out: Opnd },
+
+    /// Compare `2 * length` against `tagged_index` (unsigned flags set for `jbe` OOB/negative check, 0 GP regs).
+    CmpLen2Tagged { length: Opnd, tagged_index: Opnd },
+
+    /// Load a 64-bit VALUE from `[base + index * 8]` using hardware SIB addressing.
+    LoadIndexed { base: Opnd, index: Opnd, out: Opnd },
+
+    /// Store a 64-bit VALUE to `[base + index * 8]` using hardware SIB addressing.
+    StoreIndexed { base: Opnd, index: Opnd, val: Opnd },
+
     // A low-level instruction that loads a value into a specified register.
     LoadInto { dest: Opnd, opnd: Opnd },
 
@@ -1008,6 +1080,15 @@ macro_rules! target_for_each_operand_impl {
                         visit_one!(opnd);
                     }
                 }
+                for vf in $reborrow!(data.exit.virtual_frames) {
+                    visit_one!($reborrow!(vf.recv));
+                    if let Some(cap) = $reborrow!(vf.captured) {
+                        visit_one!(cap);
+                    }
+                }
+                if let Some(lf) = $reborrow!(data.exit.virtual_leaf_frame) {
+                    visit_one!($reborrow!(lf.recv));
+                }
             }
             Target::Block(edge) => {
                 visit_many!(edge.args);
@@ -1064,6 +1145,9 @@ macro_rules! for_each_operand_impl {
             Insn::CRet(opnd) |
             Insn::JmpOpnd(opnd) |
             Insn::Lea { opnd, .. } |
+            Insn::ArrayRotate8Simd { array: opnd } |
+            Insn::ArrayTagCheck8Simd { rhs: opnd, .. } |
+            Insn::ArrayStore8Simd { dst: opnd } |
             Insn::Load { opnd, .. } |
             Insn::LoadSExt { opnd, .. } |
             Insn::Not { opnd, .. } |
@@ -1094,6 +1178,12 @@ macro_rules! for_each_operand_impl {
             Insn::Mov { dest: opnd0, src: opnd1 } |
             Insn::Or { left: opnd0, right: opnd1, .. } |
             Insn::RShift { opnd: opnd0, shift: opnd1, .. } |
+            Insn::StoreBlockSpecval { dest: opnd0, captured: opnd1 } |
+            Insn::WriteBarrierFast { recv: opnd0, val: opnd1 } |
+            Insn::ArrayPushFast { array: opnd0, val: opnd1, .. } |
+            Insn::LoadIndexedTagged { base: opnd0, tagged_index: opnd1, .. } |
+            Insn::CmpLen2Tagged { length: opnd0, tagged_index: opnd1 } |
+            Insn::LoadIndexed { base: opnd0, index: opnd1, .. } |
             Insn::Store { dest: opnd0, src: opnd1 } |
             Insn::Sub { left: opnd0, right: opnd1, .. } |
             Insn::Mul { left: opnd0, right: opnd1, .. } |
@@ -1102,6 +1192,11 @@ macro_rules! for_each_operand_impl {
             Insn::Xor { left: opnd0, right: opnd1, .. } => {
                 visit_one!(opnd0);
                 visit_one!(opnd1);
+            }
+            Insn::StoreIndexed { base, index, val } => {
+                visit_one!(base);
+                visit_one!(index);
+                visit_one!(val);
             }
             Insn::CCall { data } => {
                 visit_many!(data.opnds);
@@ -1239,6 +1334,16 @@ impl Insn {
             Insn::LeaJumpTarget { .. } => "LeaJumpTarget",
             Insn::Lea { .. } => "Lea",
             Insn::Load { .. } => "Load",
+            Insn::ArrayRotate8Simd { .. } => "ArrayRotate8Simd",
+            Insn::ArrayTagCheck8Simd { .. } => "ArrayTagCheck8Simd",
+            Insn::ArrayStore8Simd { .. } => "ArrayStore8Simd",
+            Insn::StoreBlockSpecval { .. } => "StoreBlockSpecval",
+            Insn::WriteBarrierFast { .. } => "WriteBarrierFast",
+            Insn::ArrayPushFast { .. } => "ArrayPushFast",
+            Insn::LoadIndexed { .. } => "LoadIndexed",
+            Insn::LoadIndexedTagged { .. } => "LoadIndexedTagged",
+            Insn::CmpLen2Tagged { .. } => "CmpLen2Tagged",
+            Insn::StoreIndexed { .. } => "StoreIndexed",
             Insn::LoadInto { .. } => "LoadInto",
             Insn::LoadSExt { .. } => "LoadSExt",
             Insn::LShift { .. } => "LShift",
@@ -1277,6 +1382,9 @@ impl Insn {
             Insn::Lea { out, .. } |
             Insn::LeaJumpTarget { out, .. } |
             Insn::Load { out, .. } |
+            Insn::ArrayTagCheck8Simd { out, .. } |
+            Insn::LoadIndexed { out, .. } |
+            Insn::LoadIndexedTagged { out, .. } |
             Insn::LoadSExt { out, .. } |
             Insn::LShift { out, .. } |
             Insn::ByteSwap { out, .. } |
@@ -1310,6 +1418,9 @@ impl Insn {
             Insn::Lea { out, .. } |
             Insn::LeaJumpTarget { out, .. } |
             Insn::Load { out, .. } |
+            Insn::ArrayTagCheck8Simd { out, .. } |
+            Insn::LoadIndexed { out, .. } |
+            Insn::LoadIndexedTagged { out, .. } |
             Insn::LoadSExt { out, .. } |
             Insn::LShift { out, .. } |
             Insn::ByteSwap { out, .. } |
@@ -1924,6 +2035,12 @@ impl Assembler
     }
 
     // Create a new LIR basic block.  Returns the newly created block ID
+    pub fn new_cold_block(&mut self, hir_block_id: hir::BlockId, rpo_index: usize) -> BlockId {
+        let block_id = self.new_block(hir_block_id, false, rpo_index);
+        self.basic_blocks[block_id.0].is_cold = true;
+        block_id
+    }
+
     pub fn new_block(&mut self, hir_block_id: hir::BlockId, is_entry: bool, rpo_index: usize) -> BlockId {
         let bb_id = BlockId(self.basic_blocks.len());
         let lir_bb = BasicBlock::new(bb_id, hir_block_id, is_entry, rpo_index);
@@ -3051,12 +3168,68 @@ impl Assembler
 
         /// Restore VM state for the side exit.
         fn compile_exit_save_state(asm: &mut Assembler, exit: &SideExit) {
-            let SideExit { vm_stack_size, stack_map, .. } = exit;
+            let SideExit { vm_stack_size, stack_map, virtual_frames, virtual_leaf_frame, .. } = exit;
 
             // Side exit blocks are not part of the CFG at the moment,
             // so we need to manually ensure that patchpoints get padded
             // so that nobody stomps on us
             asm.boundary_pad();
+
+            // If exiting from a virtual-CFP leaf callee (caller did not push our CFP),
+            // materialize our depth-0 CFP first starting from caller's saved cfp->sp!
+            if let Some(lf) = virtual_leaf_frame {
+                asm_comment!(asm, "materialize virtual-CFP leaf callee frame on side exit");
+                asm.mov(SP, Opnd::mem(64, CFP, RUBY_OFFSET_CFP_SP));
+                asm.store(Opnd::mem(64, SP, (lf.ep_offset - 2) * SIZEOF_VALUE_I32), Opnd::Value(VALUE::from(lf.cme)));
+                asm.store(Opnd::mem(64, SP, (lf.ep_offset - 1) * SIZEOF_VALUE_I32), Opnd::UImm(VM_BLOCK_HANDLER_NONE as u64));
+                asm.store(Opnd::mem(64, SP, lf.ep_offset * SIZEOF_VALUE_I32), Opnd::UImm(lf.frame_type));
+                let cfp_off = -(RUBY_SIZEOF_CONTROL_FRAME as i32);
+                asm.store(Opnd::mem(64, CFP, RUBY_OFFSET_CFP_SELF + cfp_off), lf.recv);
+                asm.lea_into(Opnd::mem(64, CFP, RUBY_OFFSET_CFP_EP + cfp_off), Opnd::mem(64, SP, lf.ep_offset * SIZEOF_VALUE_I32));
+                if lf.write_block_code {
+                    asm.store(Opnd::mem(64, CFP, RUBY_OFFSET_CFP_BLOCK_CODE + cfp_off), Opnd::UImm(0));
+                }
+                asm.store(Opnd::mem(64, CFP, RUBY_OFFSET_CFP_JIT_RETURN + cfp_off), NATIVE_BASE_PTR);
+                asm.add_into(SP, Opnd::Imm(((lf.ep_offset + 1) * SIZEOF_VALUE_I32) as i64));
+                asm.sub_into(CFP, Opnd::Imm(RUBY_SIZEOF_CONTROL_FRAME as i64));
+                asm.store(Opnd::mem(64, EC, RUBY_OFFSET_EC_CFP), CFP);
+            }
+
+            // Materialize any deferred (virtual) inline frames lazily on this cold side-exit path
+            // before saving the innermost frame's cfp->sp and multi-frame stack_map.
+            for vf in virtual_frames {
+                asm_comment!(asm, "materialize virtual inline frame on side exit");
+                let caller_slot = Opnd::mem(64, NATIVE_BASE_PTR, -(SIZEOF_VALUE_I32 * (vf.caller_depth as i32 + 1)));
+                asm.store(caller_slot, vf.caller_jit_frame);
+                asm.lea_into(Opnd::mem(64, CFP, RUBY_OFFSET_CFP_SP), Opnd::mem(64, SP, vf.caller_saved_sp_bytes));
+                // Push VM env words: ep[-2] = cme, ep[-1] = specval, ep[0] = frame_type
+                asm.store(Opnd::mem(64, SP, (vf.ep_offset - 2) * SIZEOF_VALUE_I32), Opnd::Value(VALUE::from(vf.cme)));
+                if let Some(cap) = vf.captured {
+                    asm.push_insn(Insn::StoreBlockSpecval {
+                        dest: Opnd::mem(64, SP, (vf.ep_offset - 1) * SIZEOF_VALUE_I32),
+                        captured: cap,
+                    });
+                } else {
+                    asm.store(Opnd::mem(64, SP, (vf.ep_offset - 1) * SIZEOF_VALUE_I32), Opnd::UImm(VM_BLOCK_HANDLER_NONE as u64));
+                }
+                asm.store(Opnd::mem(64, SP, vf.ep_offset * SIZEOF_VALUE_I32), Opnd::UImm(vf.frame_type));
+                // Push callee CFP at CFP - sizeof(CFP)
+                let cfp_off = -(RUBY_SIZEOF_CONTROL_FRAME as i32);
+                asm.store(Opnd::mem(64, CFP, RUBY_OFFSET_CFP_SELF + cfp_off), vf.recv);
+                asm.lea_into(Opnd::mem(64, CFP, RUBY_OFFSET_CFP_EP + cfp_off), Opnd::mem(64, SP, vf.ep_offset * SIZEOF_VALUE_I32));
+                if vf.write_block_code {
+                    asm.store(Opnd::mem(64, CFP, RUBY_OFFSET_CFP_BLOCK_CODE + cfp_off), Opnd::UImm(0));
+                }
+                let callee_depth = vf.caller_depth + 1;
+                asm.lea_into(
+                    Opnd::mem(64, CFP, RUBY_OFFSET_CFP_JIT_RETURN + cfp_off),
+                    Opnd::mem(64, NATIVE_BASE_PTR, -(SIZEOF_VALUE_I32 * callee_depth as i32)),
+                );
+                // Advance SP and CFP to the materialized callee frame and publish ec->cfp
+                asm.add_into(SP, Opnd::Imm(((vf.ep_offset + 1) * SIZEOF_VALUE_I32) as i64));
+                asm.sub_into(CFP, Opnd::Imm(RUBY_SIZEOF_CONTROL_FRAME as i64));
+                asm.store(Opnd::mem(64, EC, RUBY_OFFSET_EC_CFP), CFP);
+            }
 
             // TODO(alan): Use the stack map to handle cfp->sp
             asm_comment!(asm, "save cfp->sp");
@@ -3342,7 +3515,18 @@ impl Assembler
     }
 
     pub fn block_order(&self) -> Vec<BlockId> {
-        self.reverse_post_order()
+        let rpo = self.reverse_post_order();
+        let mut hot = Vec::with_capacity(rpo.len());
+        let mut cold = Vec::new();
+        for b in rpo {
+            if self.basic_blocks[b.0].is_cold {
+                cold.push(b);
+            } else {
+                hot.push(b);
+            }
+        }
+        hot.extend(cold);
+        hot
     }
 
     /// Calculate live intervals for each VReg.
@@ -4234,6 +4418,44 @@ impl Assembler {
     pub fn store(&mut self, dest: Opnd, src: Opnd) {
         assert!(!matches!(dest, Opnd::VReg { .. }), "Destination of store must not be Opnd::VReg, got: {dest:?}");
         self.push_insn(Insn::Store { dest, src });
+    }
+
+    pub fn write_barrier_fast(&mut self, recv: Opnd, val: Opnd) {
+        self.push_insn(Insn::WriteBarrierFast { recv, val });
+    }
+
+    pub fn array_push_fast(
+        &mut self,
+        array: Opnd,
+        val: Opnd,
+        val_is_imm: bool,
+        live_sp_bytes: i32,
+        live_jit_frame: *const zjit_jit_frame,
+        live_depth: usize,
+    ) {
+        self.push_insn(Insn::ArrayPushFast { array, val, val_is_imm, live_sp_bytes, live_jit_frame, live_depth });
+    }
+
+    #[must_use]
+    pub fn load_indexed_tagged(&mut self, base: Opnd, tagged_index: Opnd, disp: i32) -> Opnd {
+        let out = self.new_vreg(64);
+        self.push_insn(Insn::LoadIndexedTagged { base, tagged_index, disp, out });
+        out
+    }
+
+    pub fn cmp_len2_tagged(&mut self, length: Opnd, tagged_index: Opnd) {
+        self.push_insn(Insn::CmpLen2Tagged { length, tagged_index });
+    }
+
+    #[must_use]
+    pub fn load_indexed(&mut self, base: Opnd, index: Opnd) -> Opnd {
+        let out = self.new_vreg(64);
+        self.push_insn(Insn::LoadIndexed { base, index, out });
+        out
+    }
+
+    pub fn store_indexed(&mut self, base: Opnd, index: Opnd, val: Opnd) {
+        self.push_insn(Insn::StoreIndexed { base, index, val });
     }
 
     #[must_use]

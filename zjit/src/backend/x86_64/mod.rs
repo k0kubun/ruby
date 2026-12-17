@@ -100,6 +100,8 @@ pub const ALLOC_REGS: &[Reg] = &[
     R8_REG,
     R9_REG,
     RAX_REG,
+    R14_REG,
+    R15_REG,
 ];
 
 /// Special scratch register for intermediate processing. It should be used only by
@@ -628,6 +630,92 @@ impl Assembler {
                         asm_mov(asm, dest, src, SCRATCH0_OPND);
                     }
                     // Handle various operand combinations for spills on compile_exits.
+                    &mut Insn::ArrayRotate8Simd { array } => {
+                        let array = split_stack_membase(asm, array, SCRATCH0_OPND);
+                        asm.push_insn(Insn::ArrayRotate8Simd { array });
+                    }
+                    &mut Insn::ArrayTagCheck8Simd { rhs, out } => {
+                        let rhs = split_stack_membase(asm, rhs, SCRATCH1_OPND);
+                        let out = split_stack_membase(asm, out, SCRATCH0_OPND);
+                        asm.push_insn(Insn::ArrayTagCheck8Simd { rhs, out });
+                    }
+                    &mut Insn::ArrayStore8Simd { dst } => {
+                        let dst = split_stack_membase(asm, dst, SCRATCH0_OPND);
+                        asm.push_insn(Insn::ArrayStore8Simd { dst });
+                    }
+                    &mut Insn::StoreBlockSpecval { dest, captured } => {
+                        let dest = split_stack_membase(asm, dest, SCRATCH1_OPND);
+                        let captured = split_stack_membase(asm, captured, SCRATCH0_OPND);
+                        asm.push_insn(Insn::StoreBlockSpecval { dest, captured });
+                    }
+                    &mut Insn::WriteBarrierFast { recv, val } => {
+                        let recv = split_stack_membase(asm, recv, SCRATCH0_OPND);
+                        let val = split_stack_membase(asm, val, SCRATCH1_OPND);
+                        asm.push_insn(Insn::WriteBarrierFast { recv, val });
+                    }
+                    &mut Insn::ArrayPushFast { array, val, val_is_imm, live_sp_bytes, live_jit_frame, live_depth } => {
+                        let array = split_stack_membase(asm, array, SCRATCH0_OPND);
+                        let val = split_stack_membase(asm, val, SCRATCH1_OPND);
+                        asm.push_insn(Insn::ArrayPushFast { array, val, val_is_imm, live_sp_bytes, live_jit_frame, live_depth });
+                    }
+                    &mut Insn::LoadIndexedTagged { base, tagged_index, disp, out } => {
+                        let base = split_stack_membase(asm, base, SCRATCH0_OPND);
+                        let tagged_index = split_stack_membase(asm, tagged_index, SCRATCH1_OPND);
+                        let base = if matches!(base, Opnd::Reg(_)) { base } else { asm.mov(SCRATCH0_OPND, base); SCRATCH0_OPND };
+                        let tagged_index = if matches!(tagged_index, Opnd::Reg(_)) { tagged_index } else { asm.mov(SCRATCH1_OPND, tagged_index); SCRATCH1_OPND };
+                        let out = split_stack_membase(asm, out, SCRATCH0_OPND);
+                        if matches!(out, Opnd::Reg(_)) {
+                            asm.push_insn(Insn::LoadIndexedTagged { base, tagged_index, disp, out });
+                        } else {
+                            asm.push_insn(Insn::LoadIndexedTagged { base, tagged_index, disp, out: SCRATCH0_OPND });
+                            asm.mov(out, SCRATCH0_OPND);
+                        }
+                    }
+                    &mut Insn::CmpLen2Tagged { length, tagged_index } => {
+                        let length = split_stack_membase(asm, length, SCRATCH0_OPND);
+                        let tagged_index = split_stack_membase(asm, tagged_index, SCRATCH1_OPND);
+                        asm.push_insn(Insn::CmpLen2Tagged { length, tagged_index });
+                    }
+                    &mut Insn::LoadIndexed { base, index, out } => {
+                        let base = split_stack_membase(asm, base, SCRATCH0_OPND);
+                        let index = split_stack_membase(asm, index, SCRATCH1_OPND);
+                        let base = if matches!(base, Opnd::Reg(_)) { base } else { asm.mov(SCRATCH0_OPND, base); SCRATCH0_OPND };
+                        let index = if matches!(index, Opnd::Reg(_)) { index } else { asm.mov(SCRATCH1_OPND, index); SCRATCH1_OPND };
+                        let out = split_stack_membase(asm, out, SCRATCH0_OPND);
+                        if matches!(out, Opnd::Reg(_)) {
+                            asm.push_insn(Insn::LoadIndexed { base, index, out });
+                        } else {
+                            asm.push_insn(Insn::LoadIndexed { base, index, out: SCRATCH0_OPND });
+                            asm.mov(out, SCRATCH0_OPND);
+                        }
+                    }
+                    &mut Insn::StoreIndexed { base, index, val } => {
+                        let base = split_stack_membase(asm, base, SCRATCH0_OPND);
+                        let index = split_stack_membase(asm, index, SCRATCH1_OPND);
+                        let base = if matches!(base, Opnd::Reg(_)) { base } else { asm.mov(SCRATCH0_OPND, base); SCRATCH0_OPND };
+                        let index = if matches!(index, Opnd::Reg(_)) { index } else { asm.mov(SCRATCH1_OPND, index); SCRATCH1_OPND };
+                        let val_needs_scratch = match val {
+                            Opnd::Reg(_) => false,
+                            Opnd::Imm(i) => imm_num_bits(i) > 32,
+                            Opnd::UImm(u) => u > i32::MAX as u64,
+                            _ => true,
+                        };
+                        if !val_needs_scratch {
+                            asm.push_insn(Insn::StoreIndexed { base, index, val });
+                        } else if base != SCRATCH0_OPND && index != SCRATCH0_OPND {
+                            let val = split_stack_membase(asm, val, SCRATCH0_OPND);
+                            asm.mov(SCRATCH0_OPND, val);
+                            asm.push_insn(Insn::StoreIndexed { base, index, val: SCRATCH0_OPND });
+                        } else {
+                            let idx_shifted = if index == SCRATCH1_OPND { SCRATCH1_OPND } else { asm.mov(SCRATCH1_OPND, index); SCRATCH1_OPND };
+                            asm.push_insn(Insn::LShift { opnd: idx_shifted, shift: Opnd::UImm(3), out: idx_shifted });
+                            if base != SCRATCH0_OPND { asm.mov(SCRATCH0_OPND, base); }
+                            asm.add_into(SCRATCH0_OPND, idx_shifted);
+                            let val = split_stack_membase(asm, val, SCRATCH1_OPND);
+                            asm.mov(SCRATCH1_OPND, val);
+                            asm.store(Opnd::mem(64, SCRATCH0_OPND, 0), SCRATCH1_OPND);
+                        }
+                    }
                     &mut Insn::Store { dest, src } => {
                         let num_bits = dest.rm_num_bits();
                         let src = split_stack_membase(asm, src, SCRATCH0_OPND);
@@ -721,14 +809,20 @@ impl Assembler {
 
             // If the truthy value is a memory operand
             if let Opnd::Mem(_) = truthy {
-                // If out aliases truthy, we must load truthy into the scratch
-                // register first to avoid clobbering it with the falsy mov.
+                // If out aliases truthy, load truthy into out first, then cmov_neg with falsy
+                // (avoids clobbering SCRATCH0 when out itself is SCRATCH0).
                 if aliases_reg(&truthy, out_reg) {
-                    mov(cb, SCRATCH0_OPND.into(), truthy.into());
-                    if out != falsy {
-                        mov(cb, out.into(), falsy.into());
+                    if !aliases_reg(&falsy, out_reg) {
+                        mov(cb, out.into(), truthy.into());
+                        cmov_neg(cb, out.into(), falsy.into());
+                    } else {
+                        let tmp = if out == SCRATCH0_OPND { SCRATCH1_OPND } else { SCRATCH0_OPND };
+                        mov(cb, tmp.into(), truthy.into());
+                        if out != falsy {
+                            mov(cb, out.into(), falsy.into());
+                        }
+                        cmov_fn(cb, out.into(), tmp.into());
                     }
-                    cmov_fn(cb, out.into(), SCRATCH0_OPND.into());
                 } else {
                     if out != falsy {
                         mov(cb, out.into(), falsy.into());
@@ -736,14 +830,20 @@ impl Assembler {
                     cmov_fn(cb, out.into(), truthy.into());
                 }
             } else {
-                // If out aliases falsy, we must load falsy into the scratch
-                // register first to avoid clobbering it with the truthy mov.
+                // If out aliases falsy, load falsy into out first, then cmov_fn with truthy
+                // (avoids clobbering SCRATCH0 when out itself is SCRATCH0).
                 if aliases_reg(&falsy, out_reg) {
-                    mov(cb, SCRATCH0_OPND.into(), falsy.into());
-                    if out != truthy {
-                        mov(cb, out.into(), truthy.into());
+                    if !aliases_reg(&truthy, out_reg) {
+                        mov(cb, out.into(), falsy.into());
+                        cmov_fn(cb, out.into(), truthy.into());
+                    } else {
+                        let tmp = if out == SCRATCH0_OPND { SCRATCH1_OPND } else { SCRATCH0_OPND };
+                        mov(cb, tmp.into(), falsy.into());
+                        if out != truthy {
+                            mov(cb, out.into(), truthy.into());
+                        }
+                        cmov_neg(cb, out.into(), tmp.into());
                     }
-                    cmov_neg(cb, out.into(), SCRATCH0_OPND.into());
                 } else {
                     if out != truthy {
                         mov(cb, out.into(), truthy.into());
@@ -773,6 +873,19 @@ impl Assembler {
 
         // List of GC offsets
         let mut gc_offsets: Vec<CodePtr> = Vec::new();
+        enum ColdStub {
+            WriteBarrier { slow_lbl: Label, done_lbl: Label, recv: Opnd, val: Opnd },
+            ArrayPush {
+                slow_lbl: Label,
+                done_lbl: Label,
+                array: Opnd,
+                val: Opnd,
+                live_sp_bytes: i32,
+                live_jit_frame: *const crate::cruby::zjit_jit_frame,
+                live_depth: usize,
+            },
+        }
+        let mut cold_stubs: Vec<ColdStub> = Vec::new();
 
         // Buffered list of PosMarker callbacks to fire if codegen is successful
         let mut pos_markers: Vec<(usize, CodePtr)> = vec![];
@@ -907,6 +1020,229 @@ impl Assembler {
                     movsx(cb, out.into(), opnd.into());
                 },
 
+                &Insn::ArrayRotate8Simd { array } => {
+                    fn emit_movdqu(cb: &mut CodeBlock, load: bool, xmm: u8, base_reg_no: u8, disp: i32) {
+                        cb.write_byte(0xF3);
+                        if base_reg_no >= 8 { cb.write_byte(0x41); }
+                        cb.write_byte(0x0F);
+                        cb.write_byte(if load { 0x6F } else { 0x7F });
+                        let rm = base_reg_no & 7;
+                        if (-128..=127).contains(&disp) {
+                            cb.write_byte(0x40 | (xmm << 3) | rm);
+                            if rm == 4 { cb.write_byte(0x24); }
+                            cb.write_byte(disp as i8 as u8);
+                        } else {
+                            cb.write_byte(0x80 | (xmm << 3) | rm);
+                            if rm == 4 { cb.write_byte(0x24); }
+                            cb.write_bytes(&disp.to_le_bytes());
+                        }
+                    }
+                    let base_reg_no = match array {
+                        Opnd::Reg(r) => r.reg_no,
+                        _ => {
+                            mov(cb, R11, array.into());
+                            11
+                        }
+                    };
+                    let base_off = crate::cruby::RUBY_OFFSET_RARRAY_AS_ARY;
+                    for i in 0..4u8 {
+                        emit_movdqu(cb, true, i, base_reg_no, base_off + (i as i32) * 16);
+                    }
+                    for i in 0..4u8 {
+                        emit_movdqu(cb, true, i + 4, base_reg_no, base_off + 64 + (i as i32) * 16);
+                    }
+                    for i in 0..4u8 {
+                        emit_movdqu(cb, false, i + 4, base_reg_no, base_off + (i as i32) * 16);
+                    }
+                    for i in 0..4u8 {
+                        emit_movdqu(cb, false, i, base_reg_no, base_off + 64 + (i as i32) * 16);
+                    }
+                },
+                &Insn::ArrayTagCheck8Simd { rhs, out } => {
+                    fn emit_movdqu(cb: &mut CodeBlock, load: bool, xmm: u8, base_reg_no: u8, disp: i32) {
+                        cb.write_byte(0xF3);
+                        if base_reg_no >= 8 { cb.write_byte(0x41); }
+                        cb.write_byte(0x0F);
+                        cb.write_byte(if load { 0x6F } else { 0x7F });
+                        let rm = base_reg_no & 7;
+                        if (-128..=127).contains(&disp) {
+                            cb.write_byte(0x40 | (xmm << 3) | rm);
+                            if rm == 4 { cb.write_byte(0x24); }
+                            cb.write_byte(disp as i8 as u8);
+                        } else {
+                            cb.write_byte(0x80 | (xmm << 3) | rm);
+                            if rm == 4 { cb.write_byte(0x24); }
+                            cb.write_bytes(&disp.to_le_bytes());
+                        }
+                    }
+                    let rhs_reg = match rhs {
+                        Opnd::Reg(r) => r.reg_no,
+                        _ => { mov(cb, R10, rhs.into()); 10 }
+                    };
+                    let base_off = crate::cruby::RUBY_OFFSET_RARRAY_AS_ARY;
+                    for i in 0..4u8 {
+                        emit_movdqu(cb, true, i, rhs_reg, base_off + (i as i32) * 16);
+                    }
+                    // movdqa xmm4, xmm0; pand xmm4, xmm1..3; psrldq xmm5, xmm4, 8; pand xmm4, xmm5; movq R11, xmm4
+                    cb.write_bytes(&[0x66, 0x0F, 0x6F, 0xE0]);
+                    cb.write_bytes(&[0x66, 0x0F, 0xDB, 0xE1]);
+                    cb.write_bytes(&[0x66, 0x0F, 0xDB, 0xE2]);
+                    cb.write_bytes(&[0x66, 0x0F, 0xDB, 0xE3]);
+                    cb.write_bytes(&[0x66, 0x0F, 0x6F, 0xEC]);
+                    cb.write_bytes(&[0x66, 0x0F, 0x73, 0xDD, 0x08]);
+                    cb.write_bytes(&[0x66, 0x0F, 0xDB, 0xE5]);
+                    cb.write_bytes(&[0x66, 0x49, 0x0F, 0x7E, 0xE3]);
+                    mov(cb, out.into(), R11);
+                },
+                &Insn::ArrayStore8Simd { dst } => {
+                    fn emit_movdqu(cb: &mut CodeBlock, load: bool, xmm: u8, base_reg_no: u8, disp: i32) {
+                        cb.write_byte(0xF3);
+                        if base_reg_no >= 8 { cb.write_byte(0x41); }
+                        cb.write_byte(0x0F);
+                        cb.write_byte(if load { 0x6F } else { 0x7F });
+                        let rm = base_reg_no & 7;
+                        if (-128..=127).contains(&disp) {
+                            cb.write_byte(0x40 | (xmm << 3) | rm);
+                            if rm == 4 { cb.write_byte(0x24); }
+                            cb.write_byte(disp as i8 as u8);
+                        } else {
+                            cb.write_byte(0x80 | (xmm << 3) | rm);
+                            if rm == 4 { cb.write_byte(0x24); }
+                            cb.write_bytes(&disp.to_le_bytes());
+                        }
+                    }
+                    let dst_reg = match dst {
+                        Opnd::Reg(r) => r.reg_no,
+                        _ => { mov(cb, R11, dst.into()); 11 }
+                    };
+                    let base_off = crate::cruby::RUBY_OFFSET_RARRAY_AS_ARY;
+                    for i in 0..4u8 {
+                        emit_movdqu(cb, false, i, dst_reg, base_off + (i as i32) * 16);
+                    }
+                },
+                &Insn::StoreBlockSpecval { dest, captured } => {
+                    mov(cb, R11, captured.into());
+                    mov(cb, R11, mem_opnd(64, R11, crate::cruby::SIZEOF_VALUE_I32));
+                    or(cb, R11, uimm_opnd(1));
+                    mov(cb, dest.into(), R11);
+                },
+                &Insn::WriteBarrierFast { recv, val } => {
+                    let slow_lbl = cb.new_label("wb_slow");
+                    let done_lbl = cb.new_label("wb_done");
+                    match val {
+                        Opnd::Reg(_) => {
+                            test(cb, val.into(), uimm_opnd(crate::cruby::RUBY_IMMEDIATE_MASK as u64));
+                        }
+                        _ => {
+                            mov(cb, R10, val.into());
+                            test(cb, R10, uimm_opnd(crate::cruby::RUBY_IMMEDIATE_MASK as u64));
+                        }
+                    }
+                    jz_label(cb, slow_lbl);
+                    cb.write_label(done_lbl);
+                    cold_stubs.push(ColdStub::WriteBarrier { slow_lbl, done_lbl, recv, val });
+                },
+                &Insn::ArrayPushFast { array, val, val_is_imm, live_sp_bytes, live_jit_frame, live_depth } => {
+                    let slow_lbl = cb.new_label("apush_slow");
+                    let done_lbl = cb.new_label("apush_done");
+                    let mask = (crate::cruby::RUBY_FL_FREEZE as u64)
+                        | (crate::cruby::RUBY_ELTS_SHARED as u64)
+                        | (crate::cruby::RARRAY_EMBED_FLAG as u64);
+                    if matches!(array, Opnd::Reg(_)) {
+                        let ary_x86: X86Opnd = array.into();
+                        test(cb, mem_opnd(64, ary_x86, crate::cruby::RUBY_OFFSET_RBASIC_FLAGS), uimm_opnd(mask));
+                        jnz_label(cb, slow_lbl);
+                        if !val_is_imm {
+                            match val {
+                                Opnd::Reg(_) => test(cb, val.into(), uimm_opnd(crate::cruby::RUBY_IMMEDIATE_MASK as u64)),
+                                _ => {
+                                    mov(cb, R10, val.into());
+                                    test(cb, R10, uimm_opnd(crate::cruby::RUBY_IMMEDIATE_MASK as u64));
+                                }
+                            }
+                            jz_label(cb, slow_lbl);
+                        }
+                        mov(cb, R11, mem_opnd(64, ary_x86, crate::cruby::RUBY_OFFSET_RARRAY_AS_HEAP_LEN));
+                        cmp(cb, R11, mem_opnd(64, ary_x86, crate::cruby::RUBY_OFFSET_RARRAY_AS_HEAP_LEN + 8));
+                        jge_label(cb, slow_lbl);
+                        mov(cb, R10, mem_opnd(64, ary_x86, crate::cruby::RUBY_OFFSET_RARRAY_AS_HEAP_PTR));
+                        if matches!(val, Opnd::Reg(_)) {
+                            mov(cb, mem_opnd_sib(64, R10, R11, 8, 0), val.into());
+                            add(cb, R11, imm_opnd(1));
+                            mov(cb, mem_opnd(64, ary_x86, crate::cruby::RUBY_OFFSET_RARRAY_AS_HEAP_LEN), R11);
+                        } else {
+                            lea(cb, R10, mem_opnd_sib(64, R10, R11, 8, 0));
+                            add(cb, R11, imm_opnd(1));
+                            mov(cb, mem_opnd(64, ary_x86, crate::cruby::RUBY_OFFSET_RARRAY_AS_HEAP_LEN), R11);
+                            mov(cb, R11, val.into());
+                            mov(cb, mem_opnd(64, R10, 0), R11);
+                        }
+                    } else {
+                        // Spilled `array` (Mem::Stack): handle 100% inline using R10/R11 scratch regs!
+                        if !val_is_imm {
+                            match val {
+                                Opnd::Reg(_) => test(cb, val.into(), uimm_opnd(crate::cruby::RUBY_IMMEDIATE_MASK as u64)),
+                                _ => {
+                                    mov(cb, R10, val.into());
+                                    test(cb, R10, uimm_opnd(crate::cruby::RUBY_IMMEDIATE_MASK as u64));
+                                }
+                            }
+                            jz_label(cb, slow_lbl);
+                        }
+                        mov(cb, R10, array.into());
+                        test(cb, mem_opnd(64, R10, crate::cruby::RUBY_OFFSET_RBASIC_FLAGS), uimm_opnd(mask));
+                        jnz_label(cb, slow_lbl);
+                        mov(cb, R11, mem_opnd(64, R10, crate::cruby::RUBY_OFFSET_RARRAY_AS_HEAP_LEN));
+                        cmp(cb, R11, mem_opnd(64, R10, crate::cruby::RUBY_OFFSET_RARRAY_AS_HEAP_LEN + 8));
+                        jge_label(cb, slow_lbl);
+                        mov(cb, R10, mem_opnd(64, R10, crate::cruby::RUBY_OFFSET_RARRAY_AS_HEAP_PTR));
+                        if matches!(val, Opnd::Reg(_)) {
+                            mov(cb, mem_opnd_sib(64, R10, R11, 8, 0), val.into());
+                        } else {
+                            lea(cb, R10, mem_opnd_sib(64, R10, R11, 8, 0));
+                            // Preserve incremented len? Reload len below or store val first via R11 then reload len.
+                            mov(cb, R11, val.into());
+                            mov(cb, mem_opnd(64, R10, 0), R11);
+                            mov(cb, R10, array.into());
+                            mov(cb, R11, mem_opnd(64, R10, crate::cruby::RUBY_OFFSET_RARRAY_AS_HEAP_LEN));
+                        }
+                        if matches!(val, Opnd::Reg(_)) {
+                            mov(cb, R10, array.into());
+                        }
+                        add(cb, R11, imm_opnd(1));
+                        mov(cb, mem_opnd(64, R10, crate::cruby::RUBY_OFFSET_RARRAY_AS_HEAP_LEN), R11);
+                    }
+                    cb.write_label(done_lbl);
+                    cold_stubs.push(ColdStub::ArrayPush {
+                        slow_lbl,
+                        done_lbl,
+                        array,
+                        val,
+                        live_sp_bytes,
+                        live_jit_frame,
+                        live_depth,
+                    });
+                },
+                &Insn::LoadIndexedTagged { base, tagged_index, disp, out } => {
+                    mov(cb, out.into(), mem_opnd_sib(64, base.into(), tagged_index.into(), 4, disp));
+                },
+                &Insn::CmpLen2Tagged { length, tagged_index } => {
+                    mov(cb, R11, length.into());
+                    add(cb, R11, R11);
+                    match tagged_index {
+                        Opnd::Reg(_) | Opnd::Mem(_) => cmp(cb, R11, tagged_index.into()),
+                        _ => {
+                            mov(cb, R10, tagged_index.into());
+                            cmp(cb, R11, R10);
+                        }
+                    }
+                },
+                Insn::LoadIndexed { base, index, out } => {
+                    mov(cb, out.into(), mem_opnd_sib(64, base.into(), index.into(), 8, 0));
+                },
+                Insn::StoreIndexed { base, index, val } => {
+                    mov(cb, mem_opnd_sib(64, base.into(), index.into(), 8, 0), val.into());
+                },
                 Insn::Store { dest, src } |
                 Insn::Mov { dest, src } => {
                     mov(cb, dest.into(), src.into());
@@ -1156,6 +1492,42 @@ impl Assembler {
         }
 
         // Error if we couldn't write out everything
+        // Emit all out-of-line cold stubs for WriteBarrierFast and ArrayPushFast at the end of the function.
+        for stub in cold_stubs {
+            match stub {
+                ColdStub::WriteBarrier { slow_lbl, done_lbl, recv, val } => {
+                    cb.write_label(slow_lbl);
+                    // Qfalse == 0x00 has (val & 7) == 0; filter it out with 0 trampoline calls!
+                    mov(cb, R10, val.into());
+                    test(cb, R10, R10);
+                    jz_label(cb, done_lbl);
+                    mov(cb, R11, recv.into());
+                    push(cb, RAX);
+                    let tramp = crate::state::ZJITState::get_wb_trampoline().raw_ptr(cb);
+                    mov(cb, RAX, const_ptr_opnd(tramp));
+                    call(cb, RAX);
+                    pop(cb, RAX);
+                    jmp_label(cb, done_lbl);
+                }
+                ColdStub::ArrayPush { slow_lbl, done_lbl, array, val, live_sp_bytes, live_jit_frame, live_depth } => {
+                    cb.write_label(slow_lbl);
+                    lea(cb, R11, mem_opnd(64, SP.into(), live_sp_bytes));
+                    mov(cb, mem_opnd(64, CFP.into(), crate::cruby::RUBY_OFFSET_CFP_SP), R11);
+                    mov(cb, R11, const_ptr_opnd(live_jit_frame as *const u8));
+                    let slot_off = -(crate::cruby::SIZEOF_VALUE_I32 * (live_depth as i32 + 1));
+                    mov(cb, mem_opnd(64, NATIVE_BASE_PTR.into(), slot_off), R11);
+                    mov(cb, R11, array.into());
+                    mov(cb, R10, val.into());
+                    push(cb, RAX);
+                    let tramp = crate::state::ZJITState::get_ary_push_trampoline().raw_ptr(cb);
+                    mov(cb, RAX, const_ptr_opnd(tramp));
+                    call(cb, RAX);
+                    pop(cb, RAX);
+                    jmp_label(cb, done_lbl);
+                }
+            }
+        }
+
         if cb.has_dropped_bytes() {
             Err(CompileError::OutOfMemory)
         } else {

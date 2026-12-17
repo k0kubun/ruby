@@ -249,6 +249,7 @@ pub fn init() -> Annotations {
     annotate!(rb_cArray, "join", types::StringExact);
     annotate!(rb_cArray, "[]", inline_array_aref);
     annotate!(rb_cArray, "[]=", inline_array_aset);
+    annotate!(rb_cArray, "rotate!", inline_array_rotate_bang);
     annotate!(rb_cArray, "<<", inline_array_push);
     annotate!(rb_cArray, "push", inline_array_push);
     annotate!(rb_cArray, "pop", inline_array_pop);
@@ -467,12 +468,50 @@ fn inline_array_aref(fun: &mut hir::Function, block: hir::BlockId, recv: hir::In
         if fun.likely_a(recv, types::Array, state)
             && fun.likely_a(index, types::Fixnum, state)
         {
+            let is_heap_array = fun.profiled_type_of_at(recv, state).is_some_and(|pt| !pt.flags().is_array_embedded());
+            let is_embedded_array = fun.profiled_type_of_at(recv, state).is_some_and(|pt| pt.flags().is_array_embedded());
             let recv = fun.coerce_to(block, recv, types::Array, state);
             let index = fun.coerce_to(block, index, types::Fixnum, state);
+            let is_const_neg = fun.type_of(index).fixnum_value().is_some_and(|v| v < 0);
+            if !is_const_neg {
+                if is_heap_array {
+                    let flags = fun.load_field(block, recv, FieldName::RBASIC_FLAGS, RUBY_OFFSET_RBASIC_FLAGS, types::CUInt64);
+                    fun.push_insn(block, hir::Insn::GuardNoBitsSet {
+                        val: flags,
+                        mask: hir::Const::CUInt64(RARRAY_EMBED_FLAG as u64),
+                        mask_name: None,
+                        reason: Box::new(hir::SideExitReason::GuardType(types::ArrayExact)),
+                        state,
+                    });
+                    let length = fun.load_field(block, recv, FieldName::len, RUBY_OFFSET_RARRAY_AS_HEAP_LEN, types::CInt64);
+                    let ptr = fun.load_field(block, recv, FieldName::as_heap, RUBY_OFFSET_RARRAY_AS_HEAP_PTR, types::CPtr);
+                    let result = fun.push_insn(block, hir::Insn::ArrayArefTagged { array: recv, ptr, index, length, embedded: false, state });
+                    return Some(result);
+                } else if is_embedded_array {
+                    let flags = fun.load_field(block, recv, FieldName::RBASIC_FLAGS, RUBY_OFFSET_RBASIC_FLAGS, types::CUInt64);
+                    fun.push_insn(block, hir::Insn::GuardAnyBitSet {
+                        val: flags,
+                        mask: hir::Const::CUInt64(RARRAY_EMBED_FLAG as u64),
+                        mask_name: None,
+                        reason: Box::new(hir::SideExitReason::GuardType(types::ArrayExact)),
+                        state,
+                        recompile: None,
+                    });
+                    let length = fun.push_insn(block, hir::Insn::ArrayLengthEmbedded { flags });
+                    let result = fun.push_insn(block, hir::Insn::ArrayArefTagged { array: recv, ptr: recv, index, length, embedded: true, state });
+                    return Some(result);
+                } else {
+                    let length = fun.push_insn(block, hir::Insn::ArrayLength { array: recv });
+                    let ptr = fun.push_insn(block, hir::Insn::ArrayPtr { array: recv });
+                    let result = fun.push_insn(block, hir::Insn::ArrayArefTagged { array: recv, ptr, index, length, embedded: false, state });
+                    return Some(result);
+                }
+            }
             let index = fun.push_insn(block, hir::Insn::UnboxFixnum { val: index });
             let length = fun.push_insn(block, hir::Insn::ArrayLength { array: recv });
+            let ptr = fun.push_insn(block, hir::Insn::ArrayPtr { array: recv });
             let index = fun.push_insn(block, hir::Insn::AdjustBounds { index, length });
-            let result = fun.push_insn(block, hir::Insn::ArrayArefChecked { array: recv, index, length });
+            let result = fun.push_insn(block, hir::Insn::ArrayArefChecked { array: recv, ptr, index, length, state: Some(state) });
             return Some(result);
         }
     }
@@ -495,6 +534,35 @@ fn inline_array_aset(fun: &mut hir::Function, block: hir::BlockId, recv: hir::In
             let index = fun.push_insn(block, hir::Insn::UnboxFixnum { val: index });
             fun.push_insn(block, hir::Insn::ArrayStore { array: recv, index, val, state });
             return Some(val);
+        }
+    } else if let &[start, len, rhs] = args {
+        if fun.likely_a(recv, types::ArrayExact, state)
+            && fun.likely_a(start, types::Fixnum, state)
+            && fun.likely_a(len, types::Fixnum, state)
+            && fun.likely_a(rhs, types::ArrayExact, state)
+        {
+            let recv = fun.coerce_to(block, recv, types::ArrayExact, state);
+            let start = fun.coerce_to(block, start, types::Fixnum, state);
+            let len = fun.coerce_to(block, len, types::Fixnum, state);
+            let rhs = fun.coerce_to(block, rhs, types::ArrayExact, state);
+            fun.guard_not_frozen(block, recv, state);
+            fun.push_insn(block, hir::Insn::ArraySliceStore { array: recv, start, len, rhs, state });
+            return Some(rhs);
+        }
+    }
+    None
+}
+
+fn inline_array_rotate_bang(fun: &mut hir::Function, block: hir::BlockId, recv: hir::InsnId, args: &[hir::InsnId], state: hir::InsnId) -> Option<hir::InsnId> {
+    if let &[cnt] = args {
+        if fun.likely_a(recv, types::ArrayExact, state)
+            && fun.likely_a(cnt, types::Fixnum, state)
+        {
+            let recv = fun.coerce_to(block, recv, types::ArrayExact, state);
+            let cnt = fun.coerce_to(block, cnt, types::Fixnum, state);
+            fun.guard_not_frozen(block, recv, state);
+            fun.push_insn(block, hir::Insn::ArrayRotateBang { array: recv, cnt, state });
+            return Some(recv);
         }
     }
     None
@@ -1401,8 +1469,9 @@ fn inline_ary_first(fun: &mut hir::Function, block: hir::BlockId, _recv: hir::In
     let &[recv] = args else { return None; };
     let recv = fun.push_insn(block, hir::Insn::RefineType { val: recv, new_type: types::Array });
     let length = fun.push_insn(block, hir::Insn::ArrayLength { array: recv });
+    let ptr = fun.push_insn(block, hir::Insn::ArrayPtr { array: recv });
     let index = fun.push_insn(block, hir::Insn::Const { val: hir::Const::CInt64(0) });
-    let result = fun.push_insn(block, hir::Insn::ArrayArefChecked { array: recv, index, length });
+    let result = fun.push_insn(block, hir::Insn::ArrayArefChecked { array: recv, ptr, index, length, state: None });
     Some(result)
 }
 
@@ -1410,8 +1479,9 @@ fn inline_ary_last(fun: &mut hir::Function, block: hir::BlockId, _recv: hir::Ins
     let &[recv] = args else { return None; };
     let recv = fun.push_insn(block, hir::Insn::RefineType { val: recv, new_type: types::Array });
     let length = fun.push_insn(block, hir::Insn::ArrayLength { array: recv });
+    let ptr = fun.push_insn(block, hir::Insn::ArrayPtr { array: recv });
     let last = fun.push_insn(block, hir::Insn::Const { val: hir::Const::CInt64(-1) });
     let index = fun.push_insn(block, hir::Insn::AdjustBounds { index: last, length });
-    let result = fun.push_insn(block, hir::Insn::ArrayArefChecked { array: recv, index, length });
+    let result = fun.push_insn(block, hir::Insn::ArrayArefChecked { array: recv, ptr, index, length, state: None });
     Some(result)
 }

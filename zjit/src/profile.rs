@@ -287,7 +287,8 @@ pub struct Flags(u32);
 impl Flags {
     const NONE: u32 = 0;
     const IS_IMMEDIATE: u32 = 1 << 0;
-    // 1 << 1 is unused. It was IS_EMBEDDED, which only duplicated the layout bits of the shape ID.
+    /// Object is an embedded Array (RARRAY_EMBED_FLAG set)
+    const IS_ARRAY_EMBEDDED: u32 = 1 << 1;
     /// Object is a T_OBJECT
     const IS_T_OBJECT: u32 = 1 << 2;
     /// Object is a struct with embedded fields
@@ -305,6 +306,7 @@ impl Flags {
 
     pub fn immediate() -> Self { Self(Self::IS_IMMEDIATE) }
     pub fn is_immediate(self) -> bool { (self.0 & Self::IS_IMMEDIATE) != 0 }
+    pub fn is_array_embedded(self) -> bool { (self.0 & Self::IS_ARRAY_EMBEDDED) != 0 }
     pub fn is_t_object(self) -> bool { (self.0 & Self::IS_T_OBJECT) != 0 }
     pub fn is_struct_embedded(self) -> bool { (self.0 & Self::IS_STRUCT_EMBEDDED) != 0 }
     pub fn is_object_profiling(self) -> bool { (self.0 & Self::IS_OBJECT_PROFILING) != 0 }
@@ -376,6 +378,9 @@ impl ProfiledType {
         }
         if unsafe { RB_TYPE_P(obj, RUBY_T_OBJECT) } {
             flags.0 |= Flags::IS_T_OBJECT;
+        }
+        if unsafe { RB_TYPE_P(obj, RUBY_T_ARRAY) } && (obj.builtin_flags() & (RARRAY_EMBED_FLAG as usize)) != 0 {
+            flags.0 |= Flags::IS_ARRAY_EMBEDDED;
         }
         Self { class: obj.class_of(), shape, flags }
     }

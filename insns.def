@@ -1268,6 +1268,31 @@ jump
 {
     RUBY_VM_CHECK_INTS(ec);
     JUMP(dst);
+#if USE_ZJIT
+    if (dst < 0 && rb_zjit_entry && GET_SP() == vm_base_ptr(GET_CFP())) {
+        extern void *rb_zjit_osr_entry(rb_execution_context_t *ec, rb_control_frame_t *cfp);
+        rb_jit_func_t osr_func = (rb_jit_func_t)rb_zjit_osr_entry(ec, GET_CFP());
+        if (osr_func) {
+            int was_finish = VM_FRAME_FINISHED_P(GET_CFP());
+            VALUE osr_val = ((rb_zjit_func_t)rb_zjit_entry)(ec, GET_CFP(), osr_func);
+            if (!UNDEF_P(osr_val)) {
+                if (was_finish) {
+#if OPT_CALL_THREADED_CODE
+                    rb_ec_thread_ptr(ec)->retval = osr_val;
+                    return 0;
+#else
+                    return osr_val;
+#endif
+                }
+                RESTORE_REGS();
+                PUSH(osr_val);
+                NEXT_INSN();
+            }
+            RESTORE_REGS();
+            NEXT_INSN();
+        }
+    }
+#endif
 }
 
 /* if val is not false or nil, set PC to (PC + dst). */
