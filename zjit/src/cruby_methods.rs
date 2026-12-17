@@ -22,6 +22,16 @@ unsafe extern "C" {
     fn rb_builtin_ary_last(ec: EcPtr, self_: VALUE) -> VALUE;
     fn rb_builtin_fixnum_inc(ec: EcPtr, self_: VALUE, num: VALUE) -> VALUE;
     fn rb_builtin_bool_negate(ec: EcPtr, self_: VALUE, value: VALUE) -> VALUE;
+    fn rb_obj_init_dup_clone(obj: VALUE, orig: VALUE) -> VALUE;
+    fn rb_obj_init_copy(obj: VALUE, orig: VALUE) -> VALUE;
+    fn rb_zjit_object_dup_fastpath(
+        klass: VALUE,
+        src_shape_id: shape_id_t,
+        alloc_size_out: *mut usize,
+        flags_out: *mut VALUE,
+        dest_shape_id_out: *mut shape_id_t,
+        num_ivars_out: *mut u32,
+    ) -> bool;
 }
 
 pub struct Annotations {
@@ -1333,7 +1343,7 @@ fn inline_kernel_respond_to_p(
     Some(fun.push_insn(block, hir::Insn::Const { val: hir::Const::Value(result) }))
 }
 
-fn inline_kernel_dup(fun: &mut hir::Function, _block: hir::BlockId, recv: hir::InsnId, args: &[hir::InsnId], _state: hir::InsnId) -> Option<hir::InsnId> {
+fn inline_kernel_dup(fun: &mut hir::Function, block: hir::BlockId, recv: hir::InsnId, args: &[hir::InsnId], state: hir::InsnId) -> Option<hir::InsnId> {
     let &[] = args else { return None; };
     // rb_obj_dup skips the call for "special objects". We don't check for
     // bignum/float/rational/complex here because Numeric#dup defines its own no-op `dup` method.
@@ -1357,7 +1367,51 @@ fn inline_kernel_dup(fun: &mut hir::Function, _block: hir::BlockId, recv: hir::I
     if fun.is_a(recv, types::Immediate.union(types::DynamicSymbol)) {
         return Some(recv);
     }
-    None
+    let klass = fun.type_of(recv).runtime_exact_ruby_class()?;
+    if unsafe { rb_zjit_singleton_class_p(klass) || !rb_zjit_class_has_default_allocator(klass) } {
+        return None;
+    }
+    let cme_dup = unsafe { rb_callable_method_entry(klass, ID!(initialize_dup)) };
+    if !unsafe { rb_zjit_cme_is_cfunc(cme_dup, rb_obj_init_dup_clone as *const c_void) } {
+        return None;
+    }
+    let cme_copy = unsafe { rb_callable_method_entry(klass, ID!(initialize_copy)) };
+    if !unsafe { rb_zjit_cme_is_cfunc(cme_copy, rb_obj_init_copy as *const c_void) } {
+        return None;
+    }
+    let src_shape_id = fun.profiled_t_object_shape(recv, klass, state)?;
+    let mut alloc_size: usize = 0;
+    let mut flags = VALUE(0);
+    let mut dest_shape_id: shape_id_t = 0;
+    let mut num_ivars: u32 = 0;
+    if !unsafe {
+        rb_zjit_object_dup_fastpath(
+            klass,
+            src_shape_id.0,
+            &mut alloc_size,
+            &mut flags,
+            &mut dest_shape_id,
+            &mut num_ivars,
+        )
+    } {
+        return None;
+    }
+    fun.push_insn(block, hir::Insn::PatchPoint {
+        invariant: hir::Invariant::MethodRedefined { klass, method: ID!(initialize_dup), cme: cme_dup },
+        state,
+    });
+    fun.push_insn(block, hir::Insn::PatchPoint {
+        invariant: hir::Invariant::MethodRedefined { klass, method: ID!(initialize_copy), cme: cme_copy },
+        state,
+    });
+    Some(fun.push_insn(block, hir::Insn::ObjectDup {
+        recv,
+        class: klass,
+        src_shape_id,
+        dest_shape_id: ShapeId(dest_shape_id),
+        num_ivars,
+        state,
+    }))
 }
 
 fn inline_kernel_class(fun: &mut hir::Function, block: hir::BlockId, _recv: hir::InsnId, args: &[hir::InsnId], _state: hir::InsnId) -> Option<hir::InsnId> {

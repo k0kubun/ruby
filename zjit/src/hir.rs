@@ -1168,6 +1168,8 @@ pub enum Insn {
     /// This requires that `class` has the default allocator (for example via `IsMethodCfunc`).
     /// This won't raise or run arbitrary code because `class` has the default allocator.
     ObjectAllocClass { class: VALUE, state: InsnId },
+    /// Shallow-dup a T_OBJECT of exact `class` with default allocator and default initialize_dup/copy.
+    ObjectDup { recv: InsnId, class: VALUE, src_shape_id: ShapeId, dest_shape_id: ShapeId, num_ivars: u32, state: InsnId },
 
     /// Check if the value is truthy and "return" a C boolean. In reality, we will likely fuse this
     /// with IfTrue/IfFalse in the backend to generate jcc.
@@ -1601,6 +1603,7 @@ macro_rules! for_each_operand_impl {
             | Insn::StringIntern { val, state }
             | Insn::StringCopy { val, state, .. }
             | Insn::ObjectAlloc { val, state }
+            | Insn::ObjectDup { recv: val, state, .. }
             | Insn::GuardType { val, state, .. }
             | Insn::GuardBitEquals { val, state, .. }
             | Insn::GuardAnyBitSet { val, state, .. }
@@ -1977,6 +1980,7 @@ impl Insn {
             Insn::HashDup { .. } => allocates,
             Insn::ObjectAlloc { .. } => effects::Any,
             Insn::ObjectAllocClass { .. } => allocates,
+            Insn::ObjectDup { .. } => allocates.union(Effect::read(abstract_heaps::Memory)),
             Insn::Test { .. } => effects::Empty,
             Insn::IsMethodCfunc { .. } => effects::Any,
             Insn::IsBitEqual { .. } => effects::Empty,
@@ -2346,6 +2350,16 @@ impl<'a> std::fmt::Display for InsnPrinter<'a> {
             &Insn::ObjectAllocClass { class, .. } => {
                 let class_name = get_class_name(class);
                 write!(f, "ObjectAllocClass {class_name}:{}", class.print(self.ptr_map))
+            }
+            &Insn::ObjectDup { recv, class, src_shape_id, dest_shape_id, num_ivars, .. } => {
+                let class_name = get_class_name(class);
+                write!(
+                    f,
+                    "ObjectDup {recv}, {class_name}:{}, src_shape={}, dest_shape={}, num_ivars={num_ivars}",
+                    class.print(self.ptr_map),
+                    Const::CShape(src_shape_id).print(self.ptr_map),
+                    Const::CShape(dest_shape_id).print(self.ptr_map),
+                )
             }
             Insn::StringCopy { val, .. } => { write!(f, "StringCopy {val}") }
             Insn::StringConcat { strings, .. } => {
@@ -4018,7 +4032,7 @@ impl Function {
             Insn::NewRange { .. } => types::RangeExact,
             Insn::NewRangeFixnum { .. } => types::RangeExact,
             Insn::ObjectAlloc { .. } => types::HeapBasicObject,
-            Insn::ObjectAllocClass { class, .. } => Type::from_class(*class),
+            Insn::ObjectAllocClass { class, .. } | Insn::ObjectDup { class, .. } => Type::from_class(*class),
             Insn::CCallWithFrame(insn) => insn.return_type,
             Insn::CCall { return_type, .. } => *return_type,
             Insn::CCallVariadic(insn) => insn.return_type,
@@ -4816,6 +4830,18 @@ impl Function {
             }
         }
         TypeDistributionSummary::empty()
+    }
+
+    pub fn profiled_t_object_shape(&self, recv: InsnId, klass: VALUE, state: InsnId) -> Option<ShapeId> {
+        let profiles = self.profiles.as_ref()?;
+        let summary = self.profile_summary(profiles, recv, state);
+        for &ty in summary.buckets() {
+            if !ty.is_empty() && !ty.flags().is_object_profiling() && ty.flags().is_t_object()
+                && ty.class() == klass && ty.shape().is_valid() {
+                return Some(ty.shape());
+            }
+        }
+        None
     }
 
     fn polymorphic_summary(&self, profiles: &ProfileOracle, recv: InsnId, state: InsnId) -> Option<TypeDistributionSummary> {
@@ -8947,6 +8973,9 @@ impl Function {
                     return Err(ValidationError::MiscValidationError(insn_id, "ObjectAllocClass must have leaf allocator".to_string()));
                 }
                 Ok(())
+            }
+            Insn::ObjectDup { recv, class, .. } => {
+                self.assert_subtype(insn_id, recv, Type::from_class(class))
             }
             Insn::IsBitEqual { left, right }
             | Insn::IsBitNotEqual { left, right } => {

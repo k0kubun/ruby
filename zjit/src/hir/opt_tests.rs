@@ -23260,10 +23260,12 @@ mod hir_opt_tests {
           PatchPoint NoSingletonClass(Object@0x1008)
           PatchPoint MethodRedefined(Object@0x1008, dup@0x1010, cme:0x1018)
           v26:ObjectExact = GuardType v10, ObjectExact recompile
-          v27:BasicObject = CCallWithFrame v26, :Kernel#dup@0x1040
+          PatchPoint MethodRedefined(Object@0x1008, initialize_dup@0x1040, cme:0x1048)
+          PatchPoint MethodRedefined(Object@0x1008, initialize_copy@0x1070, cme:0x1078)
+          v29:ObjectExact = ObjectDup v26, Object:VALUE(0x1008), src_shape=CShape(0x10a0), dest_shape=CShape(0x10a0), num_ivars=0
           PatchPoint NoEPEscape(test)
           CheckInterrupts
-          Return v27
+          Return v29
         ");
     }
 
@@ -31460,6 +31462,46 @@ mod hir_opt_tests {
           StoreField v40, :shape_id@0x10d3, v29
           CheckInterrupts
           Return v10
+        ");
+    }
+
+    #[test]
+    fn test_object_dup() {
+        eval("
+            class DupBox
+              def initialize(a, b)
+                @a = a
+                @b = b
+              end
+            end
+            def test(x) = x.dup
+            b = DupBox.new(1, 2)
+            test(b)
+            test(b)
+        ");
+        assert_snapshot!(hir_string("test"), @"
+        fn test@<compiled>:8:
+        bb1():
+          EntryPoint interpreter
+          v1:BasicObject = LoadSelf
+          v2:CPtr = LoadSP
+          v3:BasicObject = LoadField v2, :x@0x1000
+          Jump bb3(v1, v3)
+        bb2():
+          EntryPoint JIT(0)
+          v6:BasicObject = LoadArg :self@0
+          v7:BasicObject = LoadArg :x@1
+          Jump bb3(v6, v7)
+        bb3(v9:BasicObject, v10:BasicObject):
+          PatchPoint NoSingletonClass(DupBox@0x1008)
+          PatchPoint MethodRedefined(DupBox@0x1008, dup@0x1010, cme:0x1018)
+          v26:ObjectSubclass[class_exact:DupBox] = GuardType v10, ObjectSubclass[class_exact:DupBox] recompile
+          PatchPoint MethodRedefined(DupBox@0x1008, initialize_dup@0x1040, cme:0x1048)
+          PatchPoint MethodRedefined(DupBox@0x1008, initialize_copy@0x1070, cme:0x1078)
+          v29:ObjectSubclass[class_exact:DupBox] = ObjectDup v26, DupBox:VALUE(0x1008), src_shape=CShape(0x10a0), dest_shape=CShape(0x10a0), num_ivars=2
+          PatchPoint NoEPEscape(test)
+          CheckInterrupts
+          Return v29
         ");
     }
 }

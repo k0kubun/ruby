@@ -12519,3 +12519,44 @@ fn test_string_setbyte_chilled_literal() {
         $labels
     "#), @r#"["String#setbyte", "Object#set_b"]"#);
 }
+
+#[test]
+fn test_object_dup_fastpath() {
+    assert_snapshot!(inspect(r#"
+        class DupItem
+          attr_accessor :a, :b
+          def initialize(a, b)
+            @a = a
+            @b = b
+          end
+        end
+
+        def copy_it(x) = x.dup
+
+        x = DupItem.new("hi", 10)
+        copy_it(x)
+        d1 = copy_it(x)
+        d1.a = "bye"
+
+        fx = DupItem.new("frz", 20).freeze
+        d2 = copy_it(fx)
+
+        ox = DupItem.new("oid", 30)
+        ox.object_id
+        d3 = copy_it(ox)
+
+        sx = DupItem.new("extra", 40)
+        sx.instance_variable_set(:@c, 99)
+        d4 = copy_it(sx)
+
+        class DupItem
+          def initialize_copy(orig)
+            super
+            @b = orig.b + 1
+          end
+        end
+        d5 = copy_it(x)
+
+        [x.a, d1.a, d1.b, d2.frozen?, d2.a, d3.a, d3.b, d4.instance_variable_get(:@c), d5.b]
+    "#), @r#"["hi", "bye", 10, false, "frz", "oid", 30, 99, 11]"#);
+}

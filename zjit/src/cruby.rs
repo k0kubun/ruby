@@ -1936,6 +1936,8 @@ pub(crate) mod ids {
         name: or                 content: b"|"
         name: xor                content: b"^"
         name: freeze
+        name: initialize_dup
+        name: initialize_copy
         name: minusat            content: b"-@"
         name: aref               content: b"[]"
         name: rb_ivar_get_at_no_ractor_check

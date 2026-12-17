@@ -738,6 +738,9 @@ fn gen_insn(cb: &mut CodeBlock, jit: &mut JITState, asm: &mut Assembler, functio
         Insn::ArrayLength { array } => gen_array_length(asm, opnd!(array)),
         Insn::ObjectAlloc { val, state } => gen_object_alloc(jit, asm, function, opnd!(val), &function.frame_state(*state)),
         &Insn::ObjectAllocClass { class, state } => gen_object_alloc_class(jit, asm, function, class, &function.frame_state(state)),
+        &Insn::ObjectDup { recv, class, src_shape_id, dest_shape_id, num_ivars, state } => {
+            gen_object_dup(jit, asm, function, opnd!(recv), class, src_shape_id, dest_shape_id, num_ivars, &function.frame_state(state))
+        }
         Insn::StringCopy { val, chilled, state } => gen_string_copy(jit, asm, function, *val, opnd!(val), *chilled, &function.frame_state(*state)),
         Insn::StringConcat { strings, state } => gen_string_concat(jit, asm, function, opnds!(strings), &function.frame_state(*state)),
         Insn::StringCoderange { string, cached } => gen_string_coderange(jit, asm, opnd!(string), opnd!(cached)),
@@ -2992,6 +2995,120 @@ fn gen_object_alloc_class(jit: &mut JITState, asm: &mut Assembler, function: &Fu
         asm.count_call_to_with(|| format!("{}::allocator", get_class_name(class)));
         asm.ccall(alloc_func.unwrap() as *const u8, vec![class.into()])
     }
+}
+
+fn gen_object_dup(
+    jit: &mut JITState,
+    asm: &mut Assembler,
+    function: &Function,
+    recv: Opnd,
+    class: VALUE,
+    src_shape_id: ShapeId,
+    dest_shape_id: ShapeId,
+    num_ivars: u32,
+    state: &FrameState,
+) -> lir::Opnd {
+    unsafe extern "C" {
+        fn rb_obj_dup(obj: VALUE) -> VALUE;
+        fn rb_zjit_object_dup_fastpath(
+            klass: VALUE,
+            src_shape_id: shape_id_t,
+            alloc_size_out: *mut usize,
+            flags_out: *mut VALUE,
+            dest_shape_id_out: *mut shape_id_t,
+            num_ivars_out: *mut u32,
+        ) -> bool;
+    }
+
+    let mut alloc_size: usize = 0;
+    let mut flags = VALUE(0);
+    let mut checked_dest_shape: shape_id_t = 0;
+    let mut checked_ivars: u32 = 0;
+    let can_fastpath = unsafe {
+        rb_zjit_object_dup_fastpath(
+            class,
+            src_shape_id.0,
+            &mut alloc_size,
+            &mut flags,
+            &mut checked_dest_shape,
+            &mut checked_ivars,
+        )
+    };
+    if !can_fastpath || checked_dest_shape != dest_shape_id.0 || checked_ivars != num_ivars {
+        gen_prepare_leaf_call_with_gc(asm, state);
+        return asm_ccall!(asm, rb_obj_dup, recv);
+    }
+
+    let hir_block_id = asm.current_block().hir_block_id;
+    let rpo_idx = asm.current_block().rpo_index;
+    let miss_block = asm.new_block(hir_block_id, false, rpo_idx);
+    let done_block = asm.new_block(hir_block_id, false, rpo_idx);
+    let miss_edge = || Target::Block(Box::new(lir::BranchEdge { target: miss_block, args: vec![] }));
+    let done_edge = |v: Opnd| Target::Block(Box::new(lir::BranchEdge { target: done_block, args: vec![v] }));
+
+    let recv = asm.load_mem(recv);
+
+    // Require no finalizer and WB-protected so rb_gc_copy_attributes() is a no-op.
+    const FLAG_CHECK_MASK: u64 = (RUBY_FL_FINALIZE as u64) | (RUBY_FL_WB_PROTECTED as u64);
+    let recv_flags = asm.load(Opnd::mem(VALUE_BITS, recv, RUBY_OFFSET_RBASIC_FLAGS));
+    let masked = asm.and(recv_flags, Opnd::UImm(FLAG_CHECK_MASK));
+    asm.cmp(masked, Opnd::UImm(RUBY_FL_WB_PROTECTED as u64));
+    asm.jne(jit, miss_edge());
+
+    let shape_offset = unsafe { rb_shape_id_offset() };
+    let cur_shape = asm.load(Opnd::mem(32, recv, shape_offset));
+    asm.cmp(cur_shape, Opnd::UImm(u64::from(src_shape_id.0)));
+    asm.jne(jit, miss_edge());
+
+    let dup = gc_fastpath::gc_fastpath_new_obj(
+        jit,
+        asm,
+        function,
+        state,
+        alloc_size,
+        flags.as_u64(),
+        class,
+        |asm, obj| {
+            asm.store(Opnd::mem(32, obj, shape_offset), Opnd::UImm(u64::from(dest_shape_id.0)));
+            let fields_base = i32::try_from(ROBJECT_OFFSET_AS_ARY).unwrap();
+            let src_obj = if (src_shape_id.0 & SHAPE_ID_LAYOUT_MASK) == SHAPE_ID_LAYOUT_EXTENDED {
+                asm.load(Opnd::mem(VALUE_BITS, recv, i32::try_from(ROBJECT_OFFSET_AS_HEAP_FIELDS).unwrap()))
+            } else {
+                recv
+            };
+            if num_ivars <= 8 {
+                for i in 0..num_ivars {
+                    let offset = fields_base + i32::try_from(i).unwrap() * SIZEOF_VALUE_I32;
+                    let val = asm.load(Opnd::mem(VALUE_BITS, src_obj, offset));
+                    asm.store(Opnd::mem(VALUE_BITS, obj, offset), val);
+                }
+            } else {
+                let src_ptr = asm.lea(Opnd::mem(64, src_obj, fields_base));
+                let dst_ptr = asm.lea(Opnd::mem(64, obj, fields_base));
+                let byte_len = u64::from(num_ivars) * u64::try_from(SIZEOF_VALUE).unwrap();
+                asm.ccall(memcpy as *const u8, vec![dst_ptr, src_ptr, Opnd::UImm(byte_len)]);
+            }
+        },
+        |asm| {
+            gen_prepare_leaf_call_with_gc(asm, state);
+            asm_ccall!(asm, rb_obj_dup, recv)
+        },
+    );
+    asm.jmp(done_edge(dup));
+
+    asm.set_current_block(miss_block);
+    let miss_label = jit.get_label(asm, miss_block, hir_block_id);
+    asm.write_label(miss_label);
+    gen_prepare_leaf_call_with_gc(asm, state);
+    let slow = asm_ccall!(asm, rb_obj_dup, recv);
+    asm.jmp(done_edge(slow));
+
+    asm.set_current_block(done_block);
+    let done_label = jit.get_label(asm, done_block, hir_block_id);
+    asm.write_label(done_label);
+    let param = asm.new_block_param(VALUE_BITS);
+    asm.current_block().add_parameter(param);
+    param
 }
 
 /// Map an entry point to the bytecode PC used by its initial JITFrame.

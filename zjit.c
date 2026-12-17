@@ -316,6 +316,42 @@ rb_zjit_new_obj_shape(VALUE flags, size_t alloc_size)
     return (flags & SHAPE_FLAG_MASK) | ((VALUE)shape_id << SHAPE_FLAG_SHIFT);
 }
 
+bool
+rb_zjit_object_dup_fastpath(
+    VALUE klass,
+    shape_id_t src_shape_id,
+    size_t *alloc_size_out,
+    VALUE *flags_out,
+    shape_id_t *dest_shape_id_out,
+    uint32_t *num_ivars_out)
+{
+    if (!rb_zjit_class_allocate_instance_fastpath(klass, alloc_size_out, flags_out)) {
+        return false;
+    }
+    if (rb_shape_complex_p(src_shape_id) || (src_shape_id & SHAPE_ID_FL_HAS_OBJECT_ID)) {
+        return false;
+    }
+    uint32_t src_layout = src_shape_id & SHAPE_ID_LAYOUT_MASK;
+    if (src_layout != SHAPE_ID_LAYOUT_ROBJECT && src_layout != SHAPE_ID_LAYOUT_EXTENDED) {
+        return false;
+    }
+    VALUE shape_flags = rb_zjit_new_obj_shape(*flags_out, *alloc_size_out);
+    shape_id_t initial_shape_id = (shape_id_t)(shape_flags >> SHAPE_FLAG_SHIFT);
+    if (rb_shape_complex_p(initial_shape_id)) {
+        return false;
+    }
+    shape_id_t dest_shape_id = RSHAPE_OFFSET(src_shape_id) | RSHAPE_FLAGS(initial_shape_id);
+    if ((dest_shape_id & SHAPE_ID_LAYOUT_MASK) != SHAPE_ID_LAYOUT_ROBJECT) {
+        return false;
+    }
+    if (RSHAPE_CAPACITY(initial_shape_id) < RSHAPE_CAPACITY(dest_shape_id)) {
+        return false;
+    }
+    *dest_shape_id_out = dest_shape_id;
+    *num_ivars_out = RSHAPE(dest_shape_id)->next_field_index;
+    return true;
+}
+
 VALUE
 rb_zjit_defined_ivar(VALUE obj, ID id, VALUE pushval)
 {
