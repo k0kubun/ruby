@@ -453,6 +453,10 @@ impl ProfiledType {
         self.class == unsafe { rb_cNilClass } && self.flags.is_immediate()
     }
 
+    pub fn is_block_param_proxy(&self) -> bool {
+        self.class == unsafe { rb_block_param_proxy.class_of() }
+    }
+
     pub fn is_true(&self) -> bool {
         self.class == unsafe { rb_cTrueClass } && self.flags.is_immediate()
     }
