@@ -256,6 +256,9 @@ pub use crate::backend::current::{
     C_ARG_OPNDS, C_RET_OPND,
 };
 
+#[cfg(target_arch = "x86_64")]
+pub static JIT_PRESERVED_REGS: &[Opnd] = &[CFP, SP, EC, Opnd::Reg(crate::asm::x86_64::R14_REG), Opnd::Reg(crate::asm::x86_64::R15_REG)];
+#[cfg(not(target_arch = "x86_64"))]
 pub static JIT_PRESERVED_REGS: &[Opnd] = &[CFP, SP, EC];
 
 /// Where the C calling convention passes an argument.

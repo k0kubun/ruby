@@ -112,6 +112,7 @@ pub extern "C" fn rb_zjit_root_update_references() {
     if !ZJITState::has_instance() {
         return;
     }
+    crate::codegen::clear_send_cache();
     let invariants = ZJITState::get_invariants();
     invariants.update_references();
 
@@ -269,6 +270,7 @@ pub extern "C" fn rb_zjit_root_mark() {
     if !ZJITState::has_instance() {
         return;
     }
+    crate::codegen::clear_send_cache();
     // There are far fewer distinct ISEQs than JITFrames, so mark the ISEQs without
     // loading every JITFrame.
     with_time_stat(gc_time_ns, || {

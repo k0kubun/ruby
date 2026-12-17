@@ -100,6 +100,8 @@ pub const ALLOC_REGS: &[Reg] = &[
     R8_REG,
     R9_REG,
     RAX_REG,
+    R14_REG,
+    R15_REG,
 ];
 
 /// Special scratch register for intermediate processing. It should be used only by
@@ -721,14 +723,20 @@ impl Assembler {
 
             // If the truthy value is a memory operand
             if let Opnd::Mem(_) = truthy {
-                // If out aliases truthy, we must load truthy into the scratch
-                // register first to avoid clobbering it with the falsy mov.
+                // If out aliases truthy, load truthy into out first, then cmov_neg with falsy
+                // (avoids clobbering SCRATCH0 when out itself is SCRATCH0).
                 if aliases_reg(&truthy, out_reg) {
-                    mov(cb, SCRATCH0_OPND.into(), truthy.into());
-                    if out != falsy {
-                        mov(cb, out.into(), falsy.into());
+                    if !aliases_reg(&falsy, out_reg) {
+                        mov(cb, out.into(), truthy.into());
+                        cmov_neg(cb, out.into(), falsy.into());
+                    } else {
+                        let tmp = if out == SCRATCH0_OPND { SCRATCH1_OPND } else { SCRATCH0_OPND };
+                        mov(cb, tmp.into(), truthy.into());
+                        if out != falsy {
+                            mov(cb, out.into(), falsy.into());
+                        }
+                        cmov_fn(cb, out.into(), tmp.into());
                     }
-                    cmov_fn(cb, out.into(), SCRATCH0_OPND.into());
                 } else {
                     if out != falsy {
                         mov(cb, out.into(), falsy.into());
@@ -736,14 +744,20 @@ impl Assembler {
                     cmov_fn(cb, out.into(), truthy.into());
                 }
             } else {
-                // If out aliases falsy, we must load falsy into the scratch
-                // register first to avoid clobbering it with the truthy mov.
+                // If out aliases falsy, load falsy into out first, then cmov_fn with truthy
+                // (avoids clobbering SCRATCH0 when out itself is SCRATCH0).
                 if aliases_reg(&falsy, out_reg) {
-                    mov(cb, SCRATCH0_OPND.into(), falsy.into());
-                    if out != truthy {
-                        mov(cb, out.into(), truthy.into());
+                    if !aliases_reg(&truthy, out_reg) {
+                        mov(cb, out.into(), falsy.into());
+                        cmov_fn(cb, out.into(), truthy.into());
+                    } else {
+                        let tmp = if out == SCRATCH0_OPND { SCRATCH1_OPND } else { SCRATCH0_OPND };
+                        mov(cb, tmp.into(), falsy.into());
+                        if out != truthy {
+                            mov(cb, out.into(), truthy.into());
+                        }
+                        cmov_neg(cb, out.into(), tmp.into());
                     }
-                    cmov_neg(cb, out.into(), SCRATCH0_OPND.into());
                 } else {
                     if out != truthy {
                         mov(cb, out.into(), truthy.into());

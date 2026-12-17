@@ -460,6 +460,7 @@ pub extern "C" fn rb_zjit_cme_invalidate(cme: *const rb_callable_method_entry_t)
     if !zjit_enabled_p() {
         return;
     }
+    crate::codegen::invalidate_splat_specializations();
 
     // Most invalidated CMEs have no ZJIT code depending on them, so only stop every Ractor
     // when there are patch points to invalidate.
@@ -640,6 +641,7 @@ pub extern "C" fn rb_zjit_tracing_invalidate_all() {
     if !zjit_enabled_p() {
         return;
     }
+    crate::codegen::invalidate_splat_specializations();
 
     // Stop other ractors since we are going to patch machine code.
     with_vm_lock(src_loc!(), || {
@@ -758,6 +760,7 @@ pub extern "C" fn rb_zjit_invalidate_no_singleton_class(klass: VALUE) {
     if !zjit_enabled_p() {
         return;
     }
+    crate::codegen::invalidate_splat_specializations();
 
     // Once a class's patch points are invalidated, its entry stays behind empty for
     // has_singleton_class_of(), so later singleton classes of it need no barrier.

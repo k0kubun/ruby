@@ -9206,4 +9206,28 @@ Init_Array(void)
     rb_vm_register_global_object(rb_cArray_empty_frozen);
 }
 
+VALUE
+rb_zjit_ary_rotate_bang_1(VALUE ary, VALUE cnt)
+{
+    VALUE argv[1] = { cnt };
+    return rb_ary_rotate_bang(1, argv, ary);
+}
+
+VALUE
+rb_zjit_ary_aset_3(VALUE ary, VALUE start, VALUE len, VALUE rhs)
+{
+    VALUE argv[3] = { start, len, rhs };
+    return rb_ary_aset(3, argv, ary);
+}
+
+void
+rb_zjit_ary_wb_range(VALUE ary, long start, long len)
+{
+    if (!RB_OBJ_PROMOTED(ary)) return;
+    const VALUE *ptr = RARRAY_CONST_PTR(ary) + start;
+    for (long i = 0; i < len; i++) {
+        RB_OBJ_WRITTEN(ary, Qundef, ptr[i]);
+    }
+}
+
 #include "array.rbinc"

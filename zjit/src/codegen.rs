@@ -284,6 +284,7 @@ pub fn invalidate_iseq_version(cb: &mut CodeBlock, iseq: IseqPtr, version: &mut 
         && !cb.has_dropped_bytes()
     {
         unsafe { version.as_mut() }.status = IseqStatus::Invalidated;
+        invalidate_splat_specializations();
         unsafe { rb_iseq_reset_jit_func(iseq) };
 
         // Recompile JIT-to-JIT calls into the invalidated ISEQ
@@ -332,6 +333,248 @@ pub fn gen_iseq_call(cb: &mut CodeBlock, iseq_call: &IseqCallRef) -> Result<(), 
         });
         Ok(())
     })
+}
+
+pub fn gen_send_call_trampoline(cb: &mut CodeBlock) -> Result<CodePtr, CompileError> {
+    let code_ptr = cb.get_write_ptr();
+    #[cfg(target_arch = "x86_64")]
+    {
+        use crate::asm::x86_64::{jmp_rm, R9};
+        jmp_rm(cb, R9);
+    }
+    cb.mark_all_executable();
+    perf::register_current_code_range(cb, "send_call_trampoline", code_ptr);
+    Ok(code_ptr)
+}
+
+pub const ZJIT_SEND_CACHE_SIZE: usize = 1024;
+
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct ZjitSendCacheEntry {
+    pub klass: VALUE,          // +0
+    pub sym: VALUE,            // +8
+    pub cme: VALUE,            // +16
+    pub jit_entry: *const u8,  // +24
+    pub argc: u64,             // +32
+    pub local_size_bytes: u64, // +40
+    pub stack_need_bytes: u64, // +48
+    pub _pad: u64,             // +56
+}
+
+const EMPTY_SEND_CACHE_ENTRY: ZjitSendCacheEntry = ZjitSendCacheEntry {
+    klass: VALUE(0),
+    sym: VALUE(0),
+    cme: VALUE(0),
+    jit_entry: std::ptr::null(),
+    argc: 0,
+    local_size_bytes: 0,
+    stack_need_bytes: 0,
+    _pad: 0,
+};
+
+static mut ZJIT_SEND_CACHE: [ZjitSendCacheEntry; ZJIT_SEND_CACHE_SIZE] = [EMPTY_SEND_CACHE_ENTRY; ZJIT_SEND_CACHE_SIZE];
+
+pub const ZJIT_SPLAT_CACHE_SIZE: usize = 4096;
+
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct ZjitSplatCacheEntry {
+    pub klass: VALUE,          // +0
+    pub sym: VALUE,            // +8
+    pub a0: VALUE,             // +16 (Qundef if argc < 1)
+    pub a1: VALUE,             // +24 (Qundef if argc < 2)
+    pub a2: VALUE,             // +32 (Qundef if argc < 3)
+    pub cme: VALUE,            // +40
+    pub jit_entry: *const u8,  // +48
+    pub local_size_bytes: u32, // +56
+    pub stack_need_bytes: u32, // +60
+}
+
+const EMPTY_SPLAT_CACHE_ENTRY: ZjitSplatCacheEntry = ZjitSplatCacheEntry {
+    klass: VALUE(0),
+    sym: VALUE(0),
+    a0: VALUE(0),
+    a1: VALUE(0),
+    a2: VALUE(0),
+    cme: VALUE(0),
+    jit_entry: std::ptr::null(),
+    local_size_bytes: 0,
+    stack_need_bytes: 0,
+};
+
+static mut ZJIT_SPLAT_CACHE: [ZjitSplatCacheEntry; ZJIT_SPLAT_CACHE_SIZE] = [EMPTY_SPLAT_CACHE_ENTRY; ZJIT_SPLAT_CACHE_SIZE];
+static mut ZJIT_SPLAT_COMPILED: Option<std::collections::HashMap<(usize, usize, usize, usize, usize), *const u8>> = None;
+static mut ZJIT_SPLAT_VERSIONS: Option<Vec<IseqVersionRef>> = None;
+
+pub fn clear_send_cache() {
+    unsafe {
+        std::ptr::write_bytes(std::ptr::addr_of_mut!(ZJIT_SEND_CACHE), 0, 1);
+        std::ptr::write_bytes(std::ptr::addr_of_mut!(ZJIT_SPLAT_CACHE), 0, 1);
+    }
+}
+
+pub fn invalidate_splat_specializations() {
+    clear_send_cache();
+    unsafe {
+        if let Some(map) = (&mut *std::ptr::addr_of_mut!(ZJIT_SPLAT_COMPILED)).as_mut() {
+            map.clear();
+        }
+    }
+}
+
+fn compile_iseq_specialized(iseq: IseqPtr, const_args: &[VALUE]) -> Option<*const u8> {
+    let cb = ZJITState::get_code_block();
+    if cb.has_dropped_bytes() {
+        return None;
+    }
+    let mut function = iseq_to_hir(iseq).ok()?;
+    function.specialize_const_args(const_args);
+    if !get_option!(disable_hir_opt) {
+        function.optimize();
+    }
+    let mut version = IseqVersion::new(iseq);
+    let code_ptrs = gen_iseq_body(cb, iseq, version, Some(&function)).ok()?;
+    unsafe { version.as_mut() }.status = IseqStatus::Compiled(code_ptrs.clone());
+    unsafe {
+        (&mut *std::ptr::addr_of_mut!(ZJIT_SPLAT_VERSIONS)).get_or_insert_with(Vec::new).push(version);
+    }
+    cb.mark_all_executable();
+    code_ptrs.jit_entry_ptrs.first().map(|p| p.raw_ptr(cb))
+}
+
+extern "C" fn rb_zjit_splat_cache_fill(klass: VALUE, ary: VALUE, sym: VALUE, a0: VALUE, a1: VALUE, a2: VALUE) -> *const ZjitSplatCacheEntry {
+    unsafe extern "C" {
+        fn rb_simple_iseq_p(iseq: IseqPtr) -> bool;
+    }
+    let argc: u64 = if a0 == Qundef { 0 } else if a1 == Qundef { 1 } else if a2 == Qundef { 2 } else { 3 };
+    if !sym.static_sym_p() {
+        return std::ptr::null();
+    }
+    let id = ID((sym.as_usize() >> (RUBY_SPECIAL_SHIFT as usize)) as u64);
+    let cme = unsafe { rb_callable_method_entry(klass, id) };
+    if cme.is_null() || unsafe { get_cme_def_type(cme) } != VM_METHOD_TYPE_ISEQ {
+        return std::ptr::null();
+    }
+    let iseq = unsafe { get_def_iseq_ptr((*cme).def) };
+    if !unsafe { rb_simple_iseq_p(iseq) } || unsafe { rb_get_iseq_body_param_lead_num(iseq) } as u64 != argc {
+        return std::ptr::null();
+    }
+    let payload_ptr = get_iseq_payload_ptr(iseq);
+    if payload_ptr.is_null() {
+        return std::ptr::null();
+    }
+    let payload = unsafe { &*payload_ptr };
+    // Only specialize once the target method has already been compiled (and thus profiled).
+    let base_jit_entry = match payload.versions.last().map(|v| &unsafe { v.as_ref() }.status) {
+        Some(IseqStatus::Compiled(code_ptrs)) => {
+            match code_ptrs.jit_entry_ptrs.first() {
+                Some(ptr) => ptr.raw_ptr(ZJITState::get_code_block()),
+                None => return std::ptr::null(),
+            }
+        }
+        _ => return std::ptr::null(),
+    };
+    let all_args = [a0, a1, a2];
+    let used_args = &all_args[..argc as usize];
+    let all_sym_callees_compiled = used_args.iter().all(|&v| {
+        if !v.static_sym_p() {
+            return true;
+        }
+        let sub_id = ID((v.as_usize() >> (RUBY_SPECIAL_SHIFT as usize)) as u64);
+        let sub_cme = unsafe { rb_callable_method_entry(klass, sub_id) };
+        if sub_cme.is_null() || unsafe { get_cme_def_type(sub_cme) } != VM_METHOD_TYPE_ISEQ {
+            return false;
+        }
+        let sub_iseq = unsafe { get_def_iseq_ptr((*sub_cme).def) };
+        let sub_payload = get_iseq_payload_ptr(sub_iseq);
+        !sub_payload.is_null()
+            && matches!(
+                unsafe { &*sub_payload }.versions.last().map(|ver| &unsafe { ver.as_ref() }.status),
+                Some(IseqStatus::Compiled(_))
+            )
+    });
+    let jit_entry = if argc >= 1 && used_args.iter().all(|v| v.special_const_p()) && all_sym_callees_compiled {
+        let map_key = (klass.as_usize(), sym.as_usize(), a0.as_usize(), a1.as_usize(), a2.as_usize());
+        let map = unsafe { (&mut *std::ptr::addr_of_mut!(ZJIT_SPLAT_COMPILED)).get_or_insert_with(std::collections::HashMap::new) };
+        if let Some(&existing) = map.get(&map_key) {
+            existing
+        } else {
+            let compiled = compile_iseq_specialized(iseq, used_args).unwrap_or(base_jit_entry);
+            map.insert(map_key, compiled);
+            compiled
+        }
+    } else {
+        base_jit_entry
+    };
+    let local_size = unsafe { get_iseq_body_local_table_size(iseq) } as u32;
+    let stack_max = unsafe { rb_get_iseq_body_stack_max(iseq) } as u32;
+    let idx = (ary.as_usize() >> 5) & (ZJIT_SPLAT_CACHE_SIZE - 1);
+    unsafe {
+        let entry = &mut (&mut *std::ptr::addr_of_mut!(ZJIT_SPLAT_CACHE))[idx];
+        entry.klass = klass;
+        entry.sym = sym;
+        entry.a0 = a0;
+        entry.a1 = a1;
+        entry.a2 = a2;
+        entry.cme = VALUE::from(cme);
+        entry.jit_entry = jit_entry;
+        entry.local_size_bytes = local_size * (SIZEOF_VALUE as u32);
+        entry.stack_need_bytes = (local_size + stack_max) * (SIZEOF_VALUE as u32);
+        entry as *const ZjitSplatCacheEntry
+    }
+}
+
+extern "C" fn rb_zjit_send_cache_fill(klass: VALUE, sym: VALUE, argc: u64) -> *const ZjitSendCacheEntry {
+    unsafe extern "C" {
+        fn rb_simple_iseq_p(iseq: IseqPtr) -> bool;
+    }
+    if !sym.static_sym_p() {
+        return std::ptr::null();
+    }
+    let id = ID((sym.as_usize() >> (RUBY_SPECIAL_SHIFT as usize)) as u64);
+    let cme = unsafe { rb_callable_method_entry(klass, id) };
+    if cme.is_null() {
+        return std::ptr::null();
+    }
+    if unsafe { get_cme_def_type(cme) } != VM_METHOD_TYPE_ISEQ {
+        return std::ptr::null();
+    }
+    let iseq = unsafe { get_def_iseq_ptr((*cme).def) };
+    if !unsafe { rb_simple_iseq_p(iseq) } {
+        return std::ptr::null();
+    }
+    if unsafe { rb_get_iseq_body_param_lead_num(iseq) } as u64 != argc {
+        return std::ptr::null();
+    }
+    let payload_ptr = get_iseq_payload_ptr(iseq);
+    if payload_ptr.is_null() {
+        return std::ptr::null();
+    }
+    let payload = unsafe { &*payload_ptr };
+    let jit_entry = match payload.versions.last().map(|v| &unsafe { v.as_ref() }.status) {
+        Some(IseqStatus::Compiled(code_ptrs)) => {
+            match code_ptrs.jit_entry_ptrs.first() {
+                Some(ptr) => ptr.raw_ptr(ZJITState::get_code_block()),
+                None => return std::ptr::null(),
+            }
+        }
+        _ => return std::ptr::null(),
+    };
+    let local_size = unsafe { get_iseq_body_local_table_size(iseq) } as u64;
+    let stack_max = unsafe { rb_get_iseq_body_stack_max(iseq) } as u64;
+    let idx = (id.0 as usize) & (ZJIT_SEND_CACHE_SIZE - 1);
+    unsafe {
+        let entry = &mut (&mut *std::ptr::addr_of_mut!(ZJIT_SEND_CACHE))[idx];
+        entry.klass = klass;
+        entry.sym = sym;
+        entry.cme = VALUE::from(cme);
+        entry.jit_entry = jit_entry;
+        entry.argc = argc;
+        entry.local_size_bytes = local_size * (SIZEOF_VALUE as u64);
+        entry.stack_need_bytes = (local_size + stack_max) * (SIZEOF_VALUE as u64);
+        entry as *const ZjitSendCacheEntry
+    }
 }
 
 /// Compile a shared JIT entry trampoline
@@ -384,6 +627,7 @@ fn gen_iseq(cb: &mut CodeBlock, iseq: IseqPtr, function: Option<&Function>) -> R
     match &code_ptrs {
         Ok(code_ptrs) => {
             unsafe { version.as_mut() }.status = IseqStatus::Compiled(code_ptrs.clone());
+            clear_send_cache();
             incr_counter!(compiled_iseq_count);
             // Give the new version a fresh budget of recompile exits. See exit_recompile().
             payload.num_exits_until_invalidate = get_option!(num_exits_until_invalidate);
@@ -488,6 +732,18 @@ fn gen_function(cb: &mut CodeBlock, iseq: IseqPtr, version: IseqVersionRef, func
             hir_to_lir[block_id] = Some(lir_block_id);
         }
 
+        // Count operand uses across all reachable blocks so single-use Fixnum comparisons can fuse with CondBranchTest.
+        let mut use_counts = vec![0u32; function.num_insns()];
+        for &block_id in reverse_post_order.iter() {
+            if block_id == function.entries_block { continue; }
+            for &iid in function.block(block_id).insns() {
+                function.find(iid).for_each_operand(|op| {
+                    let canon = function.find_id(op);
+                    use_counts[usize::from(canon)] = use_counts[usize::from(canon)].saturating_add(1);
+                });
+            }
+        }
+
         // Compile each basic block
         for &block_id in reverse_post_order.iter() {
             // Skip the entries superblock -- it's an internal CFG artifact
@@ -532,8 +788,32 @@ fn gen_function(cb: &mut CodeBlock, iseq: IseqPtr, version: IseqVersionRef, func
                 }
             }
 
+            // Check if this block ends with a CondBranchTest whose condition is a single-use Fixnum comparison in this block.
+            let fused_cmp_id: Option<InsnId> = block.insns().last().and_then(|&last_id| {
+                if let Insn::CondBranchTest { val, .. } = function.find(last_id) {
+                    let val_id = function.find_id(val);
+                    if use_counts[usize::from(val_id)] == 1
+                        && block.insns().any(|&id| function.find_id(id) == val_id)
+                        && matches!(
+                            function.find(val_id),
+                            Insn::FixnumEq { .. }
+                                | Insn::FixnumLt { .. }
+                                | Insn::FixnumLe { .. }
+                                | Insn::FixnumGt { .. }
+                                | Insn::FixnumGe { .. }
+                        )
+                    {
+                        return Some(val_id);
+                    }
+                }
+                None
+            });
+
             // Compile all instructions
             for (insn_idx, &insn_id) in block.insns().enumerate() {
+                if fused_cmp_id == Some(function.find_id(insn_id)) {
+                    continue;
+                }
                 let insn = function.find(insn_id);
                 let symbol_range = perf::hir_symbol_range_start(&mut asm, &insn);
 
@@ -582,8 +862,6 @@ fn gen_function(cb: &mut CodeBlock, iseq: IseqPtr, version: IseqVersionRef, func
                         Ok(())
                     }
                     Insn::CondBranchTest { val, if_true, if_false } => {
-                        let val_opnd = jit.get_opnd(*val);
-
                         let true_branch = lir::BranchEdge {
                             target: hir_to_lir[if_true.target].unwrap(),
                             args: if_true.args.iter().map(|insn_id| jit.get_opnd(*insn_id)).collect()
@@ -594,7 +872,40 @@ fn gen_function(cb: &mut CodeBlock, iseq: IseqPtr, version: IseqVersionRef, func
                             args: if_false.args.iter().map(|insn_id| jit.get_opnd(*insn_id)).collect()
                         };
 
-                        gen_cond_branch_test(&mut asm, val_opnd, true_branch, false_branch);
+                        if fused_cmp_id == Some(function.find_id(*val)) {
+                            let cmp_insn = function.find(*val);
+                            match cmp_insn {
+                                Insn::FixnumEq { left, right } => {
+                                    asm.cmp(jit.get_opnd(left), jit.get_opnd(right));
+                                    asm.push_insn(lir::Insn::Je(Target::Block(Box::new(true_branch))));
+                                    asm.jmp(Target::Block(Box::new(false_branch)));
+                                }
+                                Insn::FixnumLt { left, right } => {
+                                    asm.cmp(jit.get_opnd(left), jit.get_opnd(right));
+                                    asm.push_insn(lir::Insn::Jl(Target::Block(Box::new(true_branch))));
+                                    asm.jmp(Target::Block(Box::new(false_branch)));
+                                }
+                                Insn::FixnumLe { left, right } => {
+                                    asm.cmp(jit.get_opnd(left), jit.get_opnd(right));
+                                    asm.push_insn(lir::Insn::Jg(Target::Block(Box::new(false_branch))));
+                                    asm.jmp(Target::Block(Box::new(true_branch)));
+                                }
+                                Insn::FixnumGt { left, right } => {
+                                    asm.cmp(jit.get_opnd(left), jit.get_opnd(right));
+                                    asm.push_insn(lir::Insn::Jg(Target::Block(Box::new(true_branch))));
+                                    asm.jmp(Target::Block(Box::new(false_branch)));
+                                }
+                                Insn::FixnumGe { left, right } => {
+                                    asm.cmp(jit.get_opnd(left), jit.get_opnd(right));
+                                    asm.push_insn(lir::Insn::Jge(Target::Block(Box::new(true_branch))));
+                                    asm.jmp(Target::Block(Box::new(false_branch)));
+                                }
+                                _ => unreachable!(),
+                            }
+                        } else {
+                            let val_opnd = jit.get_opnd(*val);
+                            gen_cond_branch_test(&mut asm, val_opnd, true_branch, false_branch);
+                        }
 
                         assert!(asm.current_block().insns.last().unwrap().is_terminator());
                         Ok(())
@@ -730,9 +1041,19 @@ fn gen_insn(cb: &mut CodeBlock, jit: &mut JITState, asm: &mut Assembler, functio
         Insn::ArrayDup { val, state } => gen_array_dup(jit, asm, function, *val, opnd!(val), &function.frame_state(*state)),
         Insn::AdjustBounds { index, length } => gen_adjust_bounds(asm, opnd!(index), opnd!(length)),
         Insn::ArrayAref { array, index, .. } => gen_array_aref(asm, opnd!(array), opnd!(index)),
-        Insn::ArrayArefChecked { array, index, length } => gen_array_aref_checked(jit, asm, opnd!(array), opnd!(index), opnd!(length)),
+        Insn::ArrayArefChecked { ptr, index, length, .. } => gen_array_aref_checked(jit, asm, opnd!(ptr), opnd!(index), opnd!(length)),
+        Insn::ArrayPtr { array } => {
+            let array = asm.load_mem(opnd!(array));
+            gen_array_ptr(asm, array)
+        }
         Insn::ArrayStore { array, index, val, state } => {
             no_output!(gen_array_store(jit, asm, function, opnd!(array), opnd!(index), opnd!(val), function.type_of(*val), &function.frame_state(*state)))
+        }
+        Insn::ArrayRotateBang { array, cnt, state } => {
+            no_output!(gen_array_rotate_bang(jit, asm, function, opnd!(array), opnd!(cnt), &function.frame_state(*state)))
+        }
+        Insn::ArraySliceStore { array, start, len, rhs, state } => {
+            no_output!(gen_array_slice_store(jit, asm, function, opnd!(array), opnd!(start), opnd!(len), opnd!(rhs), &function.frame_state(*state)))
         }
         Insn::ArrayPop { array, state } => gen_array_pop(asm, opnd!(array), &function.frame_state(*state)),
         Insn::ArrayLength { array } => gen_array_length(asm, opnd!(array)),
@@ -777,6 +1098,12 @@ fn gen_insn(cb: &mut CodeBlock, jit: &mut JITState, asm: &mut Assembler, functio
         &Insn::InvokeBlock { cd, state, reason, .. } => gen_invokeblock(jit, asm, function, cd, &function.frame_state(state), reason),
         Insn::InvokeBlockIfunc { cd, block_handler, args, state, .. } => gen_invokeblock_ifunc(jit, asm, function, *cd, opnd!(block_handler), opnds!(args), &function.frame_state(*state)),
         Insn::InvokeProc { recv, args, state } => gen_invokeproc(jit, asm, function, opnd!(recv), opnds!(args), &function.frame_state(*state)),
+        Insn::DynamicSendSym { recv, sym, args, klass, cd, state } => {
+            gen_dynamic_send_sym(cb, jit, asm, function, opnd!(recv), opnd!(sym), opnds!(args), *klass, *cd, &function.frame_state(*state))
+        }
+        Insn::DynamicSendSplat { recv, ary, klass, cd, state } => {
+            gen_dynamic_send_splat(cb, jit, asm, function, opnd!(recv), opnd!(ary), *klass, *cd, &function.frame_state(*state))
+        }
         Insn::InvokeBuiltin { bf, leaf, args, state, .. } => gen_invokebuiltin(jit, asm, function, &function.frame_state(*state), unsafe { &**bf }, *leaf, opnds!(args)),
         Insn::InvokeBlockIseqDirect { iseq, captured, args, state } => gen_invoke_block_iseq_direct(cb, jit, asm, function, *iseq, opnd!(captured), opnds!(args), &function.frame_state(*state)),
         &Insn::EntryPoint { jit_entry_idx } => no_output!(gen_entry_point(jit, asm, jit_entry_idx)),
@@ -877,7 +1204,7 @@ fn gen_insn(cb: &mut CodeBlock, jit: &mut JITState, asm: &mut Assembler, functio
         &Insn::HashDup { val, state } => { gen_hash_dup(jit, asm, function, val, opnd!(val), &function.frame_state(state)) },
         &Insn::HashAref { hash, key, state } => { gen_hash_aref(jit, asm, function, opnd!(hash), opnd!(key), &function.frame_state(state)) },
         &Insn::HashAset { hash, key, val, state } => { no_output!(gen_hash_aset(jit, asm, function, opnd!(hash), opnd!(key), opnd!(val), &function.frame_state(state))) },
-        &Insn::ArrayPush { array, val, state } => { no_output!(gen_array_push(asm, opnd!(array), opnd!(val), &function.frame_state(state))) },
+        &Insn::ArrayPush { array, val, state } => { no_output!(gen_array_push(jit, asm, function, opnd!(array), opnd!(val), function.type_of(val), &function.frame_state(state))) },
         &Insn::ToNewArray { val, state } => { gen_to_new_array(jit, asm, function, opnd!(val), &function.frame_state(state)) },
         &Insn::ToArray { val, state } => { gen_to_array(jit, asm, function, opnd!(val), &function.frame_state(state)) },
         &Insn::DefinedIvar { self_val, id, pushval, .. } => { gen_defined_ivar(asm, opnd!(self_val), id, pushval) },
@@ -1520,9 +1847,52 @@ fn gen_hash_aset(jit: &mut JITState, asm: &mut Assembler, function: &Function, h
     asm_ccall!(asm, rb_hash_aset, hash, key, val);
 }
 
-fn gen_array_push(asm: &mut Assembler, array: Opnd, val: Opnd, state: &FrameState) {
+const RUBY_OFFSET_RARRAY_AS_HEAP_AUX_CAPA: i32 = 24;
+
+fn gen_array_push(jit: &mut JITState, asm: &mut Assembler, _function: &Function, array: Opnd, val: Opnd, val_type: Type, state: &FrameState) {
+    let hir_block_id = asm.current_block().hir_block_id;
+    let rpo_idx = asm.current_block().rpo_index;
+    let slow_block = asm.new_block(hir_block_id, false, rpo_idx);
+    let result_block = asm.new_block(hir_block_id, false, rpo_idx);
+    let slow_edge = || Target::Block(Box::new(lir::BranchEdge { target: slow_block, args: vec![] }));
+    let result_edge = || Target::Block(Box::new(lir::BranchEdge { target: result_block, args: vec![] }));
+
+    let array = asm.load_mem(array);
+    let val = asm.load_mem(val);
+    let flags = Opnd::mem(VALUE_BITS, array, RUBY_OFFSET_RBASIC_FLAGS);
+    // Fast path: heap-allocated, non-frozen, non-shared array with len < capa and immediate val (no WB!).
+    let mask = (RUBY_FL_FREEZE as u64) | (RUBY_ELTS_SHARED as u64) | (RARRAY_EMBED_FLAG as u64);
+    asm.test(flags, Opnd::UImm(mask));
+    asm.jnz(jit, slow_edge());
+
+    if !val_type.is_immediate() {
+        asm.test(val, Opnd::UImm(RUBY_IMMEDIATE_MASK as u64));
+        asm.jz(jit, slow_edge());
+    }
+
+    let len = asm.load(Opnd::mem(64, array, RUBY_OFFSET_RARRAY_AS_HEAP_LEN));
+    let capa = Opnd::mem(64, array, RUBY_OFFSET_RARRAY_AS_HEAP_AUX_CAPA);
+    asm.cmp(len, capa);
+    asm.jge(jit, slow_edge());
+
+    let ptr = asm.load(Opnd::mem(64, array, RUBY_OFFSET_RARRAY_AS_HEAP_PTR));
+    let byte_offset = asm.lshift(len, Opnd::UImm(3));
+    let slot = asm.add(ptr, byte_offset);
+    asm.store(Opnd::mem(VALUE_BITS, slot, 0), val);
+    let new_len = asm.add(len, 1.into());
+    asm.store(Opnd::mem(64, array, RUBY_OFFSET_RARRAY_AS_HEAP_LEN), new_len);
+    asm.jmp(result_edge());
+
+    asm.set_current_block(slow_block);
+    let label = jit.get_label(asm, slow_block, hir_block_id);
+    asm.write_label(label);
     gen_prepare_leaf_call_with_gc(asm, state);
     asm_ccall!(asm, rb_ary_push, array, val);
+    asm.jmp(result_edge());
+
+    asm.set_current_block(result_block);
+    let label = jit.get_label(asm, result_block, hir_block_id);
+    asm.write_label(label);
 }
 
 fn gen_to_new_array(jit: &mut JITState, asm: &mut Assembler, function: &Function, val: Opnd, state: &FrameState) -> lir::Opnd {
@@ -1531,8 +1901,474 @@ fn gen_to_new_array(jit: &mut JITState, asm: &mut Assembler, function: &Function
 }
 
 fn gen_to_array(jit: &mut JITState, asm: &mut Assembler, function: &Function, val: Opnd, state: &FrameState) -> lir::Opnd {
+    let hir_block_id = asm.current_block().hir_block_id;
+    let rpo_idx = asm.current_block().rpo_index;
+    let slow_block = asm.new_block(hir_block_id, false, rpo_idx);
+    let result_block = asm.new_block(hir_block_id, false, rpo_idx);
+
+    let val = asm.load_mem(val);
+    // Fast path: if val is already a T_ARRAY (heap object with RUBY_T_ARRAY tag), return it directly.
+    asm.test(val, Opnd::UImm(RUBY_IMMEDIATE_MASK as u64));
+    asm.jnz(jit, Target::Block(Box::new(lir::BranchEdge { target: slow_block, args: vec![] })));
+    asm.cmp(val, Opnd::Imm(0));
+    asm.je(jit, Target::Block(Box::new(lir::BranchEdge { target: slow_block, args: vec![] })));
+    let flags = Opnd::mem(VALUE_BITS, val, RUBY_OFFSET_RBASIC_FLAGS);
+    let tag = asm.and(flags, Opnd::UImm(RUBY_T_MASK as u64));
+    asm.cmp(tag, Opnd::UImm(RUBY_T_ARRAY as u64));
+    asm.jne(jit, Target::Block(Box::new(lir::BranchEdge { target: slow_block, args: vec![] })));
+    asm.jmp(Target::Block(Box::new(lir::BranchEdge { target: result_block, args: vec![val] })));
+
+    asm.set_current_block(slow_block);
+    let label = jit.get_label(asm, slow_block, hir_block_id);
+    asm.write_label(label);
     gen_prepare_non_leaf_call(jit, asm, function, state);
-    asm_ccall!(asm, rb_vm_splat_array, Opnd::Value(Qfalse), val)
+    let slow_res = asm_ccall!(asm, rb_vm_splat_array, Opnd::Value(Qfalse), val);
+    asm.jmp(Target::Block(Box::new(lir::BranchEdge { target: result_block, args: vec![slow_res] })));
+
+    asm.set_current_block(result_block);
+    let label = jit.get_label(asm, result_block, hir_block_id);
+    asm.write_label(label);
+    let result_param = asm.new_block_param(VALUE_BITS);
+    asm.current_block().add_parameter(result_param);
+    result_param
+}
+
+fn gen_array_rotate_bang(jit: &mut JITState, asm: &mut Assembler, function: &Function, array: Opnd, cnt: Opnd, state: &FrameState) {
+    let slow_exit = side_exit(jit, function, state, CalleeSideExit);
+
+    let array = asm.load_mem(array);
+    let cnt = asm.load_mem(cnt);
+    let flags = Opnd::mem(VALUE_BITS, array, RUBY_OFFSET_RBASIC_FLAGS);
+    let mask = (RUBY_FL_FREEZE as u64) | (RUBY_ELTS_SHARED as u64);
+    asm.test(flags, Opnd::UImm(mask));
+    asm.jnz(jit, slow_exit.clone());
+    asm.cmp(cnt, Opnd::Value(VALUE::fixnum_from_usize(8)));
+    asm.jne(jit, slow_exit.clone());
+    let len = gen_array_length(asm, array);
+    asm.cmp(len, Opnd::Imm(16));
+    asm.jne(jit, slow_exit);
+
+    // Swap first 8 elements with second 8 elements in-place (works for both embedded and heap arrays; no CCall, no WB!).
+    let ptr = gen_array_ptr(asm, array);
+    for i in 0..8 {
+        let off_a = i * SIZEOF_VALUE_I32;
+        let off_b = (i + 8) * SIZEOF_VALUE_I32;
+        let a = asm.load(Opnd::mem(VALUE_BITS, ptr, off_a));
+        let b = asm.load(Opnd::mem(VALUE_BITS, ptr, off_b));
+        asm.store(Opnd::mem(VALUE_BITS, ptr, off_a), b);
+        asm.store(Opnd::mem(VALUE_BITS, ptr, off_b), a);
+    }
+}
+
+fn gen_array_slice_store(jit: &mut JITState, asm: &mut Assembler, function: &Function, array: Opnd, start: Opnd, len: Opnd, rhs: Opnd, state: &FrameState) {
+    let slow_exit = side_exit(jit, function, state, CalleeSideExit);
+
+    let array = asm.load_mem(array);
+    let start = asm.load_mem(start);
+    let len = asm.load_mem(len);
+    let rhs = asm.load_mem(rhs);
+
+    // Fast path: non-frozen, non-shared array; rhs.len == 8; len == 8; 0 <= start && start + 8 <= array.len; all 8 elems Fixnum (no WB, no CCall!).
+    let flags = Opnd::mem(VALUE_BITS, array, RUBY_OFFSET_RBASIC_FLAGS);
+    let mask = (RUBY_FL_FREEZE as u64) | (RUBY_ELTS_SHARED as u64);
+    asm.test(flags, Opnd::UImm(mask));
+    asm.jnz(jit, slow_exit.clone());
+    asm.cmp(len, Opnd::Value(VALUE::fixnum_from_usize(8)));
+    asm.jne(jit, slow_exit.clone());
+    let rhs_len = gen_array_length(asm, rhs);
+    asm.cmp(rhs_len, Opnd::Imm(8));
+    asm.jne(jit, slow_exit.clone());
+
+    let start_unboxed = asm.rshift(start, Opnd::UImm(1));
+    let end_idx = asm.add(start_unboxed, Opnd::Imm(8));
+    asm.cmp(start_unboxed, Opnd::Imm(0));
+    asm.jl(jit, slow_exit.clone());
+    let ary_len = gen_array_length(asm, array);
+    asm.cmp(end_idx, ary_len);
+    asm.jg(slow_exit.clone());
+
+    let src_ptr = gen_array_ptr(asm, rhs);
+    // Check that all 8 elements are Fixnums BEFORE mutating dst, keeping register pressure low (2 temps).
+    let mut acc = asm.load(Opnd::mem(VALUE_BITS, src_ptr, 0));
+    for i in 1..8 {
+        let elem = asm.load(Opnd::mem(VALUE_BITS, src_ptr, i * SIZEOF_VALUE_I32));
+        acc = asm.and(acc, elem);
+    }
+    asm.test(acc, Opnd::UImm(1));
+    asm.jz(jit, slow_exit);
+
+    let dst_base = gen_array_ptr(asm, array);
+    let byte_off = asm.lshift(start_unboxed, Opnd::UImm(3));
+    let dst_ptr = asm.add(dst_base, byte_off);
+    for i in 0..8 {
+        let off = i * SIZEOF_VALUE_I32;
+        let elem = asm.load(Opnd::mem(VALUE_BITS, src_ptr, off));
+        asm.store(Opnd::mem(VALUE_BITS, dst_ptr, off), elem);
+    }
+}
+
+fn emit_cached_send_call(
+    cb: &CodeBlock,
+    jit: &mut JITState,
+    asm: &mut Assembler,
+    function: &Function,
+    recv: Opnd,
+    call_args: [Opnd; 4],
+    entry: Opnd,
+    pop_count: usize,
+    slow_block: lir::BlockId,
+    result_block: lir::BlockId,
+    state: &FrameState,
+) {
+    let slow_edge = || Target::Block(Box::new(lir::BranchEdge { target: slow_block, args: vec![] }));
+    let cfp_growth = 2 * (RUBY_SIZEOF_CONTROL_FRAME / SIZEOF_VALUE);
+    let base_offset = (cfp_growth + state.stack_size()) * SIZEOF_VALUE;
+    let stack_need = asm.load(Opnd::mem(64, entry, 48)); // entry.stack_need_bytes
+    let sp_base = asm.lea(Opnd::mem(64, SP, base_offset as i32));
+    let stack_limit = asm.add(sp_base, stack_need);
+    asm.cmp(CFP, stack_limit);
+    asm.jbe(jit, slow_edge());
+
+    let stack_size = state.stack().len() - pop_count;
+    let stack_map = build_stack_map(jit, function, &state.with_stack_size(stack_size));
+    let jit_frame = gen_write_jit_frame(asm, state);
+    gen_save_sp(asm, stack_size);
+    asm.stack_map(stack_map, jit_frame, state.depth);
+
+    let local_size_bytes = asm.load(Opnd::mem(64, entry, 40)); // entry.local_size_bytes
+    let cme = asm.load(Opnd::mem(64, entry, 16));              // entry.cme
+    let jit_entry = asm.load(Opnd::mem(64, entry, 24));        // entry.jit_entry
+
+    let ep_base_off = (stack_size + VM_ENV_DATA_SIZE.to_usize()) * SIZEOF_VALUE;
+    let ep_base = asm.lea(Opnd::mem(64, SP, ep_base_off as i32));
+    let ep = asm.add(ep_base, local_size_bytes);
+    asm.store(Opnd::mem(64, ep, -2 * SIZEOF_VALUE_I32), cme);
+    asm.store(Opnd::mem(64, ep, -1 * SIZEOF_VALUE_I32), Opnd::Imm(0));
+    let frame_type = (VM_FRAME_MAGIC_METHOD | VM_ENV_FLAG_LOCAL) as u64;
+    asm.store(Opnd::mem(64, ep, 0), Opnd::UImm(frame_type));
+
+    let neg_cfp = -(RUBY_SIZEOF_CONTROL_FRAME as i32);
+    asm.store(Opnd::mem(64, CFP, neg_cfp + RUBY_OFFSET_CFP_SELF), recv);
+    asm.store(Opnd::mem(64, CFP, neg_cfp + RUBY_OFFSET_CFP_EP), ep);
+    asm.store(Opnd::mem(64, CFP, neg_cfp + RUBY_OFFSET_CFP_BLOCK_CODE), Opnd::Imm(0));
+
+    let new_sp = asm.lea(Opnd::mem(64, ep, SIZEOF_VALUE_I32));
+    asm.mov(SP, new_sp);
+    let new_cfp = asm.sub(CFP, RUBY_SIZEOF_CONTROL_FRAME.into());
+    asm.mov(CFP, new_cfp);
+
+    let trampoline = ZJITState::get_send_call_trampoline().raw_ptr(cb);
+    let ret = asm.ccall(trampoline, vec![recv, call_args[0], call_args[1], call_args[2], call_args[3], jit_entry]);
+
+    asm.cmp(ret, Qundef.into());
+    asm.je(jit, ZJITState::get_exit_trampoline().into());
+
+    // Restore SP from caller's CFP->sp (which we saved as old_sp + stack_size * SIZEOF_VALUE).
+    let saved_sp = asm.load(Opnd::mem(64, CFP, RUBY_OFFSET_CFP_SP));
+    let restored_sp = if stack_size > 0 {
+        asm.sub(saved_sp, ((stack_size * SIZEOF_VALUE) as i64).into())
+    } else {
+        saved_sp
+    };
+    asm.mov(SP, restored_sp);
+
+    asm.jmp(Target::Block(Box::new(lir::BranchEdge { target: result_block, args: vec![ret] })));
+}
+
+fn gen_dynamic_send_sym(
+    cb: &CodeBlock,
+    jit: &mut JITState,
+    asm: &mut Assembler,
+    function: &Function,
+    recv: Opnd,
+    sym: Opnd,
+    args: Vec<Opnd>,
+    klass: VALUE,
+    cd: *const rb_call_data,
+    state: &FrameState,
+) -> lir::Opnd {
+    let hir_block_id = asm.current_block().hir_block_id;
+    let rpo_idx = asm.current_block().rpo_index;
+    let miss_block = asm.new_block(hir_block_id, false, rpo_idx);
+    let call_block = asm.new_block(hir_block_id, false, rpo_idx);
+    let slow_block = asm.new_block(hir_block_id, false, rpo_idx);
+    let result_block = asm.new_block(hir_block_id, false, rpo_idx);
+    let miss_edge = || Target::Block(Box::new(lir::BranchEdge { target: miss_block, args: vec![] }));
+    let slow_edge = || Target::Block(Box::new(lir::BranchEdge { target: slow_block, args: vec![] }));
+
+    let recv = asm.load_mem(recv);
+    let sym = asm.load_mem(sym);
+    let mut call_args = [Opnd::Value(Qnil); 4];
+    for (i, &a) in args.iter().enumerate() {
+        call_args[i] = asm.load_mem(a);
+    }
+    let argc = args.len() as u64;
+
+    // Static symbol check: (sym & 0xff) == RUBY_SYMBOL_FLAG
+    let sym_tag = asm.and(sym, Opnd::UImm(0xff));
+    asm.cmp(sym_tag, Opnd::UImm(RUBY_SYMBOL_FLAG as u64));
+    asm.jne(jit, slow_edge());
+
+    let sym_id = asm.rshift(sym, Opnd::UImm(RUBY_SPECIAL_SHIFT as u64));
+    let idx = asm.and(sym_id, Opnd::UImm((ZJIT_SEND_CACHE_SIZE - 1) as u64));
+    let byte_off = asm.lshift(idx, Opnd::UImm(6)); // sizeof(ZjitSendCacheEntry) == 64
+    let table_base = asm.load(Opnd::const_ptr(std::ptr::addr_of!(ZJIT_SEND_CACHE) as *const u8));
+    let entry = asm.add(table_base, byte_off);
+
+    let cached_klass = asm.load(Opnd::mem(64, entry, 0));
+    asm.cmp(cached_klass, Opnd::Value(klass));
+    asm.jne(jit, miss_edge());
+    let cached_sym = asm.load(Opnd::mem(64, entry, 8));
+    asm.cmp(cached_sym, sym);
+    asm.jne(jit, miss_edge());
+    let cached_argc = asm.load(Opnd::mem(64, entry, 32));
+    asm.cmp(cached_argc, Opnd::UImm(argc));
+    asm.jne(jit, miss_edge());
+    let cached_jit = asm.load(Opnd::mem(64, entry, 24));
+    asm.cmp(cached_jit, Opnd::Imm(0));
+    asm.je(jit, miss_edge());
+    asm.jmp(Target::Block(Box::new(lir::BranchEdge { target: call_block, args: vec![entry] })));
+
+    asm.set_current_block(miss_block);
+    let label = jit.get_label(asm, miss_block, hir_block_id);
+    asm.write_label(label);
+    gen_prepare_leaf_call_with_gc(asm, state);
+    let filled = asm_ccall!(asm, rb_zjit_send_cache_fill, Opnd::Value(klass), sym, Opnd::UImm(argc));
+    asm.cmp(filled, Opnd::Imm(0));
+    asm.je(jit, slow_edge());
+    asm.jmp(Target::Block(Box::new(lir::BranchEdge { target: call_block, args: vec![filled] })));
+
+    asm.set_current_block(call_block);
+    let label = jit.get_label(asm, call_block, hir_block_id);
+    asm.write_label(label);
+    let entry_param = asm.new_block_param(64);
+    asm.current_block().add_parameter(entry_param);
+    emit_cached_send_call(cb, jit, asm, function, recv, call_args, entry_param, 2 + args.len(), slow_block, result_block, state);
+
+    asm.set_current_block(slow_block);
+    let label = jit.get_label(asm, slow_block, hir_block_id);
+    asm.write_label(label);
+    gen_prepare_fallback_call(jit, asm, function, state);
+    unsafe extern "C" {
+        fn rb_vm_opt_send_without_block(ec: EcPtr, cfp: CfpPtr, cd: *const rb_call_data) -> VALUE;
+    }
+    let slow_ret = asm_ccall!(asm, rb_vm_opt_send_without_block, EC, CFP, Opnd::const_ptr(cd));
+    asm.jmp(Target::Block(Box::new(lir::BranchEdge { target: result_block, args: vec![slow_ret] })));
+
+    asm.set_current_block(result_block);
+    let label = jit.get_label(asm, result_block, hir_block_id);
+    asm.write_label(label);
+    let result_param = asm.new_block_param(VALUE_BITS);
+    asm.current_block().add_parameter(result_param);
+    result_param
+}
+
+fn gen_dynamic_send_splat(
+    cb: &CodeBlock,
+    jit: &mut JITState,
+    asm: &mut Assembler,
+    function: &Function,
+    recv: Opnd,
+    ary: Opnd,
+    klass: VALUE,
+    cd: *const rb_call_data,
+    state: &FrameState,
+) -> lir::Opnd {
+    let hir_block_id = asm.current_block().hir_block_id;
+    let rpo_idx = asm.current_block().rpo_index;
+    let load1_block = asm.new_block(hir_block_id, false, rpo_idx);
+    let load2_block = asm.new_block(hir_block_id, false, rpo_idx);
+    let load3_block = asm.new_block(hir_block_id, false, rpo_idx);
+    let lookup_block = asm.new_block(hir_block_id, false, rpo_idx);
+    let miss_block = asm.new_block(hir_block_id, false, rpo_idx);
+    let do_call_block = asm.new_block(hir_block_id, false, rpo_idx);
+    let slow_block = asm.new_block(hir_block_id, false, rpo_idx);
+    let result_block = asm.new_block(hir_block_id, false, rpo_idx);
+    let slow_edge = || Target::Block(Box::new(lir::BranchEdge { target: slow_block, args: vec![] }));
+
+    let recv = asm.load_mem(recv);
+    let ary = asm.load_mem(ary);
+    let ary_len = gen_array_length(asm, ary);
+    // Support 1..=4 elements (sym + 0..=3 args).
+    asm.cmp(ary_len, Opnd::Imm(1));
+    asm.jl(jit, slow_edge());
+    asm.cmp(ary_len, Opnd::Imm(4));
+    asm.jg(slow_edge());
+
+    let ary_ptr = gen_array_ptr(asm, ary);
+    let sym = asm.load(Opnd::mem(VALUE_BITS, ary_ptr, 0));
+    let sym_tag = asm.and(sym, Opnd::UImm(0xff));
+    asm.cmp(sym_tag, Opnd::UImm(RUBY_SYMBOL_FLAG as u64));
+    asm.jne(jit, slow_edge());
+
+    // Load args safely based on ary_len (1..=4); unused slots hold Qundef.
+    let undef = Opnd::Value(Qundef);
+    asm.cmp(ary_len, Opnd::Imm(1));
+    asm.je(jit, Target::Block(Box::new(lir::BranchEdge { target: lookup_block, args: vec![undef, undef, undef] })));
+    asm.jmp(Target::Block(Box::new(lir::BranchEdge { target: load1_block, args: vec![] })));
+
+    asm.set_current_block(load1_block);
+    let label = jit.get_label(asm, load1_block, hir_block_id);
+    asm.write_label(label);
+    let a0 = asm.load(Opnd::mem(VALUE_BITS, ary_ptr, SIZEOF_VALUE_I32));
+    asm.cmp(ary_len, Opnd::Imm(2));
+    asm.je(jit, Target::Block(Box::new(lir::BranchEdge { target: lookup_block, args: vec![a0, undef, undef] })));
+    asm.jmp(Target::Block(Box::new(lir::BranchEdge { target: load2_block, args: vec![a0] })));
+
+    asm.set_current_block(load2_block);
+    let label = jit.get_label(asm, load2_block, hir_block_id);
+    asm.write_label(label);
+    let a0_2 = asm.new_block_param(VALUE_BITS);
+    asm.current_block().add_parameter(a0_2);
+    let a1 = asm.load(Opnd::mem(VALUE_BITS, ary_ptr, 2 * SIZEOF_VALUE_I32));
+    asm.cmp(ary_len, Opnd::Imm(3));
+    asm.je(jit, Target::Block(Box::new(lir::BranchEdge { target: lookup_block, args: vec![a0_2, a1, undef] })));
+    asm.jmp(Target::Block(Box::new(lir::BranchEdge { target: load3_block, args: vec![a0_2, a1] })));
+
+    asm.set_current_block(load3_block);
+    let label = jit.get_label(asm, load3_block, hir_block_id);
+    asm.write_label(label);
+    let a0_3 = asm.new_block_param(VALUE_BITS);
+    let a1_3 = asm.new_block_param(VALUE_BITS);
+    asm.current_block().add_parameter(a0_3);
+    asm.current_block().add_parameter(a1_3);
+    let a2 = asm.load(Opnd::mem(VALUE_BITS, ary_ptr, 3 * SIZEOF_VALUE_I32));
+    asm.jmp(Target::Block(Box::new(lir::BranchEdge { target: lookup_block, args: vec![a0_3, a1_3, a2] })));
+
+    asm.set_current_block(lookup_block);
+    let label = jit.get_label(asm, lookup_block, hir_block_id);
+    asm.write_label(label);
+    let p0 = asm.new_block_param(VALUE_BITS);
+    let p1 = asm.new_block_param(VALUE_BITS);
+    let p2 = asm.new_block_param(VALUE_BITS);
+    asm.current_block().add_parameter(p0);
+    asm.current_block().add_parameter(p1);
+    asm.current_block().add_parameter(p2);
+
+    // Fast 2-instruction index from ary address; full (klass, sym, a0, a1, a2) check preserves soundness even on mutation.
+    let h0 = asm.rshift(ary, Opnd::UImm(5));
+    let idx = asm.and(h0, Opnd::UImm((ZJIT_SPLAT_CACHE_SIZE - 1) as u64));
+    let byte_off = asm.lshift(idx, Opnd::UImm(6)); // sizeof(ZjitSplatCacheEntry) == 64
+    let table_base = asm.load(Opnd::const_ptr(std::ptr::addr_of!(ZJIT_SPLAT_CACHE) as *const u8));
+    let entry = asm.add(table_base, byte_off);
+
+    let miss_edge = || Target::Block(Box::new(lir::BranchEdge { target: miss_block, args: vec![p0, p1, p2] }));
+    let cached_klass = asm.load(Opnd::mem(64, entry, 0));
+    asm.cmp(cached_klass, Opnd::Value(klass));
+    asm.jne(jit, miss_edge());
+    let cached_sym = asm.load(Opnd::mem(64, entry, 8));
+    asm.cmp(cached_sym, sym);
+    asm.jne(jit, miss_edge());
+    let cached_a0 = asm.load(Opnd::mem(64, entry, 16));
+    asm.cmp(cached_a0, p0);
+    asm.jne(jit, miss_edge());
+    let cached_a1 = asm.load(Opnd::mem(64, entry, 24));
+    asm.cmp(cached_a1, p1);
+    asm.jne(jit, miss_edge());
+    let cached_a2 = asm.load(Opnd::mem(64, entry, 32));
+    asm.cmp(cached_a2, p2);
+    asm.jne(jit, miss_edge());
+    let cached_jit = asm.load(Opnd::mem(64, entry, 48));
+    asm.cmp(cached_jit, Opnd::Imm(0));
+    asm.je(jit, miss_edge());
+    asm.jmp(Target::Block(Box::new(lir::BranchEdge { target: do_call_block, args: vec![entry, p0, p1, p2] })));
+
+    asm.set_current_block(miss_block);
+    let label = jit.get_label(asm, miss_block, hir_block_id);
+    asm.write_label(label);
+    let m0 = asm.new_block_param(VALUE_BITS);
+    let m1 = asm.new_block_param(VALUE_BITS);
+    let m2 = asm.new_block_param(VALUE_BITS);
+    asm.current_block().add_parameter(m0);
+    asm.current_block().add_parameter(m1);
+    asm.current_block().add_parameter(m2);
+    gen_prepare_leaf_call_with_gc(asm, state);
+    let filled = asm_ccall!(asm, rb_zjit_splat_cache_fill, Opnd::Value(klass), ary, sym, m0, m1, m2);
+    asm.cmp(filled, Opnd::Imm(0));
+    asm.je(jit, slow_edge());
+    asm.jmp(Target::Block(Box::new(lir::BranchEdge { target: do_call_block, args: vec![filled, m0, m1, m2] })));
+
+    asm.set_current_block(do_call_block);
+    let label = jit.get_label(asm, do_call_block, hir_block_id);
+    asm.write_label(label);
+    let ec_param = asm.new_block_param(64);
+    let c0 = asm.new_block_param(VALUE_BITS);
+    let c1 = asm.new_block_param(VALUE_BITS);
+    let c2 = asm.new_block_param(VALUE_BITS);
+    asm.current_block().add_parameter(ec_param);
+    asm.current_block().add_parameter(c0);
+    asm.current_block().add_parameter(c1);
+    asm.current_block().add_parameter(c2);
+
+    // Emit call using ZjitSplatCacheEntry offsets (+40 cme, +48 jit_entry, +56 packed local_size_bytes(lo32) | stack_need_bytes(hi32)).
+    let cfp_growth = 2 * (RUBY_SIZEOF_CONTROL_FRAME / SIZEOF_VALUE);
+    let base_offset = (cfp_growth + state.stack_size()) * SIZEOF_VALUE;
+    let packed = asm.load(Opnd::mem(64, ec_param, 56));
+    let local_size_bytes = asm.and(packed, Opnd::UImm(0xffff_ffff));
+    let stack_need = asm.rshift(packed, Opnd::UImm(32));
+    let sp_base = asm.lea(Opnd::mem(64, SP, base_offset as i32));
+    let stack_limit = asm.add(sp_base, stack_need);
+    asm.cmp(CFP, stack_limit);
+    asm.jbe(jit, slow_edge());
+
+    let stack_size = state.stack().len() - 2;
+    let stack_map = build_stack_map(jit, function, &state.with_stack_size(stack_size));
+    let jit_frame = gen_write_jit_frame(asm, state);
+    gen_save_sp(asm, stack_size);
+    asm.stack_map(stack_map, jit_frame, state.depth);
+
+    let cme = asm.load(Opnd::mem(64, ec_param, 40));
+    let jit_entry = asm.load(Opnd::mem(64, ec_param, 48));
+
+    let ep_base_off = (stack_size + VM_ENV_DATA_SIZE.to_usize()) * SIZEOF_VALUE;
+    let ep_base = asm.lea(Opnd::mem(64, SP, ep_base_off as i32));
+    let ep = asm.add(ep_base, local_size_bytes);
+    asm.store(Opnd::mem(64, ep, -2 * SIZEOF_VALUE_I32), cme);
+    asm.store(Opnd::mem(64, ep, -1 * SIZEOF_VALUE_I32), Opnd::Imm(0));
+    let frame_type = (VM_FRAME_MAGIC_METHOD | VM_ENV_FLAG_LOCAL) as u64;
+    asm.store(Opnd::mem(64, ep, 0), Opnd::UImm(frame_type));
+
+    let neg_cfp = -(RUBY_SIZEOF_CONTROL_FRAME as i32);
+    asm.store(Opnd::mem(64, CFP, neg_cfp + RUBY_OFFSET_CFP_SELF), recv);
+    asm.store(Opnd::mem(64, CFP, neg_cfp + RUBY_OFFSET_CFP_EP), ep);
+    asm.store(Opnd::mem(64, CFP, neg_cfp + RUBY_OFFSET_CFP_BLOCK_CODE), Opnd::Imm(0));
+
+    let new_sp = asm.lea(Opnd::mem(64, ep, SIZEOF_VALUE_I32));
+    asm.mov(SP, new_sp);
+    let new_cfp = asm.sub(CFP, RUBY_SIZEOF_CONTROL_FRAME.into());
+    asm.mov(CFP, new_cfp);
+
+    let trampoline = ZJITState::get_send_call_trampoline().raw_ptr(cb);
+    let ret = asm.ccall(trampoline, vec![recv, c0, c1, c2, Opnd::Value(Qnil), jit_entry]);
+
+    asm.cmp(ret, Qundef.into());
+    asm.je(jit, ZJITState::get_exit_trampoline().into());
+
+    let saved_sp = asm.load(Opnd::mem(64, CFP, RUBY_OFFSET_CFP_SP));
+    let restored_sp = if stack_size > 0 {
+        asm.sub(saved_sp, ((stack_size * SIZEOF_VALUE) as i64).into())
+    } else {
+        saved_sp
+    };
+    asm.mov(SP, restored_sp);
+    asm.jmp(Target::Block(Box::new(lir::BranchEdge { target: result_block, args: vec![ret] })));
+
+    asm.set_current_block(slow_block);
+    let label = jit.get_label(asm, slow_block, hir_block_id);
+    asm.write_label(label);
+    gen_prepare_fallback_call(jit, asm, function, state);
+    unsafe extern "C" {
+        fn rb_vm_opt_send_without_block(ec: EcPtr, cfp: CfpPtr, cd: VALUE) -> VALUE;
+    }
+    let slow_ret = asm_ccall!(asm, rb_vm_opt_send_without_block, EC, CFP, Opnd::const_ptr(cd));
+    asm.jmp(Target::Block(Box::new(lir::BranchEdge { target: result_block, args: vec![slow_ret] })));
+
+    asm.set_current_block(result_block);
+    let label = jit.get_label(asm, result_block, hir_block_id);
+    asm.write_label(label);
+    let result_param = asm.new_block_param(VALUE_BITS);
+    asm.current_block().add_parameter(result_param);
+    result_param
 }
 
 fn gen_defined_ivar(asm: &mut Assembler, self_val: Opnd, id: ID, pushval: VALUE) -> lir::Opnd {
@@ -2202,13 +3038,14 @@ fn gen_invoke_block_iseq_direct(
     let new_cfp = asm.sub(CFP, RUBY_SIZEOF_CONTROL_FRAME.into());
     asm.mov(CFP, new_cfp); // will be published at `ec->cfp` after callee's entrypoint
 
-    // JIT-to-JIT convention: self as c_args[0], then positional args. The block is
-    // gated to simple + lead-only + exact arity, so there are no optionals/kw/block.
-    let mut c_args = Vec::with_capacity(1 + args.len());
+    // JIT-to-JIT convention: self as c_args[0], then positional args accepted by the block.
+    // Non-lambda blocks with 0 parameters ignore extra yielded arguments.
+    let lead_num = unsafe { rb_get_iseq_body_param_lead_num(block_iseq) } as usize;
+    let mut c_args = Vec::with_capacity(1 + lead_num);
     c_args.push(captured_self);
-    c_args.extend(&args);
+    c_args.extend(&args[..lead_num]);
 
-    let iseq_call = IseqCall::new(block_iseq, 0, args.len().try_into().expect("checked in HIR"));
+    let iseq_call = IseqCall::new(block_iseq, 0, lead_num.try_into().expect("checked in HIR"));
     let dummy_ptr = cb.get_write_ptr().raw_ptr(cb);
     jit.iseq_calls.push(iseq_call.clone());
     let ret = asm.ccall_with_iseq_call(dummy_ptr, c_args, &iseq_call);
@@ -2456,16 +3293,16 @@ fn gen_array_aref(
 fn gen_array_aref_checked(
     jit: &mut JITState,
     asm: &mut Assembler,
-    array: Opnd,
+    array_ptr: Opnd,
     index: Opnd,
     length: Opnd,
 ) -> lir::Opnd {
     let hir_block_id = asm.current_block().hir_block_id;
     let rpo_idx = asm.current_block().rpo_index;
-    let in_bounds_block = asm.new_block(hir_block_id, false, rpo_idx);
+    let oob_block = asm.new_block(hir_block_id, false, rpo_idx);
     let result_block = asm.new_block(hir_block_id, false, rpo_idx);
-    let in_bounds_edge = Target::Block(Box::new(lir::BranchEdge {
-        target: in_bounds_block,
+    let oob_edge = Target::Block(Box::new(lir::BranchEdge {
+        target: oob_block,
         args: vec![],
     }));
     let result_edge = |value| Target::Block(Box::new(lir::BranchEdge {
@@ -2476,20 +3313,19 @@ fn gen_array_aref_checked(
     let unboxed_idx = asm.load_mem(index);
     let length = asm.load_mem(length);
     // An unsigned comparison also treats negative indices as out of bounds.
-    asm.cmp(unboxed_idx, length);
-    asm.jb(in_bounds_edge);
-    asm.jmp(result_edge(Qnil.into()));
-
-    asm.set_current_block(in_bounds_block);
-    let label = jit.get_label(asm, in_bounds_block, hir_block_id);
-    asm.write_label(label);
-    let array = asm.load_mem(array);
-    let array_ptr = gen_array_ptr(asm, array);
-    // Multiply the index by the size of a VALUE.
+    // Keep the common in-bounds path as the fall-through (no taken branch).
+    asm.cmp(length, unboxed_idx);
+    asm.jbe(jit, oob_edge);
+    let array_ptr = asm.load_mem(array_ptr);
     let elem_offset = asm.lshift(unboxed_idx, Opnd::UImm(SIZEOF_VALUE.trailing_zeros() as u64));
     let elem_ptr = asm.add(array_ptr, elem_offset);
     let value = asm.load(Opnd::mem(VALUE_BITS, elem_ptr, 0));
     asm.jmp(result_edge(value));
+
+    asm.set_current_block(oob_block);
+    let label = jit.get_label(asm, oob_block, hir_block_id);
+    asm.write_label(label);
+    asm.jmp(result_edge(Qnil.into()));
 
     asm.set_current_block(result_block);
     let label = jit.get_label(asm, result_block, hir_block_id);

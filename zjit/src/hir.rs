@@ -1144,10 +1144,13 @@ pub enum Insn {
     /// result of [`Insn::AdjustBounds`] (e.g. index -1 for an array of length 3 has already been
     /// adjusted to index 2, so any negative `index` is definitely considered out-of-bounds).
     /// `index` but may be out-of-bounds, in which case it returns `nil`.
-    ArrayArefChecked { array: InsnId, index: InsnId, length: InsnId  },
+    ArrayArefChecked { array: InsnId, ptr: InsnId, index: InsnId, length: InsnId  },
+    ArrayPtr { array: InsnId },
     // ArrayStore lowers to a C function call (rb_ary_store) which can do lots
     // more. It can raise, it fires a write barrier, and it can allocate.
     ArrayStore { array: InsnId, index: InsnId, val: InsnId, state: InsnId },
+    ArrayRotateBang { array: InsnId, cnt: InsnId, state: InsnId },
+    ArraySliceStore { array: InsnId, start: InsnId, len: InsnId, rhs: InsnId, state: InsnId },
     ArrayPop { array: InsnId, state: InsnId },
     /// Return the length of the array as a C `long` ([`types::CInt64`])
     ArrayLength { array: InsnId },
@@ -1335,6 +1338,23 @@ pub enum Insn {
     InvokeProc {
         recv: InsnId,
         args: Vec<InsnId>,
+        state: InsnId,
+    },
+    /// Fast cached Kernel#send(sym, args...) dispatch to JIT entry.
+    DynamicSendSym {
+        recv: InsnId,
+        sym: InsnId,
+        args: Vec<InsnId>,
+        klass: VALUE,
+        cd: *const rb_call_data,
+        state: InsnId,
+    },
+    /// Fast cached Kernel#send(*ary) dispatch to JIT entry.
+    DynamicSendSplat {
+        recv: InsnId,
+        ary: InsnId,
+        klass: VALUE,
+        cd: *const rb_call_data,
         state: InsnId,
     },
     /// Fast-path `yield`: the enclosing frame's block is a known ISEQ block, so push its frame
@@ -1695,15 +1715,31 @@ macro_rules! for_each_operand_impl {
                 $visit_one!(*array);
                 $visit_one!(*index);
             }
-            Insn::ArrayArefChecked { array, index, length } => {
+            Insn::ArrayArefChecked { array, ptr, index, length } => {
                 $visit_one!(*array);
+                $visit_one!(*ptr);
                 $visit_one!(*index);
                 $visit_one!(*length);
+            }
+            Insn::ArrayPtr { array } => {
+                $visit_one!(*array);
             }
             Insn::ArrayStore { array, index, val, state } => {
                 $visit_one!(*array);
                 $visit_one!(*index);
                 $visit_one!(*val);
+                $visit_one!(*state);
+            }
+            Insn::ArrayRotateBang { array, cnt, state } => {
+                $visit_one!(*array);
+                $visit_one!(*cnt);
+                $visit_one!(*state);
+            }
+            Insn::ArraySliceStore { array, start, len, rhs, state } => {
+                $visit_one!(*array);
+                $visit_one!(*start);
+                $visit_one!(*len);
+                $visit_one!(*rhs);
                 $visit_one!(*state);
             }
             Insn::ArrayPop { array, state } => {
@@ -1736,6 +1772,17 @@ macro_rules! for_each_operand_impl {
             | Insn::InvokeProc { recv, args, state, .. } => {
                 $visit_one!(*recv);
                 $visit_many!(args);
+                $visit_one!(*state);
+            }
+            Insn::DynamicSendSym { recv, sym, args, state, .. } => {
+                $visit_one!(*recv);
+                $visit_one!(*sym);
+                $visit_many!(args);
+                $visit_one!(*state);
+            }
+            Insn::DynamicSendSplat { recv, ary, state, .. } => {
+                $visit_one!(*recv);
+                $visit_one!(*ary);
                 $visit_one!(*state);
             }
             Insn::PushInlineFrame { recv, state, exit_state, block, captured, .. } => {
@@ -1866,6 +1913,8 @@ impl Insn {
             | Insn::CheckInterrupts { .. } | Insn::BreakPoint | Insn::Unreachable
             | Insn::StoreField { .. } | Insn::WriteBarrier { .. } | Insn::HashAset { .. }
             | Insn::ArrayStore { .. }
+            | Insn::ArrayRotateBang { .. }
+            | Insn::ArraySliceStore { .. }
             | Insn::PushInlineFrame { .. } | Insn::PopInlineFrame { .. } => false,
             _ => true,
         }
@@ -1968,7 +2017,10 @@ impl Insn {
             Insn::ArrayPush { .. } => effects::Any,
             Insn::ArrayAref { ..  } => Effect::read_write(abstract_heaps::Memory, abstract_heaps::Empty),
             Insn::ArrayArefChecked { ..  } => Effect::read_write(abstract_heaps::Memory, abstract_heaps::Empty),
+            Insn::ArrayPtr { .. } => Effect::read_write(abstract_heaps::Memory, abstract_heaps::Empty),
             Insn::ArrayStore { .. } => effects::Any,
+            Insn::ArrayRotateBang { .. } => effects::Any,
+            Insn::ArraySliceStore { .. } => effects::Any,
             Insn::ArrayPop { ..  } => effects::Any,
             Insn::ArrayLength { .. } => Effect::write(abstract_heaps::Empty),
             Insn::AdjustBounds { .. } => effects::Empty,
@@ -2122,6 +2174,8 @@ impl Insn {
             Insn::IncrCounterPtr { .. } => Effect::read_write(abstract_heaps::Empty, abstract_heaps::Stats),
             Insn::CheckInterrupts { .. } => Effect::read_write(abstract_heaps::InterruptFlag, abstract_heaps::Control),
             Insn::InvokeProc { .. } => effects::Any,
+            Insn::DynamicSendSym { .. } => effects::Any,
+            Insn::DynamicSendSplat { .. } => effects::Any,
             Insn::InvokeBlockIseqDirect { .. } => effects::Any,
             Insn::RefineType { .. } => effects::Empty,
             Insn::Entries { .. } => effects::Any,
@@ -2272,11 +2326,20 @@ impl<'a> std::fmt::Display for InsnPrinter<'a> {
             Insn::ArrayAref { array, index, .. } => {
                 write!(f, "ArrayAref {array}, {index}")
             }
-            Insn::ArrayArefChecked { array, index, length } => {
-                write!(f, "ArrayArefChecked {array}, {index}, {length}")
+            Insn::ArrayArefChecked { array, ptr, index, length } => {
+                write!(f, "ArrayArefChecked {array}, {ptr}, {index}, {length}")
+            }
+            Insn::ArrayPtr { array } => {
+                write!(f, "ArrayPtr {array}")
             }
             Insn::ArrayStore { array, index, val, .. } => {
                 write!(f, "ArrayStore {array}, {index}, {val}")
+            }
+            Insn::ArrayRotateBang { array, cnt, .. } => {
+                write!(f, "ArrayRotateBang {array}, {cnt}")
+            }
+            Insn::ArraySliceStore { array, start, len, rhs, .. } => {
+                write!(f, "ArraySliceStore {array}, {start}, {len}, {rhs}")
             }
             Insn::ArrayPop { array, .. } => {
                 write!(f, "ArrayPop {array}")
@@ -2494,6 +2557,14 @@ impl<'a> std::fmt::Display for InsnPrinter<'a> {
                 write!(f, "InvokeProc {recv}")?;
                 write_separated!(f, ", ", ", ", args);
                 Ok(())
+            }
+            Insn::DynamicSendSym { recv, sym, args, .. } => {
+                write!(f, "DynamicSendSym {recv}, {sym}")?;
+                write_separated!(f, ", ", ", ", args);
+                Ok(())
+            }
+            Insn::DynamicSendSplat { recv, ary, .. } => {
+                write!(f, "DynamicSendSplat {recv}, *{ary}")
             }
             Insn::InvokeBlockIseqDirect { iseq, captured, args, .. } => {
                 write!(f, "InvokeBlockIseqDirect ({:?}), {captured}", self.ptr_map.map_ptr(*iseq))?;
@@ -3366,10 +3437,11 @@ fn can_direct_invoke_block_iseq(iseq: IseqPtr, argc: usize, allow_throw: bool) -
         return Err(InvokeBlockNotSpecialized);
     }
     let lead_num = unsafe { rb_get_iseq_body_param_lead_num(iseq) } as usize;
-    if argc != lead_num {
+    // Non-lambda ISEQ blocks with 0 parameters ignore extra yielded arguments.
+    if argc != lead_num && lead_num != 0 {
         return Err(InvokeBlockNotSpecialized);
     }
-    if argc == 1 && !unsafe { rb_get_iseq_flags_ambiguous_param0(iseq) } {
+    if lead_num == 1 && !unsafe { rb_get_iseq_flags_ambiguous_param0(iseq) } {
         return Err(InvokeBlockNotSpecialized);
     }
     if !allow_throw && crate::codegen::block_iseq_may_throw(iseq) {
@@ -3961,6 +4033,7 @@ impl Function {
             | Insn::IncrCounter(_) | Insn::IncrCounterPtr { .. }
             | Insn::CheckInterrupts { .. } | Insn::BreakPoint | Insn::Unreachable
             | Insn::StoreField { .. } | Insn::WriteBarrier { .. } | Insn::HashAset { .. } | Insn::ArrayStore { .. }
+            | Insn::ArrayRotateBang { .. } | Insn::ArraySliceStore { .. }
             | Insn::PushInlineFrame { .. } | Insn::PopInlineFrame { .. } =>
                 panic!("Cannot infer type of instruction with no output: {}. See Insn::has_output().", self.insns[insn]),
             Insn::Const { val: Const::Value(val) } => Type::from_value(*val),
@@ -4009,6 +4082,7 @@ impl Function {
             Insn::ArrayDup { .. } => types::ArrayExact,
             Insn::ArrayAref { .. } => types::BasicObject,
             Insn::ArrayArefChecked { .. } => types::BasicObject,
+            Insn::ArrayPtr { .. } => types::CPtr,
             Insn::ArrayPop { .. } => types::BasicObject,
             Insn::ArrayLength { .. } => types::CInt64,
             Insn::AdjustBounds { .. } => types::CInt64,
@@ -4077,6 +4151,8 @@ impl Function {
             Insn::InvokeBlock { .. } => types::BasicObject,
             Insn::InvokeBlockIfunc { .. } => types::BasicObject,
             Insn::InvokeProc { .. } => types::BasicObject,
+            Insn::DynamicSendSym { .. } => types::BasicObject,
+            Insn::DynamicSendSplat { .. } => types::BasicObject,
             Insn::InvokeBlockIseqDirect { .. } => types::BasicObject,
             Insn::InvokeBuiltin { return_type, .. } => *return_type,
             Insn::Defined { pushval, .. } => Type::from_value(*pushval).union(types::NilClass),
@@ -4351,7 +4427,7 @@ impl Function {
     /// Return the profiled type of the HIR instruction at the given Snapshot, if it is known to be
     /// monomorphic or skewed polymorphic. This historical type
     /// record is not a guarantee and must be checked with a GuardType or similar.
-    fn profiled_type_of_at(&self, insn: InsnId, state: InsnId) -> Option<ProfiledType> {
+    pub(crate) fn profiled_type_of_at(&self, insn: InsnId, state: InsnId) -> Option<ProfiledType> {
         match self.resolve_receiver_type_from_profile(insn, state) {
             ReceiverTypeResolution::Monomorphic { profiled_type }
             | ReceiverTypeResolution::SkewedPolymorphic { profiled_type } => Some(profiled_type),
@@ -5629,6 +5705,82 @@ impl Function {
                                     };
                                     self.make_equal_to(insn_id, replacement);
                                 },
+                                (OptimizedMethodType::Send, _) if !unsafe { rb_zjit_method_tracing_currently_enabled() } => {
+                                    let is_send = mid == unsafe { rb_intern(c"send".as_ptr()) }
+                                        || mid == unsafe { rb_intern(c"__send__".as_ptr()) };
+                                    let unsupported = VM_CALL_KWARG | VM_CALL_KW_SPLAT | VM_CALL_ARGS_BLOCKARG;
+                                    if !is_send || flags & unsupported != 0 {
+                                        self.set_dynamic_send_reason(insn_id, SendNotOptimizedMethodTypeOptimized(opt_type));
+                                        self.push_insn_id(block, insn_id); continue;
+                                    }
+                                    if flags & VM_CALL_ARGS_SPLAT != 0 {
+                                        if args.len() != 1 || !self.assume_no_singleton_classes(block, klass, state) {
+                                            self.set_dynamic_send_reason(insn_id, SendNotOptimizedMethodTypeOptimized(opt_type));
+                                            self.push_insn_id(block, insn_id); continue;
+                                        }
+                                        self.push_insn(block, Insn::PatchPoint { invariant: Invariant::MethodRedefined { klass, method: mid, cme: lookup_cme }, state });
+                                        if let Some(profiled_type) = profiled_type {
+                                            recv = self.guard_type_recompile(block, recv, Type::from_profiled_type(profiled_type), state, Recompile);
+                                        }
+                                        let dyn_send = self.push_insn(block, Insn::DynamicSendSplat { recv, ary: args[0], klass, cd, state });
+                                        self.make_equal_to(insn_id, dyn_send);
+                                    } else if !args.is_empty() && args.len() <= 5 {
+                                        if !self.assume_no_singleton_classes(block, klass, state) {
+                                            self.set_dynamic_send_reason(insn_id, SendNotOptimizedMethodTypeOptimized(opt_type));
+                                            self.push_insn_id(block, insn_id); continue;
+                                        }
+                                        // If the method name symbol is a compile-time constant StaticSymbol,
+                                        // lower directly to SendDirect so ZJIT's inliner and optimizer can inline it!
+                                        let target_args = &args[1..];
+                                        if let Some(sym_val) = self.type_of(args[0]).ruby_object().filter(|v| v.static_sym_p()) {
+                                            let target_mid = ID((sym_val.as_usize() >> (RUBY_SPECIAL_SHIFT as usize)) as u64);
+                                            let target_cme = unsafe { rb_callable_method_entry(klass, target_mid) };
+                                            if !target_cme.is_null() && unsafe { get_cme_def_type(target_cme) } == VM_METHOD_TYPE_ISEQ {
+                                                let target_iseq = unsafe { get_def_iseq_ptr((*target_cme).def) };
+                                                if unsafe { rb_simple_iseq_p(target_iseq) }
+                                                    && unsafe { rb_get_iseq_body_param_lead_num(target_iseq) } as usize == target_args.len()
+                                                {
+                                                    self.push_insn(block, Insn::PatchPoint { invariant: Invariant::MethodRedefined { klass, method: mid, cme: lookup_cme }, state });
+                                                    self.push_insn(block, Insn::PatchPoint { invariant: Invariant::MethodRedefined { klass, method: target_mid, cme: target_cme }, state });
+                                                    if let Some(profiled_type) = profiled_type {
+                                                        recv = self.guard_type_recompile(block, recv, Type::from_profiled_type(profiled_type), state, Recompile);
+                                                    }
+                                                    // Build send_state with the symbol slot removed from the stack so
+                                                    // stack_size - target_args.len() - 1 equals the caller's pre-send stack height.
+                                                    let orig_fs = self.frame_state(state);
+                                                    let mut new_stack = orig_fs.stack().copied().collect::<Vec<_>>();
+                                                    let sym_pos = new_stack.len() - args.len();
+                                                    new_stack.remove(sym_pos);
+                                                    let mut new_fs = orig_fs.clone();
+                                                    new_fs.stack = new_stack;
+                                                    let send_state = self.push_insn(block, Insn::Snapshot { state: Box::new(new_fs) });
+                                                    let replacement = self.try_inline_send_direct(block, Insn::SendDirect(Box::new(SendDirectData {
+                                                        recv,
+                                                        cd,
+                                                        cme: target_cme,
+                                                        iseq: target_iseq,
+                                                        args: target_args.to_vec(),
+                                                        jit_entry_idx: 0,
+                                                        state: send_state,
+                                                        exit_state: state,
+                                                        block: None,
+                                                    })));
+                                                    self.make_equal_to(insn_id, replacement);
+                                                    continue;
+                                                }
+                                            }
+                                        }
+                                        self.push_insn(block, Insn::PatchPoint { invariant: Invariant::MethodRedefined { klass, method: mid, cme: lookup_cme }, state });
+                                        if let Some(profiled_type) = profiled_type {
+                                            recv = self.guard_type_recompile(block, recv, Type::from_profiled_type(profiled_type), state, Recompile);
+                                        }
+                                        let dyn_send = self.push_insn(block, Insn::DynamicSendSym { recv, sym: args[0], args: target_args.to_vec(), klass, cd, state });
+                                        self.make_equal_to(insn_id, dyn_send);
+                                    } else {
+                                        self.set_dynamic_send_reason(insn_id, SendNotOptimizedMethodTypeOptimized(opt_type));
+                                        self.push_insn_id(block, insn_id); continue;
+                                    }
+                                }
                                 _ => {
                                     self.set_dynamic_send_reason(insn_id, SendNotOptimizedMethodTypeOptimized(opt_type));
                                     self.push_insn_id(block, insn_id); continue;
@@ -7310,8 +7462,30 @@ impl Function {
 
 
     fn optimize_load_store(&mut self) {
-        for block in self.reverse_post_order() {
-            let mut compile_time_heap: HashMap<(InsnId, i32), InsnId>  = HashMap::new();
+        const ARRAY_LENGTH_OFFSET: i32 = -1;
+        const ARRAY_PTR_OFFSET: i32 = -2;
+        let dominators = Dominators::new(self);
+        let cfi = &dominators.cfi;
+        let mut out_heaps: Vec<Option<HashMap<(InsnId, i32), InsnId>>> = vec![None; self.blocks.len()];
+
+        for &block in cfi.reverse_post_order() {
+            let preds = cfi.predecessors(block);
+            let mut compile_time_heap: HashMap<(InsnId, i32), InsnId> = if preds.len() == 1 {
+                out_heaps[preds[0]].clone().unwrap_or_default()
+            } else if preds.len() > 1 && preds.iter().all(|&p| out_heaps[p].is_some()) {
+                // Acyclic merge: intersect all predecessor heaps (keep entries identical across all paths).
+                let first = out_heaps[preds[0]].as_ref().unwrap();
+                let mut merged = HashMap::new();
+                for (&k, &v) in first {
+                    if preds[1..].iter().all(|&p| out_heaps[p].as_ref().unwrap().get(&k) == Some(&v)) {
+                        merged.insert(k, v);
+                    }
+                }
+                merged
+            } else {
+                HashMap::new()
+            };
+
             let old_insns = std::mem::take(&mut self.blocks[block].insns);
             let mut new_insns = Vec::with_capacity(old_insns.len());
             for insn_id in old_insns {
@@ -7359,6 +7533,45 @@ impl Function {
                         }
                         insn_id
                     }
+                    &Insn::ArrayLength { array } => {
+                        let key = (self.chase_insn(array), ARRAY_LENGTH_OFFSET);
+                        if let Some(&cached) = compile_time_heap.get(&key) {
+                            self.make_equal_to(insn_id, cached);
+                            continue;
+                        }
+                        compile_time_heap.insert(key, insn_id);
+                        insn_id
+                    }
+                    &Insn::ArrayPtr { array } => {
+                        let key = (self.chase_insn(array), ARRAY_PTR_OFFSET);
+                        if let Some(&cached) = compile_time_heap.get(&key) {
+                            self.make_equal_to(insn_id, cached);
+                            continue;
+                        }
+                        compile_time_heap.insert(key, insn_id);
+                        insn_id
+                    }
+                    &Insn::PushInlineFrame { .. } | &Insn::PopInlineFrame { .. }
+                    | &Insn::Jump(_) | &Insn::CondBranch { .. }
+                    | &Insn::CondBranchHasType(_) | &Insn::CondBranchTest { .. } => {
+                        // Control transfers and inline frame push/pop never mutate object shapes, fields_obj, ivars, or array lengths.
+                        insn_id
+                    }
+                    &Insn::ArrayRotateBang { .. } => {
+                        // In-place rotation only permutes array elements; does not change object shapes, fields, ivars, or array length.
+                        insn_id
+                    }
+                    &Insn::ArrayPush { .. } | &Insn::ArrayStore { .. } | &Insn::ArraySliceStore { .. } => {
+                        // Array mutations may change array length/ptr/flags, but never non-Array object shapes, fields_obj, or ivars.
+                        let is_ary = |id: InsnId| self.type_of(id).could_be(types::Array);
+                        compile_time_heap.retain(|&(recv, off), _| {
+                            off != RUBY_OFFSET_RBASIC_FLAGS
+                                && off != ARRAY_LENGTH_OFFSET
+                                && off != ARRAY_PTR_OFFSET
+                                && !((off == RUBY_OFFSET_RARRAY_AS_HEAP_LEN || off == RUBY_OFFSET_RARRAY_AS_HEAP_PTR) && is_ary(recv))
+                        });
+                        insn_id
+                    }
                     &Insn::WriteBarrier { .. } | &Insn::StringCoderange { .. } => {
                         // Both operations may update object flags. We must invalidate cached flag
                         // bits loads until the effect system can model individual fields.
@@ -7377,6 +7590,7 @@ impl Function {
                 new_insns.push(replacement_insn);
             }
             self.blocks[block].insns = new_insns;
+            out_heaps[block] = Some(compile_time_heap);
         }
     }
 
@@ -7415,9 +7629,29 @@ impl Function {
         // TODO(max): Don't make so many maps. Instead, use either undo-redo or dominator numbering
         // information for dominator tree.
         let mut rewrite_maps: Vec<Option<HashMap<InsnId, InsnId>>> = vec![None; self.blocks.len()];
+        let mut truthy_maps: Vec<Option<HashMap<InsnId, bool>>> = vec![None; self.blocks.len()];
         let dominators = Dominators::new(self);
         for &block in dominators.cfi.reverse_post_order() {
             let mut rewrite_map = rewrite_maps[dominators.idom(block)].clone().unwrap_or_else(|| HashMap::new());
+            let mut truthy_map = truthy_maps[dominators.idom(block)].clone().unwrap_or_else(|| HashMap::new());
+            // If this block is the sole target of a CondBranchTest arm, record the tested value's truthiness.
+            let preds = dominators.cfi.predecessors(block);
+            if preds.len() == 1 {
+                let pred = preds[0];
+                if let Some(&term_id) = self.blocks[pred].insns.last() {
+                    let term_canon = self.union_find.borrow().find_const(term_id);
+                    if let Insn::CondBranchTest { val, if_true, if_false } = &self.insns[term_canon] {
+                        if if_true.target != if_false.target {
+                            let val_canon = self.union_find.borrow().find_const(*val);
+                            if if_true.target == block {
+                                truthy_map.insert(val_canon, true);
+                            } else if if_false.target == block {
+                                truthy_map.insert(val_canon, false);
+                            }
+                        }
+                    }
+                }
+            }
             for i in 0..self.blocks[block].insns.len() {
                 let insn_id = self.blocks[block].insns[i];
                 let canonical_id = self.union_find.borrow().find_const(insn_id);
@@ -7427,6 +7661,16 @@ impl Function {
                     let canon = union_find.borrow().find_const(*operand);
                     *operand = rewrite_map.get(&canon).copied().unwrap_or(canon);
                 });
+
+                // Fold dominated CondBranchTest whose value's truthiness is already known.
+                if let Insn::CondBranchTest { val, if_true, if_false } = &self.insns[canonical_id] {
+                    let val_canon = self.union_find.borrow().find_const(*val);
+                    if let Some(&is_truthy) = truthy_map.get(&val_canon) {
+                        let edge = if is_truthy { if_true.clone() } else { if_false.clone() };
+                        self.insns[canonical_id] = Insn::Jump(edge);
+                        continue;
+                    }
+                }
 
                 // For the binary guards only `left` is registered because their infer_type is
                 // type_of(left).
@@ -7444,6 +7688,7 @@ impl Function {
                 }
             }
             rewrite_maps[block] = Some(rewrite_map);
+            truthy_maps[block] = Some(truthy_map);
         }
 
         crate::stats::trace_compile_phase("infer_types", || self.infer_types());
@@ -7559,6 +7804,10 @@ impl Function {
                     }
                     &Insn::WriteBarrier { val, .. } if self.is_a(val, types::Immediate) => {
                         // The write barrier does nothing for immediates.
+                        continue;
+                    }
+                    &Insn::ToArray { val, .. } if self.is_a(val, types::ArrayExact) => {
+                        self.make_equal_to(insn_id, val);
                         continue;
                     }
                     &Insn::ArrayLength { array } => {
@@ -7830,8 +8079,18 @@ impl Function {
                         }
                     }
                     &Insn::AdjustBounds { index, length } => {
+                        let and_nonneg = match self.resolve(index).insn(self) {
+                            &Insn::UnboxFixnum { val } => match self.resolve(val).insn(self) {
+                                &Insn::FixnumAnd { left, right } => {
+                                    self.type_of(left).fixnum_value().is_some_and(|v| v >= 0)
+                                        || self.type_of(right).fixnum_value().is_some_and(|v| v >= 0)
+                                }
+                                _ => false,
+                            },
+                            _ => false,
+                        };
                         // If index is known nonnegative, then we don't need to adjust bounds.
-                        if self.type_of(index).known_nonnegative() {
+                        if self.type_of(index).known_nonnegative() || and_nonneg {
                             self.make_equal_to(insn_id, index);
                             // Don't bother re-inferring the type of index; we already know it.
                             continue;
@@ -7922,6 +8181,19 @@ impl Function {
                         let (if_true, if_false) = (if_true.clone(), if_false.clone());
                         if let &Insn::BoxBool { val: bool_val } = self.resolve(val).insn(self) {
                             self.new_insn(Insn::CondBranch { val: bool_val, if_true, if_false })
+                        } else {
+                            insn_id
+                        }
+                    }
+                    Insn::CCallVariadic(data) if data.name == unsafe { rb_intern(c"yield".as_ptr()) } && self.frame_depth(data.state) > 0 => {
+                        let owner = unsafe { (*data.cme).owner };
+                        let fiber = unsafe { rb_const_get(rb_cObject, rb_intern(c"Fiber".as_ptr())) };
+                        if owner == unsafe { rb_singleton_class(fiber) } {
+                            self.new_insn(Insn::SideExit {
+                                state: data.state,
+                                reason: Box::new(SideExitReason::CalleeSideExit),
+                                recompile: None,
+                            })
                         } else {
                             insn_id
                         }
@@ -8042,24 +8314,54 @@ impl Function {
     /// Two PatchPoints are redundant if they assert the same Invariant and no
     /// intervening instruction could invalidate it (i.e., writes to PatchPoint).
     fn remove_redundant_patch_points(&mut self) {
-        for block_id in self.reverse_post_order() {
-            let mut seen = HashSet::new();
+        let dominators = Dominators::new(self);
+        let cfi = &dominators.cfi;
+        let mut out_seen: Vec<Option<HashSet<Invariant>>> = vec![None; self.blocks.len()];
+
+        for &block_id in cfi.reverse_post_order() {
+            let preds = cfi.predecessors(block_id);
+            let mut seen: HashSet<Invariant> = if preds.len() == 1 {
+                out_seen[preds[0]].clone().unwrap_or_default()
+            } else if preds.len() > 1 && preds.iter().all(|&p| out_seen[p].is_some()) {
+                let first = out_seen[preds[0]].as_ref().unwrap();
+                first.iter()
+                    .filter(|inv| preds[1..].iter().all(|&p| out_seen[p].as_ref().unwrap().contains(*inv)))
+                    .cloned()
+                    .collect()
+            } else {
+                HashSet::new()
+            };
+
             let insns = std::mem::take(&mut self.blocks[block_id].insns);
             let mut new_insns = Vec::with_capacity(insns.len());
             for insn_id in insns {
-                // PatchPoint is never in union-find and it does not have operands, so fake a
-                // ResolvedInsnId.
                 let insn = ResolvedInsnId(insn_id).insn(self);
-                if let Insn::PatchPoint { invariant, .. } = insn {
-                    if !seen.insert(invariant) {
-                        continue;
+                match insn {
+                    Insn::PatchPoint { invariant, .. } => {
+                        if !seen.insert(invariant.clone()) {
+                            continue;
+                        }
                     }
-                } else if insn.effects_of().write_bits().overlaps(abstract_heaps::PatchPoint) {
-                    seen.clear();
+                    Insn::Jump(_)
+                    | Insn::CondBranch { .. }
+                    | Insn::CondBranchHasType(_)
+                    | Insn::CondBranchTest { .. }
+                    | Insn::PushInlineFrame { .. }
+                    | Insn::PopInlineFrame { .. }
+                    | Insn::ArrayPush { .. }
+                    | Insn::ArrayStore { .. }
+                    | Insn::ArrayRotateBang { .. }
+                    | Insn::ArraySliceStore { .. } => {}
+                    _ => {
+                        if insn.effects_of().write_bits().overlaps(abstract_heaps::PatchPoint) {
+                            seen.clear();
+                        }
+                    }
                 }
                 new_insns.push(insn_id);
             }
             self.blocks[block_id].insns = new_insns;
+            out_seen[block_id] = Some(seen);
         }
     }
 
@@ -8149,78 +8451,355 @@ impl Function {
     /// (the kept push/pop observe and modify the frame chain). A PushInlineFrame
     /// whose PopInlineFrame lives in another block is left untouched.
     fn eliminate_empty_inline_frames(&mut self) {
-        /// A PushInlineFrame whose matching PopInlineFrame hasn't been seen yet.
-        struct PendingPush {
-            /// The PushInlineFrame's instruction ID.
-            push_id: InsnId,
-            /// Whether an instruction that may take a side exit or observe the
-            /// frame has been seen since the push. If so, the pair must be kept.
-            frame_observed: bool,
-        }
-
-        for block_id in self.reverse_post_order() {
-            // First, find the (PushInlineFrame, PopInlineFrame) pairs to elide.
-            let mut elided_pairs: Vec<(InsnId, InsnId)> = Vec::new();
-            let mut pending_pushes: Vec<PendingPush> = Vec::new();
-            for &insn_id in &self.blocks[block_id].insns {
-                match self.find_ref(insn_id) {
-                    Insn::PushInlineFrame { .. } => {
-                        pending_pushes.push(PendingPush { push_id: insn_id, frame_observed: false });
+        // Run in a fixed-point loop so innermost elidable inline frames disappear first,
+        // allowing enclosing inline frames to become elidable on the next pass.
+        loop {
+            let mut changed = false;
+            let rpo = self.reverse_post_order();
+            let mut candidates: Vec<(BlockId, usize, InsnId, IseqPtr, InsnId)> = Vec::new();
+            for &block_id in &rpo {
+                for (pos, &insn_id) in self.blocks[block_id].insns.iter().enumerate() {
+                    if let Insn::PushInlineFrame { iseq, exit_state, .. } = *self.find_ref(insn_id) {
+                        candidates.push((block_id, pos, insn_id, iseq, exit_state));
                     }
-                    Insn::PopInlineFrame { .. } => {
-                        match pending_pushes.pop() {
-                            Some(PendingPush { push_id, frame_observed: false }) => {
-                                // Empty pair: elide both the push and this pop.
-                                elided_pairs.push((push_id, insn_id));
+                }
+            }
+            // Process in reverse order (innermost pushes tend to appear later in RPO/block).
+            candidates.reverse();
+
+            for (push_block, push_pos, push_id, callee_iseq, exit_state) in candidates {
+                // Verify push_id is still present in push_block (could have been removed).
+                if self.blocks[push_block].insns.get(push_pos) != Some(&push_id) {
+                    continue;
+                }
+
+                // Walk forward from (push_block, push_pos + 1) to matching PopInlineFrame(s).
+                // Reject if we see a nested PushInlineFrame, a cycle/loop inside the region,
+                // a frame-observing op, a Return/Throw before Pop, or any side-exiting op after a mutation.
+                let mut pops: Vec<(BlockId, InsnId)> = Vec::new();
+                let mut retarget_states: Vec<InsnId> = Vec::new();
+                let mut dead_insns: Vec<(BlockId, InsnId)> = Vec::new();
+                let mut pending_sinks: Vec<(BlockId, usize, Option<usize>, BlockId)> = Vec::new();
+                let mut visited_state: HashMap<BlockId, bool> = HashMap::new(); // block -> mutated_on_entry
+                let mut region_blocks: HashSet<BlockId> = HashSet::new();
+                let mut worklist: VecDeque<(BlockId, usize, bool)> = VecDeque::new();
+                worklist.push_back((push_block, push_pos + 1, false));
+                let mut eligible = true;
+
+                while let Some((b, start_pos, mut mutated)) = worklist.pop_front() {
+                    if start_pos == 0 {
+                        if let Some(&prev_mut) = visited_state.get(&b) {
+                            if prev_mut || !mutated {
+                                continue;
                             }
-                            Some(PendingPush { frame_observed: true, .. }) => {
-                                // Keep the pair. It observes the frame chain, so the
-                                // enclosing pair (if any) must be kept too.
-                                if let Some(outer) = pending_pushes.last_mut() {
-                                    outer.frame_observed = true;
+                        }
+                        visited_state.insert(b, mutated);
+                        region_blocks.insert(b);
+                    }
+                    let insns = &self.blocks[b].insns;
+                    let mut hit_pop_or_exit = false;
+                    // Check for coupled StoreField sinking: if `!mutated`, a single StoreField (+ optional WriteBarrier)
+                    // followed only by independent pure/guard ops ending in CondBranchTest(SideExit-only, hot_arm),
+                    // we can sink the StoreField into hot_arm and retarget the cold SideExit to caller's exit_state!
+                    let mut sunk_store: Option<(usize, Option<usize>, BlockId, BlockId)> = None;
+                    if !mutated {
+                        if let Some(&term_id) = insns.last() {
+                            if let Insn::CondBranchTest { if_true, if_false, .. } = self.find_ref(term_id) {
+                                if if_true.target != if_false.target {
+                                    let is_side_exit_only = |target: BlockId| -> bool {
+                                        let tinsns = &self.blocks[target].insns;
+                                        !tinsns.is_empty()
+                                            && matches!(self.find_ref(*tinsns.last().unwrap()), Insn::SideExit { .. })
+                                            && tinsns[..tinsns.len() - 1].iter().all(|&id| {
+                                                matches!(
+                                                    self.find_ref(id),
+                                                    Insn::Comment { .. } | Insn::Const { .. } | Insn::Snapshot { .. } | Insn::PatchPoint { .. } | Insn::RefineType { .. }
+                                                )
+                                            })
+                                    };
+                                    let pair = if is_side_exit_only(if_true.target) {
+                                        Some((if_true.target, if_false.target))
+                                    } else if is_side_exit_only(if_false.target) {
+                                        Some((if_false.target, if_true.target))
+                                    } else {
+                                        None
+                                    };
+                                    if let Some((cold_t, hot_t)) = pair {
+                                        let mut found_store: Option<(usize, i32, Option<usize>)> = None;
+                                        let mut store_cnt = 0;
+                                        for (rel_i, &iid) in insns[start_pos..insns.len() - 1].iter().enumerate() {
+                                            if let Insn::StoreField { offset, .. } = *self.find_ref(iid) {
+                                                store_cnt += 1;
+                                                let abs_i = start_pos + rel_i;
+                                                let wb_i = if abs_i + 1 < insns.len() - 1
+                                                    && matches!(self.find_ref(insns[abs_i + 1]), Insn::WriteBarrier { .. })
+                                                {
+                                                    Some(abs_i + 1)
+                                                } else {
+                                                    None
+                                                };
+                                                found_store = Some((abs_i, offset, wb_i));
+                                            }
+                                        }
+                                        if store_cnt == 1 {
+                                            if let Some((s_idx, store_off, wb_idx)) = found_store {
+                                                let after_s = wb_idx.map_or(s_idx + 1, |w| w + 1);
+                                                let indep = insns[after_s..insns.len() - 1].iter().all(|&iid| match self.find_ref(iid) {
+                                                    Insn::LoadField { offset, .. } => *offset != store_off,
+                                                    Insn::StoreField { .. } | Insn::ArrayPush { .. } | Insn::ArrayStore { .. } => false,
+                                                    _ => true,
+                                                });
+                                                if indep {
+                                                    sunk_store = Some((s_idx, wb_idx, cold_t, hot_t));
+                                                }
+                                            }
+                                        }
+                                    }
                                 }
                             }
-                            None => {
-                                // The matching push is in another block; leave it alone.
+                        }
+                    }
+
+                    for (rel_i, &iid) in insns[start_pos..].iter().enumerate() {
+                        let abs_i = start_pos + rel_i;
+                        if let Some((s_idx, wb_idx, _, _)) = sunk_store {
+                            if abs_i == s_idx || wb_idx == Some(abs_i) {
+                                continue;
+                            }
+                        }
+                        match self.find_ref(iid) {
+                            Insn::PopInlineFrame { .. } => {
+                                pops.push((b, iid));
+                                hit_pop_or_exit = true;
+                                break;
+                            }
+                            Insn::PushInlineFrame { .. } | Insn::Return { .. } | Insn::Throw { .. } => {
+                                eligible = false;
+                                break;
+                            }
+                            Insn::CheckInterrupts { .. } => {
+                                dead_insns.push((b, iid));
+                            }
+                            Insn::PatchPoint { invariant: Invariant::NoEPEscape(ep_iseq), .. } if *ep_iseq == callee_iseq => {
+                                dead_insns.push((b, iid));
+                            }
+                            Insn::PatchPoint { invariant: Invariant::NoTracePoint, .. } => {
+                                // Function entry already guards NoTracePoint globally; redundant inside acyclic inlined body.
+                                dead_insns.push((b, iid));
+                            }
+                            Insn::Comment { .. }
+                            | Insn::Const { .. }
+                            | Insn::Param
+                            | Insn::Snapshot { .. }
+                            | Insn::RefineType { .. }
+                            | Insn::LoadField { .. }
+                            | Insn::ArrayLength { .. }
+                            | Insn::ArrayPtr { .. }
+                            | Insn::AdjustBounds { .. }
+                            | Insn::ArrayAref { .. }
+                            | Insn::ArrayArefChecked { .. }
+                            | Insn::FixnumAnd { .. }
+                            | Insn::FixnumOr { .. }
+                            | Insn::FixnumXor { .. }
+                            | Insn::FixnumRShift { .. }
+                            | Insn::FixnumEq { .. }
+                            | Insn::FixnumLt { .. }
+                            | Insn::FixnumLe { .. }
+                            | Insn::FixnumGt { .. }
+                            | Insn::FixnumGe { .. }
+                            | Insn::UnboxFixnum { .. }
+                            | Insn::BoolNegate { .. }
+                            | Insn::IsBitEqual { .. }
+                            | Insn::IsBitNotEqual { .. }
+                            | Insn::BoxBool { .. }
+                            | Insn::Test { .. }
+                            | Insn::IntAnd { .. }
+                            | Insn::IsA { .. }
+                            | Insn::IncrCounter(_)
+                            | Insn::IncrCounterPtr { .. }
+                            | Insn::CondBranch { .. }
+                            | Insn::CondBranchHasType(_)
+                            | Insn::CondBranchTest { .. }
+                            | Insn::Jump(_) => {}
+                            Insn::GuardType { .. }
+                            | Insn::GuardBitEquals { .. }
+                            | Insn::GuardAnyBitSet { .. }
+                            | Insn::GuardNoBitsSet { .. }
+                            | Insn::GuardNotNull { .. }
+                            | Insn::GuardLess { .. }
+                            | Insn::GuardGreaterEq { .. }
+                            | Insn::PatchPoint { .. }
+                            | Insn::FixnumAdd { .. }
+                            | Insn::FixnumSub { .. }
+                            | Insn::FixnumMult { .. }
+                            | Insn::FixnumLShift { .. }
+                            | Insn::BoxFixnum { .. } => {
+                                if mutated {
+                                    eligible = false;
+                                    break;
+                                }
+                                retarget_states.push(iid);
+                            }
+                            Insn::SideExit { .. } => {
+                                if mutated {
+                                    eligible = false;
+                                    break;
+                                }
+                                retarget_states.push(iid);
+                                hit_pop_or_exit = true;
+                                break;
+                            }
+                            Insn::StoreField { .. } | Insn::WriteBarrier { .. } => {
+                                mutated = true;
+                            }
+                            Insn::ArrayPush { .. } => {
+                                if mutated {
+                                    eligible = false;
+                                    break;
+                                }
+                                retarget_states.push(iid);
+                                mutated = true;
+                            }
+                            _ => {
+                                eligible = false;
+                                break;
                             }
                         }
                     }
-                    insn => {
-                        if !pending_pushes.is_empty() && !self.can_elide_enclosing_frame(insn) {
-                            // The instruction may take a side exit or observe the frame,
-                            // so the innermost pending pair must be kept. Enclosing pairs
-                            // don't need to be marked here: a kept pair marks its
-                            // enclosing pair when its PopInlineFrame is reached, so the
-                            // flag propagates outward one pop at a time.
-                            pending_pushes.last_mut().unwrap().frame_observed = true;
+                    if !eligible {
+                        break;
+                    }
+                    if !hit_pop_or_exit {
+                        if let Some(&term_id) = insns.last() {
+                            let mut succs: Vec<BlockId> = Vec::new();
+                            match self.find_ref(term_id) {
+                                Insn::Jump(edge) => succs.push(edge.target),
+                                Insn::CondBranch { if_true, if_false, .. }
+                                | Insn::CondBranchTest { if_true, if_false, .. } => {
+                                    succs.push(if_true.target);
+                                    succs.push(if_false.target);
+                                }
+                                Insn::CondBranchHasType(data) => {
+                                    succs.push(data.if_true.target);
+                                    succs.push(data.if_false.target);
+                                }
+                                _ => {
+                                    eligible = false;
+                                    break;
+                                }
+                            }
+                            for succ in succs {
+                                let succ_mut = if let Some((s_idx, wb_idx, _cold_t, hot_t)) = sunk_store {
+                                    if succ == hot_t {
+                                        pending_sinks.push((b, s_idx, wb_idx, hot_t));
+                                        true
+                                    } else {
+                                        false
+                                    }
+                                } else {
+                                    mutated
+                                };
+                                // Conservatively reject any loop/backedge back to push_block or an already-visited region block
+                                // unless we are only upgrading mutated false->true on a DAG diamond.
+                                if succ == push_block {
+                                    eligible = false;
+                                    break;
+                                }
+                                if let Some(&prev_mut) = visited_state.get(&succ) {
+                                    if prev_mut == succ_mut || prev_mut {
+                                        let succ_rpo = rpo.iter().position(|&x| x == succ).unwrap_or(0);
+                                        let b_rpo = rpo.iter().position(|&x| x == b).unwrap_or(0);
+                                        if succ_rpo <= b_rpo {
+                                            eligible = false;
+                                            break;
+                                        }
+                                        continue;
+                                    }
+                                }
+                                let succ_rpo = rpo.iter().position(|&x| x == succ).unwrap_or(0);
+                                let b_rpo = rpo.iter().position(|&x| x == b).unwrap_or(0);
+                                if succ_rpo <= b_rpo {
+                                    eligible = false;
+                                    break;
+                                }
+                                worklist.push_back((succ, 0, succ_mut));
+                            }
+                            if !eligible {
+                                break;
+                            }
                         }
                     }
                 }
-            }
-            if elided_pairs.is_empty() {
-                continue;
+
+                if !eligible || pops.is_empty() {
+                    continue;
+                }
+
+                // Commit any coupled StoreField sinks into their hot target blocks (only after verifying full eligibility).
+                for (src_b, s_idx, wb_idx, hot_t) in pending_sinks {
+                    let wb_id = wb_idx.map(|w| self.blocks[src_b].insns.remove(w));
+                    let store_id = self.blocks[src_b].insns.remove(s_idx);
+                    if let Some(wb) = wb_id {
+                        self.blocks[hot_t].insns.insert(0, wb);
+                    }
+                    self.blocks[hot_t].insns.insert(0, store_id);
+                }
+
+                // Retarget all pure-prefix side-exit/guard/patchpoint snapshots to caller's exit_state.
+                for iid in retarget_states {
+                    let canon = self.union_find.borrow().find_const(iid);
+                    match &mut self.insns[canon] {
+                        Insn::GuardType { state, .. }
+                        | Insn::GuardBitEquals { state, .. }
+                        | Insn::GuardAnyBitSet { state, .. }
+                        | Insn::GuardNoBitsSet { state, .. }
+                        | Insn::GuardNotNull { state, .. }
+                        | Insn::GuardLess { state, .. }
+                        | Insn::GuardGreaterEq { state, .. }
+                        | Insn::PatchPoint { state, .. }
+                        | Insn::FixnumAdd { state, .. }
+                        | Insn::FixnumSub { state, .. }
+                        | Insn::FixnumMult { state, .. }
+                        | Insn::FixnumLShift { state, .. }
+                        | Insn::BoxFixnum { state, .. }
+                        | Insn::SideExit { state, .. }
+                        | Insn::ArrayPush { state, .. } => {
+                            *state = exit_state;
+                        }
+                        _ => {}
+                    }
+                }
+
+                // Remove push_id, all matching pop_ids, and dead CheckInterrupts/NoEPEscape.
+                let mut to_remove: HashMap<BlockId, HashSet<InsnId>> = HashMap::new();
+                to_remove.entry(push_block).or_default().insert(push_id);
+                for (b, pid) in pops {
+                    to_remove.entry(b).or_default().insert(pid);
+                }
+                for (b, did) in dead_insns {
+                    to_remove.entry(b).or_default().insert(did);
+                }
+                for (b, set) in to_remove {
+                    if get_option!(stats) && b == push_block {
+                        let ctr = self.new_insn(Insn::IncrCounter(Counter::empty_inline_frame_count));
+                        self.blocks[b].insns.retain_mut(|id| {
+                            if *id == push_id {
+                                *id = ctr;
+                                true
+                            } else {
+                                !set.contains(id)
+                            }
+                        });
+                    } else {
+                        self.blocks[b].insns.retain(|id| !set.contains(id));
+                    }
+                }
+                changed = true;
             }
 
-            // Elide each pair: drop the pop, and drop the push as well, except
-            // that with --zjit-stats it's replaced with a counter of how many
-            // times execution passes an elided pair at run-time.
-            let mut rewrites: HashMap<InsnId, Option<InsnId>> = HashMap::new();
-            for (push_id, pop_id) in elided_pairs {
-                let replacement = get_option!(stats)
-                    .then(|| self.new_insn(Insn::IncrCounter(Counter::empty_inline_frame_count)));
-                rewrites.insert(push_id, replacement);
-                rewrites.insert(pop_id, None);
+            if !changed {
+                break;
             }
-            self.blocks[block_id].insns.retain_mut(|insn_id| {
-                match rewrites.get(insn_id) {
-                    Some(Some(replacement)) => {
-                        *insn_id = *replacement;
-                        true
-                    }
-                    Some(None) => false,
-                    None => true,
-                }
-            });
         }
     }
 
@@ -8415,6 +8994,245 @@ impl Function {
     }
 
     /// Run all the optimization passes we have.
+    /// Specialize this function's positional arguments (idx 1..=const_args.len()) to compile-time
+    /// immediate constants, enabling downstream constant folding, send devirtualization, and inlining.
+    pub fn specialize_const_args(&mut self, const_args: &[VALUE]) {
+        if const_args.is_empty() {
+            return;
+        }
+        // In entry blocks (bb1 interpreter / bb2 JIT(0)), replace argument loads with Const values.
+        let rpo = self.reverse_post_order();
+        for &block in &rpo {
+            if !self.is_entry_block(block) {
+                continue;
+            }
+            let insns = self.blocks[block].insns.clone();
+            let mut interp_arg_idx = 0usize;
+            for insn_id in insns {
+                let canon = self.union_find.borrow().find_const(insn_id);
+                match self.insns[canon] {
+                    Insn::LoadArg { idx, .. } if idx >= 1 && (idx as usize - 1) < const_args.len() => {
+                        let val = const_args[idx as usize - 1];
+                        self.insns[canon] = Insn::Const { val: Const::Value(val) };
+                        self.insn_types[canon] = self.infer_type(canon);
+                    }
+                    Insn::LoadField { .. } if block == self.entry_block && interp_arg_idx < const_args.len() => {
+                        let val = const_args[interp_arg_idx];
+                        interp_arg_idx += 1;
+                        self.insns[canon] = Insn::Const { val: Const::Value(val) };
+                        self.insn_types[canon] = self.infer_type(canon);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        self.remove_trivial_block_params();
+        self.infer_types();
+    }
+
+    /// Sink a `StoreField` (and optional immediately-following `WriteBarrier`) across independent
+    /// pure/guard instructions into the hot arm of a `CondBranchTest` whose other arm is a pure
+    /// `SideExit` (e.g. `wait_one_clock` and `open_name`/`open_attr`/`open_pattern`).
+    /// This exposes a pure prefix before the `SideExit`, enabling `eliminate_empty_inline_frames`.
+    fn sink_store_fields_past_cold_exits(&mut self) {
+        let rpo = self.reverse_post_order();
+        let dominators = Dominators::new(self);
+        let cfi = &dominators.cfi;
+
+        for &block in &rpo {
+            let Some(&term_id) = self.blocks[block].insns.last() else { continue; };
+            let (if_true_target, if_false_target) = match self.find_ref(term_id) {
+                Insn::CondBranchTest { if_true, if_false, .. } if if_true.target != if_false.target => {
+                    (if_true.target, if_false.target)
+                }
+                _ => continue,
+            };
+
+            let is_side_exit_only = |target: BlockId| -> bool {
+                let insns = &self.blocks[target].insns;
+                if insns.is_empty() { return false; }
+                if !matches!(self.find_ref(*insns.last().unwrap()), Insn::SideExit { .. }) {
+                    return false;
+                }
+                insns[..insns.len() - 1].iter().all(|&id| {
+                    matches!(
+                        self.find_ref(id),
+                        Insn::Comment { .. } | Insn::Const { .. } | Insn::Snapshot { .. } | Insn::PatchPoint { .. } | Insn::RefineType { .. }
+                    )
+                })
+            };
+
+            let hot_target = if is_side_exit_only(if_true_target) && cfi.predecessors(if_false_target).len() == 1 {
+                if_false_target
+            } else if is_side_exit_only(if_false_target) && cfi.predecessors(if_true_target).len() == 1 {
+                if_true_target
+            } else {
+                continue;
+            };
+
+            // Find the last StoreField in `block` (with optional immediately following WriteBarrier).
+            let insns = &self.blocks[block].insns;
+            let mut store_idx: Option<(usize, i32, Option<usize>)> = None;
+            for (idx, &iid) in insns.iter().enumerate() {
+                if let Insn::StoreField { offset, .. } = *self.find_ref(iid) {
+                    let wb_idx = if idx + 1 < insns.len() && matches!(self.find_ref(insns[idx + 1]), Insn::WriteBarrier { .. }) {
+                        Some(idx + 1)
+                    } else {
+                        None
+                    };
+                    store_idx = Some((idx, offset, wb_idx));
+                }
+            }
+            let Some((s_idx, store_offset, wb_idx)) = store_idx else { continue; };
+            let after_store = wb_idx.map_or(s_idx + 1, |w| w + 1);
+            // Verify every instruction between after_store and the CondBranchTest neither reads nor writes store_offset
+            // and cannot observe the stored field before the branch.
+            let can_sink = insns[after_store..insns.len() - 1].iter().all(|&iid| match self.find_ref(iid) {
+                Insn::LoadField { offset, .. } => *offset != store_offset,
+                Insn::Comment { .. }
+                | Insn::Const { .. }
+                | Insn::Snapshot { .. }
+                | Insn::RefineType { .. }
+                | Insn::PatchPoint { .. }
+                | Insn::GuardType { .. }
+                | Insn::GuardBitEquals { .. }
+                | Insn::FixnumEq { .. }
+                | Insn::FixnumLt { .. }
+                | Insn::FixnumLe { .. }
+                | Insn::FixnumGt { .. }
+                | Insn::FixnumGe { .. }
+                | Insn::FixnumAnd { .. }
+                | Insn::FixnumOr { .. }
+                | Insn::BoolNegate { .. }
+                | Insn::IsBitEqual { .. }
+                | Insn::IsBitNotEqual { .. }
+                | Insn::Test { .. }
+                | Insn::BoxBool { .. } => true,
+                _ => false,
+            });
+            if !can_sink {
+                continue;
+            }
+            let wb_id = wb_idx.map(|w| self.blocks[block].insns.remove(w));
+            let store_id = self.blocks[block].insns.remove(s_idx);
+            if let Some(wb) = wb_id {
+                self.blocks[hot_target].insns.insert(0, wb);
+            }
+            self.blocks[hot_target].insns.insert(0, store_id);
+        }
+    }
+
+    /// Split an acyclic diamond whose condition `v` is tested repeatedly (4+ times) by
+    /// `CondBranchTest` down the CFG (e.g., `if @any_show` across an unrolled tile loop).
+    /// Cloning the post-join region for the `false` arm lets `canonicalize` fold every
+    /// dominated `CondBranchTest v` to a constant `Jump` in both arms.
+    fn split_repeated_cond_branch(&mut self) -> bool {
+        let rpo = self.reverse_post_order();
+        let mut cond_counts: HashMap<InsnId, usize> = HashMap::new();
+        for &b in &rpo {
+            if let Some(&tid) = self.blocks[b].insns.last() {
+                if let Insn::CondBranchTest { val, .. } = *self.find_ref(tid) {
+                    let v = self.chase_insn(val);
+                    *cond_counts.entry(v).or_insert(0) += 1;
+                }
+            }
+        }
+        let dominators = Dominators::new(self);
+        let cfi = &dominators.cfi;
+        let mut split_candidate: Option<(BlockId, BlockId, InsnId)> = None;
+        for &b in &rpo {
+            let Some(&tid) = self.blocks[b].insns.last() else { continue; };
+            if let Insn::CondBranchTest { val, ref if_true, ref if_false } = *self.find_ref(tid) {
+                if if_true.target == if_false.target { continue; }
+                let v = self.chase_insn(val);
+                if cond_counts.get(&v).copied().unwrap_or(0) < 4 { continue; }
+                if cfi.predecessors(if_false.target).len() >= 2 {
+                    split_candidate = Some((b, if_false.target, tid));
+                    break;
+                }
+            }
+        }
+        let Some((_branch_bb, join_bb, term_id)) = split_candidate else { return false; };
+
+        let mut reachable: Vec<BlockId> = Vec::new();
+        let mut reach_set: HashSet<BlockId> = HashSet::new();
+        let mut q: VecDeque<BlockId> = VecDeque::new();
+        reach_set.insert(join_bb);
+        q.push_back(join_bb);
+        while let Some(cur) = q.pop_front() {
+            reachable.push(cur);
+            if reachable.len() > 600 {
+                return false;
+            }
+            let cur_rpo = rpo.iter().position(|&x| x == cur).unwrap_or(0);
+            for &succ in cfi.successors(cur) {
+                let succ_rpo = rpo.iter().position(|&x| x == succ).unwrap_or(0);
+                if succ_rpo <= cur_rpo {
+                    return false;
+                }
+                if reach_set.insert(succ) {
+                    q.push_back(succ);
+                }
+            }
+        }
+
+        let reachable_rpo: Vec<BlockId> = rpo.iter().copied().filter(|b| reach_set.contains(b)).collect();
+        let mut block_map: HashMap<BlockId, BlockId> = HashMap::new();
+        let mut insn_map: HashMap<InsnId, InsnId> = HashMap::new();
+
+        for &orig_b in &reachable_rpo {
+            let new_b = self.new_block(self.blocks[orig_b].insn_idx);
+            block_map.insert(orig_b, new_b);
+            let orig_params = self.blocks[orig_b].params.clone();
+            for p in orig_params {
+                let p_canon = self.find_id(p);
+                let new_p = self.push_insn(new_b, Insn::Param);
+                self.insn_types[new_p] = self.insn_types[p_canon];
+                insn_map.insert(p_canon, new_p);
+            }
+        }
+
+        for &orig_b in &reachable_rpo {
+            let new_b = block_map[&orig_b];
+            let orig_insns = self.blocks[orig_b].insns.clone();
+            for iid in orig_insns {
+                let canon = self.find_id(iid);
+                let mut cloned = self.insns[canon].clone();
+                cloned.for_each_operand_mut(|op| {
+                    let op_c = self.find_id(*op);
+                    if let Some(&mapped) = insn_map.get(&op_c) {
+                        *op = mapped;
+                    }
+                });
+                match &mut cloned {
+                    Insn::Jump(edge) => {
+                        if let Some(&nb) = block_map.get(&edge.target) { edge.target = nb; }
+                    }
+                    Insn::CondBranch { if_true, if_false, .. }
+                    | Insn::CondBranchTest { if_true, if_false, .. } => {
+                        if let Some(&nb) = block_map.get(&if_true.target) { if_true.target = nb; }
+                        if let Some(&nb) = block_map.get(&if_false.target) { if_false.target = nb; }
+                    }
+                    Insn::CondBranchHasType(data) => {
+                        if let Some(&nb) = block_map.get(&data.if_true.target) { data.if_true.target = nb; }
+                        if let Some(&nb) = block_map.get(&data.if_false.target) { data.if_false.target = nb; }
+                    }
+                    _ => {}
+                }
+                let new_id = self.push_insn(new_b, cloned);
+                self.insn_types[new_id] = self.insn_types[canon];
+                insn_map.insert(canon, new_id);
+            }
+        }
+
+        let cloned_join = block_map[&join_bb];
+        let term_canon = self.find_id(term_id);
+        if let Insn::CondBranchTest { if_false, .. } = &mut self.insns[term_canon] {
+            if_false.target = cloned_join;
+        }
+        true
+    }
+
     pub fn optimize(&mut self) {
         let mut passes: Vec<Json> = Vec::new();
         let should_dump = get_option!(dump_hir_iongraph);
@@ -8484,6 +9302,13 @@ impl Function {
             run_pass!(canonicalize);
             run_pass!(fold_constants);
             run_pass!(clean_cfg);
+            if self.split_repeated_cond_branch() {
+                run_pass!(remove_trivial_block_params);
+                run_pass!(optimize_load_store);
+                run_pass!(canonicalize);
+                run_pass!(fold_constants);
+                run_pass!(clean_cfg);
+            }
             run_pass!(remove_redundant_patch_points);
             run_pass!(remove_duplicate_check_interrupts);
             if has_ever_inlined {
@@ -8822,12 +9647,17 @@ impl Function {
             | Insn::InvokeSuperForward { recv, ref args, .. }
             | Insn::InvokeBuiltin { recv, ref args, .. }
             | Insn::InvokeProc { recv, ref args, .. }
+            | Insn::DynamicSendSym { recv, ref args, .. }
             | Insn::ArrayInclude { target: recv, elements: ref args, .. } => {
                 self.assert_subtype(insn_id, recv, types::BasicObject)?;
                 for &arg in args {
                     self.assert_subtype(insn_id, arg, types::BasicObject)?;
                 }
                 Ok(())
+            }
+            Insn::DynamicSendSplat { recv, ary, .. } => {
+                self.assert_subtype(insn_id, recv, types::BasicObject)?;
+                self.assert_subtype(insn_id, ary, types::Array)
             }
             Insn::SendDirect(ref insn) => {
                 self.assert_subtype(insn_id, insn.recv, types::BasicObject)?;
@@ -8923,15 +9753,27 @@ impl Function {
                 self.assert_subtype(insn_id, array, types::Array)?;
                 self.assert_subtype(insn_id, index, types::CInt64)
             }
-            Insn::ArrayArefChecked { array, index, length } => {
+            Insn::ArrayArefChecked { array, ptr, index, length } => {
                 self.assert_subtype(insn_id, array, types::Array)?;
+                self.assert_subtype(insn_id, ptr, types::CPtr)?;
                 self.assert_subtype(insn_id, index, types::CInt64)?;
                 self.assert_subtype(insn_id, length, types::CInt64)
             }
+            Insn::ArrayPtr { array } => self.assert_subtype(insn_id, array, types::Array),
             Insn::ArrayStore { array, index, val, .. } => {
                 self.assert_subtype(insn_id, array, types::Array)?;
                 self.assert_subtype(insn_id, index, types::CInt64)?;
                 self.assert_subtype(insn_id, val, types::BasicObject)
+            }
+            Insn::ArrayRotateBang { array, cnt, .. } => {
+                self.assert_subtype(insn_id, array, types::Array)?;
+                self.assert_subtype(insn_id, cnt, types::Fixnum)
+            }
+            Insn::ArraySliceStore { array, start, len, rhs, .. } => {
+                self.assert_subtype(insn_id, array, types::Array)?;
+                self.assert_subtype(insn_id, start, types::Fixnum)?;
+                self.assert_subtype(insn_id, len, types::Fixnum)?;
+                self.assert_subtype(insn_id, rhs, types::Array)
             }
             Insn::AdjustBounds { index, length } => {
                 self.assert_subtype(insn_id, index, types::CInt64)?;
@@ -11820,9 +12662,10 @@ fn add_iseq_to_hir(
                             block = join_block;
                             state.stack_push(rest);
                         }
+                        let ptr = fun.push_insn(block, Insn::ArrayPtr { array });
                         for i in (0..num).rev() {
                             let index = fun.push_insn(block, Insn::Const { val: Const::CInt64(i.try_into().unwrap()) });
-                            let element = fun.push_insn(block, Insn::ArrayArefChecked { array, index, length });
+                            let element = fun.push_insn(block, Insn::ArrayArefChecked { array, ptr, index, length });
                             state.stack_push(element);
                         }
                     }
