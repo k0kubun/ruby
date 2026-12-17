@@ -27,6 +27,15 @@ unsafe extern "C" {
 pub struct Annotations {
     cfuncs: HashMap<*mut c_void, FnProperties>,
     builtin_funcs: HashMap<*mut c_void, FnProperties>,
+    freeze_cfuncs: FreezeCfuncs,
+}
+
+#[derive(Clone, Copy)]
+pub struct FreezeCfuncs {
+    pub kernel: *mut c_void,
+    pub string: *mut c_void,
+    pub array: *mut c_void,
+    pub hash: *mut c_void,
 }
 
 /// Runtime behaviors of C functions that implement a Ruby method
@@ -77,20 +86,25 @@ impl Annotations {
     pub fn get_builtin_return_type(&self, bf: *const rb_builtin_function) -> Type {
         self.get_builtin_properties(bf).map(|p| p.return_type).unwrap_or(types::BasicObject)
     }
+
+    pub fn freeze_cfuncs(&self) -> FreezeCfuncs {
+        self.freeze_cfuncs
+    }
+}
+
+fn lookup_cfunc_ptr(class: VALUE, method_name: &'static str) -> *mut c_void {
+    unsafe {
+        let method_id = rb_intern2(method_name.as_ptr().cast(), method_name.len() as _);
+        let method = rb_method_entry_at(class, method_id);
+        assert!(!method.is_null());
+        debug_assert_eq!(VM_METHOD_TYPE_CFUNC, get_cme_def_type(method.cast()));
+        get_mct_func(get_cme_def_body_cfunc(method.cast()))
+    }
 }
 
 fn annotate_c_method(props_map: &mut HashMap<*mut c_void, FnProperties>, class: VALUE, method_name: &'static str, props: FnProperties) {
     // Lookup function pointer of the C method
-    let fn_ptr = unsafe {
-        // TODO(alan): (side quest) make rust methods and clean up glue code for rb_method_cfunc_t and
-        // rb_method_definition_t.
-        let method_id = rb_intern2(method_name.as_ptr().cast(), method_name.len() as _);
-        let method = rb_method_entry_at(class, method_id);
-        assert!(!method.is_null());
-        // ME-to-CME cast is fine due to identical layout
-        debug_assert_eq!(VM_METHOD_TYPE_CFUNC, get_cme_def_type(method.cast()));
-        get_mct_func(get_cme_def_body_cfunc(method.cast()))
-    };
+    let fn_ptr = lookup_cfunc_ptr(class, method_name);
 
     props_map.insert(fn_ptr, props);
 }
@@ -338,9 +352,19 @@ pub fn init() -> Annotations {
     annotate_builtin!(rb_builtin_ary_first, inline_ary_first);
     annotate_builtin!(rb_builtin_ary_last, inline_ary_last);
 
+    let freeze_cfuncs = unsafe {
+        FreezeCfuncs {
+            kernel: lookup_cfunc_ptr(rb_mKernel, "freeze"),
+            string: lookup_cfunc_ptr(rb_cString, "freeze"),
+            array: lookup_cfunc_ptr(rb_cArray, "freeze"),
+            hash: lookup_cfunc_ptr(rb_cHash, "freeze"),
+        }
+    };
+
     Annotations {
         cfuncs: std::mem::take(cfuncs),
         builtin_funcs: std::mem::take(builtin_funcs),
+        freeze_cfuncs,
     }
 }
 

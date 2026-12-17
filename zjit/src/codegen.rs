@@ -754,6 +754,7 @@ fn gen_insn(cb: &mut CodeBlock, jit: &mut JITState, asm: &mut Assembler, functio
         Insn::LoadArg { .. } => return Ok(()), // compiled in the LoadArg pre-pass above
         Insn::Snapshot { .. } => return Ok(()), // we don't need to do anything for this instruction at the moment
         &Insn::Send { cd, block: None, state, reason, .. } => gen_send_without_block(jit, asm, function, cd, &function.frame_state(state), reason),
+        &Insn::FreezeFast { recv, cd, state } => gen_freeze_fast(jit, asm, function, opnd!(recv), cd, &function.frame_state(state)),
         &Insn::Send { cd, block: Some(BlockHandler::BlockIseq(blockiseq)), state, reason, .. } => gen_send(jit, asm, function, cd, blockiseq, &function.frame_state(state), reason),
         &Insn::Send { cd, block: Some(BlockHandler::BlockArg), state, reason, .. } => gen_send(jit, asm, function, cd, std::ptr::null(), &function.frame_state(state), reason),
         &Insn::Send { block: Some(BlockHandler::BlockArgProc(_)), .. } => unreachable!("BlockArgProc only appears in SendDirect"),
@@ -1782,6 +1783,70 @@ fn gen_send_without_block(
         rb_vm_opt_send_without_block,
         EC, CFP, Opnd::const_ptr(cd)
     )
+}
+
+/// Fast path for megamorphic/polymorphic `recv.freeze`: immediates and already-frozen
+/// exact String/Array/Hash return `recv` inline without dynamic dispatch.
+fn gen_freeze_fast(
+    jit: &mut JITState,
+    asm: &mut Assembler,
+    function: &Function,
+    recv: Opnd,
+    cd: *const rb_call_data,
+    state: &FrameState,
+) -> lir::Opnd {
+    let hir_block_id = asm.current_block().hir_block_id;
+    let rpo_idx = asm.current_block().rpo_index;
+    let slow_block = asm.new_block(hir_block_id, false, rpo_idx);
+    let done_block = asm.new_block(hir_block_id, false, rpo_idx);
+
+    let done_edge = |v| Target::Block(Box::new(lir::BranchEdge {
+        target: done_block,
+        args: vec![v],
+    }));
+    let slow_edge = || Target::Block(Box::new(lir::BranchEdge {
+        target: slow_block,
+        args: vec![],
+    }));
+
+    let val = asm.load_mem(recv);
+
+    // Immediates (Fixnum, Flonum, StaticSymbol, nil, true, false) are always frozen.
+    asm.test(val, Opnd::UImm(RUBY_IMMEDIATE_MASK as u64));
+    asm.jnz(jit, done_edge(val));
+    asm.cmp(val, Qfalse.into());
+    asm.je(jit, done_edge(val));
+
+    // Already-frozen exact String/Array/Hash return recv immediately.
+    let flags = asm.load(Opnd::mem(VALUE_BITS, val, RUBY_OFFSET_RBASIC_FLAGS));
+    asm.test(flags, Opnd::UImm(RUBY_FL_FREEZE as u64));
+    asm.jz(jit, slow_edge());
+
+    let klass = asm.load(Opnd::mem(VALUE_BITS, val, RUBY_OFFSET_RBASIC_KLASS));
+    let str_c = asm.load(Opnd::Value(unsafe { rb_cString }));
+    asm.cmp(klass, str_c);
+    asm.je(jit, done_edge(val));
+    let ary_c = asm.load(Opnd::Value(unsafe { rb_cArray }));
+    asm.cmp(klass, ary_c);
+    asm.je(jit, done_edge(val));
+    let hash_c = asm.load(Opnd::Value(unsafe { rb_cHash }));
+    asm.cmp(klass, hash_c);
+    asm.je(jit, done_edge(val));
+    asm.jmp(slow_edge());
+
+    // Slow path: fall back to normal dynamic dispatch.
+    asm.set_current_block(slow_block);
+    let slow_label = jit.get_label(asm, slow_block, hir_block_id);
+    asm.write_label(slow_label);
+    let slow_res = gen_send_without_block(jit, asm, function, cd, state, SendFallbackReason::SendMegamorphic);
+    asm.jmp(done_edge(slow_res));
+
+    asm.set_current_block(done_block);
+    let done_label = jit.get_label(asm, done_block, hir_block_id);
+    asm.write_label(done_label);
+    let result = asm.new_block_param(VALUE_BITS);
+    asm.current_block().add_parameter(result);
+    result
 }
 
 /// Push an interpreter frame for an inlined callee. This is the same as the frame push

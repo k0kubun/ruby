@@ -1350,6 +1350,14 @@ pub enum Insn {
         state: InsnId,
     },
 
+    /// Fast-path megamorphic `#freeze`: returns immediates and already-frozen
+    /// exact String/Array/Hash receivers inline, falling back to dynamic dispatch.
+    FreezeFast {
+        recv: InsnId,
+        cd: *const rb_call_data,
+        state: InsnId,
+    },
+
     /// Optimized ISEQ call
     SendDirect(Box<SendDirectData>),
 
@@ -1771,6 +1779,10 @@ macro_rules! for_each_operand_impl {
                 $visit_many!(insn.args);
                 $visit_one!(insn.state);
             }
+            Insn::FreezeFast { recv, state, .. } => {
+                $visit_one!(*recv);
+                $visit_one!(*state);
+            }
             Insn::InvokeBlock { args, state, .. } => {
                 $visit_many!(args);
                 $visit_one!(*state);
@@ -2046,6 +2058,7 @@ impl Insn {
             },
             Insn::CCallVariadic(_) => effects::Any,
             Insn::Send { .. } => effects::Any,
+            Insn::FreezeFast { .. } => effects::Any,
             Insn::SendForward { .. } => effects::Any,
             Insn::InvokeSuper { .. } => effects::Any,
             Insn::InvokeSuperForward { .. } => effects::Any,
@@ -2479,6 +2492,7 @@ impl<'a> std::fmt::Display for InsnPrinter<'a> {
                 write!(f, " # SendFallbackReason: {reason}")?;
                 Ok(())
             }
+            Insn::FreezeFast { recv, .. } => write!(f, "FreezeFast {recv}"),
             Insn::InvokeBlock { args, reason, .. } => {
                 write!(f, "InvokeBlock")?;
                 write_separated!(f, " ", ", ", args);
@@ -4071,6 +4085,7 @@ impl Function {
             Insn::PutSpecialObject { .. } => types::BasicObject,
             Insn::SendDirect(_) => types::BasicObject,
             Insn::Send { .. } => types::BasicObject,
+            Insn::FreezeFast { .. } => types::BasicObject,
             Insn::SendForward { .. } => types::BasicObject,
             Insn::InvokeSuper { .. } => types::BasicObject,
             Insn::InvokeSuperForward { .. } => types::BasicObject,
@@ -5222,6 +5237,78 @@ impl Function {
         }
     }
 
+    /// Specialize a megamorphic/polymorphic `recv.freeze` (0 args, no block) into `FreezeFast`
+    /// when immediates and exact String/Array/Hash still dispatch to their builtin C freeze methods.
+    fn try_specialize_megamorphic_freeze(
+        &mut self,
+        block: BlockId,
+        recv: InsnId,
+        cd: *const rb_call_data,
+        state: InsnId,
+    ) -> Option<InsnId> {
+        let ci = unsafe { (*cd).ci };
+        let flags = unsafe { rb_vm_ci_flag(ci) };
+        if unspecializable_call_type(flags) {
+            return None;
+        }
+        let mid = unsafe { vm_ci_mid(ci) };
+        if mid != ID!(freeze) {
+            return None;
+        }
+        let fc = ZJITState::get_method_annotations().freeze_cfuncs();
+        let lookup = |klass: VALUE, expected_fn: *mut c_void| -> Option<*const rb_callable_method_entry_t> {
+            let mut cme = unsafe { rb_callable_method_entry(klass, mid) };
+            if cme.is_null() {
+                return None;
+            }
+            cme = unsafe { rb_check_overloaded_cme(cme, ci) };
+            if unsafe { METHOD_ENTRY_VISI(cme) } != METHOD_VISI_PUBLIC {
+                return None;
+            }
+            let lookup_cme = cme;
+            while unsafe { get_cme_def_type(cme) } == VM_METHOD_TYPE_ALIAS {
+                cme = unsafe { rb_aliased_callable_method_entry(cme) };
+            }
+            if !unsafe { rb_zjit_cme_is_cfunc(cme, expected_fn) } {
+                return None;
+            }
+            Some(lookup_cme)
+        };
+        let imm_classes = unsafe {
+            [rb_cInteger, rb_cFloat, rb_cSymbol, rb_cNilClass, rb_cTrueClass, rb_cFalseClass]
+        };
+        let mut imm_cmes = [std::ptr::null(); 6];
+        for (i, &klass) in imm_classes.iter().enumerate() {
+            imm_cmes[i] = lookup(klass, fc.kernel)?;
+        }
+        let builtin_classes = unsafe {
+            [(rb_cString, fc.string), (rb_cArray, fc.array), (rb_cHash, fc.hash)]
+        };
+        let mut builtin_cmes = [std::ptr::null(); 3];
+        for (i, &(klass, expected_fn)) in builtin_classes.iter().enumerate() {
+            builtin_cmes[i] = lookup(klass, expected_fn)?;
+        }
+        // Only emit patch points after all lookups succeed.
+        for &(klass, _) in &builtin_classes {
+            if !self.assume_no_singleton_classes(block, klass, state) {
+                return None;
+            }
+        }
+        for (&klass, &cme) in imm_classes.iter().zip(imm_cmes.iter()) {
+            self.push_insn(block, Insn::PatchPoint {
+                invariant: Invariant::MethodRedefined { klass, method: mid, cme },
+                state,
+            });
+        }
+        for (&(klass, _), &cme) in builtin_classes.iter().zip(builtin_cmes.iter()) {
+            self.push_insn(block, Insn::PatchPoint {
+                invariant: Invariant::MethodRedefined { klass, method: mid, cme },
+                state,
+            });
+        }
+        Some(self.push_insn(block, Insn::FreezeFast { recv, cd, state }))
+    }
+
     /// Rewrite eligible Send opcodes into SendDirect
     /// opcodes if we know the target ISEQ statically. This removes run-time method lookups and
     /// opens the door for inlining.
@@ -5260,11 +5347,35 @@ impl Function {
                             | ReceiverTypeResolution::SkewedPolymorphic { profiled_type } => (profiled_type.class(), Some(profiled_type)),
                             ReceiverTypeResolution::SkewedMegamorphic { .. }
                             | ReceiverTypeResolution::Megamorphic => {
+                                if send_block.is_none() {
+                                    let is_zero_arg = match resolved.insn(self) {
+                                        Insn::Send { args, .. } => args.is_empty(),
+                                        _ => false,
+                                    };
+                                    if is_zero_arg {
+                                        if let Some(fast) = self.try_specialize_megamorphic_freeze(block, recv, cd, state) {
+                                            self.make_equal_to(insn_id, fast);
+                                            continue;
+                                        }
+                                    }
+                                }
                                 self.set_dynamic_send_reason(insn_id, SendMegamorphic);
                                 self.push_insn_id(block, insn_id);
                                 continue;
                             }
                             ReceiverTypeResolution::Polymorphic => {
+                                if send_block.is_none() {
+                                    let is_zero_arg = match resolved.insn(self) {
+                                        Insn::Send { args, .. } => args.is_empty(),
+                                        _ => false,
+                                    };
+                                    if is_zero_arg {
+                                        if let Some(fast) = self.try_specialize_megamorphic_freeze(block, recv, cd, state) {
+                                            self.make_equal_to(insn_id, fast);
+                                            continue;
+                                        }
+                                    }
+                                }
                                 self.set_dynamic_send_reason(insn_id, SendPolymorphic);
                                 self.push_insn_id(block, insn_id);
                                 continue;
@@ -8828,6 +8939,9 @@ impl Function {
                     self.assert_subtype(insn_id, arg, types::BasicObject)?;
                 }
                 Ok(())
+            }
+            Insn::FreezeFast { recv, .. } => {
+                self.assert_subtype(insn_id, recv, types::BasicObject)
             }
             Insn::SendDirect(ref insn) => {
                 self.assert_subtype(insn_id, insn.recv, types::BasicObject)?;

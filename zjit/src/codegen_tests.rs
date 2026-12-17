@@ -12548,3 +12548,49 @@ fn test_is_a_struct_and_class_hierarchy() {
         samples.map { |s| classify(s) }
     "#), @"[[true, false, false, false, false, false, false], [false, true, false, false, false, false, false], [false, false, true, false, false, false, false], [false, false, true, true, false, false, false], [false, false, true, true, true, false, false], [false, false, true, true, false, false, false], [false, false, false, false, false, false, false], [false, false, false, false, false, true, false], [false, false, false, false, false, false, true], [false, false, false, false, false, false, true], [false, false, false, false, false, false, false], [false, false, false, false, false, false, false], [false, false, false, false, false, false, false], [false, false, false, false, false, false, false]]");
 }
+
+#[test]
+fn test_megamorphic_freeze_fastpath() {
+    assert_snapshot!(inspect(r#"
+        class CustomFreeze
+          def freeze
+            :custom_frozen
+          end
+        end
+        class Plain; end
+        def do_freeze(x)
+          x.freeze
+        end
+        s_frozen = +"abc"
+        s_frozen.freeze
+        s_mut = +"def"
+        a_frozen = [1].freeze
+        a_mut = [2]
+        h_frozen = { a: 1 }.freeze
+        h_mut = { b: 2 }
+        objs = [1, 1.5, :sym, true, false, nil, s_frozen, a_frozen, h_frozen, Plain.new, CustomFreeze.new]
+        objs.each { |o| do_freeze(o) }
+        res = [
+          do_freeze(42),
+          do_freeze(:ok),
+          do_freeze(false),
+          do_freeze(s_frozen).frozen?,
+          do_freeze(s_mut).frozen?,
+          do_freeze(a_frozen).frozen?,
+          do_freeze(a_mut).frozen?,
+          do_freeze(h_frozen).frozen?,
+          do_freeze(h_mut).frozen?,
+          do_freeze(CustomFreeze.new),
+        ]
+        # Verify PatchPoint invalidation when String#freeze is redefined.
+        class String
+          alias orig_freeze freeze
+          def freeze = :redefined_string_freeze
+        end
+        redefined = do_freeze(s_frozen)
+        class String
+          alias freeze orig_freeze
+        end
+        [res, redefined]
+    "#), @"[[42, :ok, false, true, true, true, true, true, true, :custom_frozen], :redefined_string_freeze]");
+}
