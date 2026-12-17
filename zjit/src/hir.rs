@@ -239,6 +239,11 @@ pub enum Invariant {
     NoSingletonClass {
         klass: VALUE,
     },
+    /// No subclass of `ancestor` overrides `method`.
+    SubclassMethodRedefined {
+        ancestor: VALUE,
+        method: ID,
+    },
     /// Only the root box is active, so we can safely read from the prime classext.
     /// Invalidated if a non-root box duplicates any classext.
     RootBoxOnly,
@@ -379,6 +384,15 @@ impl<'a> std::fmt::Display for InvariantPrinter<'a> {
                 write!(f, "NoSingletonClass({}@{:p})",
                     class_name,
                     self.ptr_map.map_ptr(klass.as_ptr::<VALUE>()))
+            }
+            Invariant::SubclassMethodRedefined { ancestor, method } => {
+                let class_name = get_class_name(ancestor);
+                let method_name = method.contents_lossy();
+                write!(f, "SubclassMethodRedefined({}@{:p}, {}@{:p})",
+                    class_name,
+                    self.ptr_map.map_ptr(ancestor.as_ptr::<VALUE>()),
+                    method_name,
+                    self.ptr_map.map_ptr(method.0 as *const VALUE))
             }
             Invariant::RootBoxOnly => write!(f, "RootBoxOnly"),
         }
@@ -775,6 +789,13 @@ pub enum ReceiverTypeResolution {
     SkewedMegamorphic { profiled_type: ProfiledType },
     /// The receiver's class is statically known at JIT compile-time (no guard needed)
     StaticallyKnown { class: VALUE },
+}
+
+#[derive(Clone, Copy)]
+enum RecvGuard {
+    None,
+    ExactType(Type),
+    Subclass { ancestor: VALUE, depth: u16, is_singleton: bool },
 }
 
 /// Reason why a send-ish instruction cannot be optimized from a fallback instruction
@@ -1435,6 +1456,7 @@ pub enum Insn {
 
     /// Side-exit if val doesn't have the expected type.
     GuardType { val: InsnId, guard_type: Type, state: InsnId, recompile: Option<Recompile> },
+    GuardSubclass { val: InsnId, ancestor: VALUE, depth: u16, is_singleton: bool, state: InsnId, recompile: Option<Recompile> },
     /// Side-exit if val is not the expected Const.
     GuardBitEquals { val: InsnId, expected: Const, reason: Box<SideExitReason>, state: InsnId, recompile: Option<Recompile> },
     /// Side-exit if (val & mask) == 0
@@ -1602,6 +1624,7 @@ macro_rules! for_each_operand_impl {
             | Insn::StringCopy { val, state, .. }
             | Insn::ObjectAlloc { val, state }
             | Insn::GuardType { val, state, .. }
+            | Insn::GuardSubclass { val, state, .. }
             | Insn::GuardBitEquals { val, state, .. }
             | Insn::GuardAnyBitSet { val, state, .. }
             | Insn::GuardNoBitsSet { val, state, .. }
@@ -2110,6 +2133,7 @@ impl Insn {
                     if guard_type.is_subtype(types::Immediate) { abstract_heaps::Empty } else { abstract_heaps::Memory },
                     abstract_heaps::Control
                 ),
+            Insn::GuardSubclass { .. } => Effect::read_write(abstract_heaps::Memory, abstract_heaps::Control),
             Insn::GuardBitEquals { .. } => Effect::read_write(abstract_heaps::Empty, abstract_heaps::Control),
             Insn::GuardAnyBitSet { .. } => Effect::read_write(abstract_heaps::Empty, abstract_heaps::Control),
             Insn::GuardNoBitsSet { .. } => Effect::read_write(abstract_heaps::Empty, abstract_heaps::Control),
@@ -2538,6 +2562,14 @@ impl<'a> std::fmt::Display for InsnPrinter<'a> {
             Insn::FixnumRShift { left, right, .. } => { write!(f, "FixnumRShift {left}, {right}") },
             Insn::GuardType { val, guard_type, recompile, .. } => {
                 write!(f, "GuardType {val}, {}", guard_type.print(self.ptr_map))?;
+                if recompile.is_some() {
+                    write!(f, " recompile")?;
+                }
+                return Ok(())
+            },
+            Insn::GuardSubclass { val, ancestor, depth, recompile, .. } => {
+                let class_name = get_class_name(*ancestor);
+                write!(f, "GuardSubclass {val}, {}@{:p} (depth={depth})", class_name, self.ptr_map.map_ptr(ancestor.as_ptr::<VALUE>()))?;
                 if recompile.is_some() {
                     write!(f, " recompile")?;
                 }
@@ -4024,6 +4056,7 @@ impl Function {
             Insn::CCallVariadic(insn) => insn.return_type,
             Insn::CheckMatch { .. } => types::BasicObject,
             Insn::GuardType { val, guard_type, .. } => self.type_of(*val).intersection(*guard_type),
+            Insn::GuardSubclass { val, .. } => self.type_of(*val).intersection(types::HeapBasicObject),
             Insn::RefineType { val, new_type, .. } => self.type_of(*val).intersection(*new_type),
             Insn::GuardBitEquals { val, expected, .. } => self.type_of(*val).intersection(Type::from_const(*expected)),
             Insn::GuardAnyBitSet { val, .. } => self.type_of(*val),
@@ -4339,6 +4372,7 @@ impl Function {
         let id = self.union_find.borrow().find_const(insn);
         match self.insns[id] {
             Insn::GuardType { val, .. }
+            | Insn::GuardSubclass { val, .. }
             | Insn::GuardBitEquals { val, .. }
             | Insn::GuardAnyBitSet { val, .. }
             | Insn::GuardNoBitsSet { val, .. }
@@ -4357,6 +4391,92 @@ impl Function {
             | ReceiverTypeResolution::SkewedPolymorphic { profiled_type } => Some(profiled_type),
             _ => None,
         }
+    }
+
+    fn profile_summary_at(&self, insn: InsnId, state: InsnId) -> Option<&TypeDistributionSummary> {
+        let entries = self.profiles.as_ref()?.get(state)?;
+        let insn = self.chase_insn(insn);
+        entries.iter().find(|(entry_insn, _)| self.chase_insn(*entry_insn) == insn).map(|(_, summary)| summary)
+    }
+
+    fn single_class_from_summary(summary: &TypeDistributionSummary) -> Option<ProfiledType> {
+        if !summary.is_polymorphic() && !summary.is_skewed_polymorphic() {
+            return None;
+        }
+        let mut types = summary.buckets().iter().filter(|pt| !pt.is_empty());
+        let first = *types.next()?;
+        types.all(|other| other.class() == first.class() && other.flags().is_immediate() == first.flags().is_immediate())
+            .then_some(first)
+    }
+
+    fn single_shape_from_summary(summary: &TypeDistributionSummary) -> Option<ProfiledType> {
+        let mut types = summary.buckets().iter().filter(|pt| !pt.is_empty());
+        let first = *types.next()?;
+        if first.flags().is_immediate() || !first.flags().is_t_object() {
+            return None;
+        }
+        types.all(|other| other.shape() == first.shape() && other.flags() == first.flags())
+            .then_some(first)
+    }
+
+    fn common_superclass_for_summary(&self, summary: &TypeDistributionSummary, mid: ID, flags: u32) -> Option<(VALUE, u16, bool)> {
+        if invariants::non_root_box_created() {
+            return None;
+        }
+        let mut classes = Vec::with_capacity(summary.buckets().len());
+        for &pt in summary.buckets() {
+            if pt.is_empty() {
+                break;
+            }
+            if pt.flags().is_immediate() {
+                return None;
+            }
+            let klass = pt.class();
+            if !classes.contains(&klass) {
+                classes.push(klass);
+            }
+        }
+        if classes.len() < 2 {
+            return None;
+        }
+        let ancestor = unsafe { rb_zjit_common_superclass(classes.as_ptr(), classes.len()) };
+        if ancestor == Qfalse {
+            return None;
+        }
+        let cme = unsafe { rb_callable_method_entry(ancestor, mid) };
+        if cme.is_null() {
+            return None;
+        }
+        let visi = unsafe { METHOD_ENTRY_VISI(cme) };
+        let allowed = match (visi, flags & VM_CALL_FCALL != 0) {
+            (METHOD_VISI_PUBLIC, _) => true,
+            (METHOD_VISI_PRIVATE | METHOD_VISI_PROTECTED, true) => true,
+            _ => false,
+        };
+        if !allowed {
+            return None;
+        }
+        let mut resolved_cme = cme;
+        let mut def_type = unsafe { get_cme_def_type(resolved_cme) };
+        while def_type == VM_METHOD_TYPE_ALIAS {
+            resolved_cme = unsafe { rb_aliased_callable_method_entry(resolved_cme) };
+            def_type = unsafe { get_cme_def_type(resolved_cme) };
+        }
+        if !matches!(
+            def_type,
+            VM_METHOD_TYPE_ISEQ
+                | VM_METHOD_TYPE_BMETHOD
+                | VM_METHOD_TYPE_IVAR
+                | VM_METHOD_TYPE_ATTRSET
+                | VM_METHOD_TYPE_CFUNC
+        ) {
+            return None;
+        }
+        if unsafe { rb_zjit_class_has_method_override_p(ancestor, mid) } {
+            return None;
+        }
+        let depth = unsafe { rb_zjit_class_superclass_depth(ancestor) };
+        Some((ancestor, depth, ancestor.is_singleton_class()))
     }
 
     /// Validate and normalize SendDirect arguments without emitting HIR.
@@ -5222,6 +5342,31 @@ impl Function {
         }
     }
 
+    fn assume_recv_class_invariants(&mut self, block: BlockId, klass: VALUE, mid: ID, recv_guard: RecvGuard, state: InsnId) -> bool {
+        match recv_guard {
+            RecvGuard::Subclass { ancestor, .. } => {
+                if !self.assume_root_box(block, state) {
+                    return false;
+                }
+                self.push_insn(block, Insn::PatchPoint { invariant: Invariant::SubclassMethodRedefined { ancestor, method: mid }, state });
+                true
+            }
+            RecvGuard::None | RecvGuard::ExactType(_) => self.assume_no_singleton_classes(block, klass, state),
+        }
+    }
+
+    fn emit_recv_guard(&mut self, block: BlockId, recv: InsnId, recv_guard: RecvGuard, state: InsnId) -> InsnId {
+        match recv_guard {
+            RecvGuard::None => recv,
+            RecvGuard::ExactType(ty) => self.guard_type_recompile(block, recv, ty, state, Recompile),
+            RecvGuard::Subclass { ancestor, depth, is_singleton } => {
+                let guarded = self.push_insn(block, Insn::GuardSubclass { val: recv, ancestor, depth, is_singleton, state, recompile: Some(Recompile) });
+                self.insn_types[guarded] = self.infer_type(guarded);
+                guarded
+            }
+        }
+    }
+
     /// Rewrite eligible Send opcodes into SendDirect
     /// opcodes if we know the target ISEQ statically. This removes run-time method lookups and
     /// opens the door for inlining.
@@ -5254,20 +5399,59 @@ impl Function {
                 match resolved.insn(self) {
                     &Insn::Send { mut recv, cd, state, block: send_block, caller_splat_length, .. } => {
                         let mut has_block = send_block.is_some();
-                        let (klass, profiled_type) = match self.resolve_receiver_type(recv, self.type_of(recv), state) {
-                            ReceiverTypeResolution::StaticallyKnown { class } => (class, None),
-                            ReceiverTypeResolution::Monomorphic { profiled_type }
-                            | ReceiverTypeResolution::SkewedPolymorphic { profiled_type } => (profiled_type.class(), Some(profiled_type)),
+                        let ci = unsafe { (*cd).ci }; // info about the call site
+                        let flags = unsafe { rb_vm_ci_flag(ci) };
+                        let mid = unsafe { vm_ci_mid(ci) };
+                        let (klass, profiled_type, recv_guard) = match self.resolve_receiver_type(recv, self.type_of(recv), state) {
+                            ReceiverTypeResolution::StaticallyKnown { class } => (class, None, RecvGuard::None),
+                            ReceiverTypeResolution::Monomorphic { profiled_type } => {
+                                (profiled_type.class(), Some(profiled_type), RecvGuard::ExactType(Type::from_profiled_type(profiled_type)))
+                            }
+                            ReceiverTypeResolution::SkewedPolymorphic { profiled_type } => {
+                                if let Some(summary) = self.profile_summary_at(recv, state) {
+                                    if let Some(first) = Self::single_class_from_summary(summary) {
+                                        (first.class(), None, RecvGuard::ExactType(Type::from_profiled_type(first)))
+                                    } else if let Some((ancestor, depth, is_singleton)) = self.common_superclass_for_summary(summary, mid, flags) {
+                                        (ancestor, Self::single_shape_from_summary(summary), RecvGuard::Subclass { ancestor, depth, is_singleton })
+                                    } else {
+                                        (profiled_type.class(), Some(profiled_type), RecvGuard::ExactType(Type::from_profiled_type(profiled_type)))
+                                    }
+                                } else {
+                                    (profiled_type.class(), Some(profiled_type), RecvGuard::ExactType(Type::from_profiled_type(profiled_type)))
+                                }
+                            }
                             ReceiverTypeResolution::SkewedMegamorphic { .. }
                             | ReceiverTypeResolution::Megamorphic => {
-                                self.set_dynamic_send_reason(insn_id, SendMegamorphic);
-                                self.push_insn_id(block, insn_id);
-                                continue;
+                                if let Some(summary) = self.profile_summary_at(recv, state) {
+                                    if let Some((ancestor, depth, is_singleton)) = self.common_superclass_for_summary(summary, mid, flags) {
+                                        (ancestor, Self::single_shape_from_summary(summary), RecvGuard::Subclass { ancestor, depth, is_singleton })
+                                    } else {
+                                        self.set_dynamic_send_reason(insn_id, SendMegamorphic);
+                                        self.push_insn_id(block, insn_id);
+                                        continue;
+                                    }
+                                } else {
+                                    self.set_dynamic_send_reason(insn_id, SendMegamorphic);
+                                    self.push_insn_id(block, insn_id);
+                                    continue;
+                                }
                             }
                             ReceiverTypeResolution::Polymorphic => {
-                                self.set_dynamic_send_reason(insn_id, SendPolymorphic);
-                                self.push_insn_id(block, insn_id);
-                                continue;
+                                if let Some(summary) = self.profile_summary_at(recv, state) {
+                                    if let Some(first) = Self::single_class_from_summary(summary) {
+                                        (first.class(), None, RecvGuard::ExactType(Type::from_profiled_type(first)))
+                                    } else if let Some((ancestor, depth, is_singleton)) = self.common_superclass_for_summary(summary, mid, flags) {
+                                        (ancestor, Self::single_shape_from_summary(summary), RecvGuard::Subclass { ancestor, depth, is_singleton })
+                                    } else {
+                                        self.set_dynamic_send_reason(insn_id, SendPolymorphic);
+                                        self.push_insn_id(block, insn_id);
+                                        continue;
+                                    }
+                                } else {
+                                    self.set_dynamic_send_reason(insn_id, SendPolymorphic);
+                                    self.push_insn_id(block, insn_id);
+                                    continue;
+                                }
                             }
                             ReceiverTypeResolution::NoProfile => {
                                 self.set_dynamic_send_reason(insn_id, SendNoProfiles);
@@ -5275,11 +5459,6 @@ impl Function {
                                 continue;
                             }
                         };
-                        let ci = unsafe { (*cd).ci }; // info about the call site
-
-                        let flags = unsafe { rb_vm_ci_flag(ci) };
-
-                        let mid = unsafe { vm_ci_mid(ci) };
                         // Do method lookup
                         let mut cme = unsafe { rb_callable_method_entry(klass, mid) };
                         if cme.is_null() {
@@ -5431,7 +5610,7 @@ impl Function {
                             };
 
                             // Check singleton class assumption first, before emitting other patchpoints
-                            if !self.assume_no_singleton_classes(block, klass, state) {
+                            if !self.assume_recv_class_invariants(block, klass, mid, recv_guard, state) {
                                 self.set_dynamic_send_reason(insn_id, SingletonClassSeen);
                                 self.push_insn_id(block, insn_id); continue;
                             }
@@ -5446,11 +5625,8 @@ impl Function {
                             // Add PatchPoint for method redefinition
                             self.push_insn(block, Insn::PatchPoint { invariant: Invariant::MethodRedefined { klass, method: mid, cme: lookup_cme }, state });
 
-                            // Add GuardType for profiled receiver
-                            if let Some(profiled_type) = profiled_type {
-                                recv = self.push_insn(block, Insn::GuardType { val: recv, guard_type: Type::from_profiled_type(profiled_type), state, recompile: Some(Recompile) });
-                                self.insn_types[recv] = self.infer_type(recv);
-                            }
+                            // Guard receiver class or superclass
+                            recv = self.emit_recv_guard(block, recv, recv_guard, state);
 
                             let SendDirectArgs { state: send_state, args: send_args, jit_entry_idx } =
                                 self.emit_send_direct_args(block, call, &args, send_frame_state, state);
@@ -5483,15 +5659,13 @@ impl Function {
                                 self.push_insn_id(block, insn_id); continue;
                             }
                             // Check singleton class assumption first, before emitting other patchpoints
-                            if !self.assume_no_singleton_classes(block, klass, state) {
+                            if !self.assume_recv_class_invariants(block, klass, mid, recv_guard, state) {
                                 self.set_dynamic_send_reason(insn_id, SingletonClassSeen);
                                 self.push_insn_id(block, insn_id); continue;
                             }
                             self.push_insn(block, Insn::PatchPoint { invariant: Invariant::MethodRedefined { klass, method: mid, cme: lookup_cme }, state });
 
-                            if let Some(profiled_type) = profiled_type {
-                                recv = self.guard_type_recompile(block, recv, Type::from_profiled_type(profiled_type), state, Recompile);
-                            }
+                            recv = self.emit_recv_guard(block, recv, recv_guard, state);
 
                             let SendDirectArgs { state: send_state, args: send_args, jit_entry_idx } =
                                 self.emit_send_direct_args(block, call, &args, send_frame_state, state);
@@ -5499,7 +5673,7 @@ impl Function {
                             self.make_equal_to(insn_id, replacement);
                         } else if !has_block && def_type == VM_METHOD_TYPE_IVAR && args.is_empty() {
                             // Check singleton class assumption first, before emitting other patchpoints
-                            if !self.assume_no_singleton_classes(block, klass, state) {
+                            if !self.assume_recv_class_invariants(block, klass, mid, recv_guard, state) {
                                 self.set_dynamic_send_reason(insn_id, SingletonClassSeen);
                                 self.push_insn_id(block, insn_id); continue;
                             }
@@ -5507,9 +5681,8 @@ impl Function {
                             self.push_insn(block, Insn::PatchPoint { invariant: Invariant::MethodRedefined { klass, method: mid, cme: lookup_cme }, state });
 
                             let id = unsafe { get_cme_def_body_attr_id(cme) };
+                            recv = self.emit_recv_guard(block, recv, recv_guard, state);
                             if let Some(profiled_type) = profiled_type {
-                                recv = self.guard_type_recompile(block, recv, Type::from_profiled_type(profiled_type), state, Recompile);
-
                                 let replacement = self.try_emit_optimized_getivar(block, recv, id, profiled_type, state).unwrap_or_else(|counter| {
                                     self.count(block, counter);
                                     self.push_insn(block, Insn::GetIvar { self_val: recv, id, ic: std::ptr::null(), state })
@@ -5531,10 +5704,14 @@ impl Function {
                                 self.set_dynamic_send_reason(insn_id, ComplexArgPass);
                                 self.push_insn_id(block, insn_id); continue;
                             }
+                            if matches!(recv_guard, RecvGuard::Subclass { .. }) && !self.assume_recv_class_invariants(block, klass, mid, recv_guard, state) {
+                                self.set_dynamic_send_reason(insn_id, SingletonClassSeen);
+                                self.push_insn_id(block, insn_id); continue;
+                            }
                             self.push_insn(block, Insn::PatchPoint { invariant: Invariant::MethodRedefined { klass, method: mid, cme: lookup_cme }, state });
                             let id = unsafe { get_cme_def_body_attr_id(cme) };
+                            recv = self.emit_recv_guard(block, recv, recv_guard, state);
                             if let Some(profiled_type) = profiled_type {
-                                recv = self.guard_type_recompile(block, recv, Type::from_profiled_type(profiled_type), state, Recompile);
                                 self.try_emit_optimized_setivar(block, recv, id, val, profiled_type, state, Some(Recompile)).unwrap_or_else(|counter| {
                                     self.count(block, counter);
                                     self.push_insn(block, Insn::SetIvar { self_val: recv, id, ic: std::ptr::null(), val, state });
@@ -5544,7 +5721,7 @@ impl Function {
                                 self.push_insn(block, Insn::SetIvar { self_val: recv, id, ic: std::ptr::null(), val, state });
                             }
                             self.make_equal_to(insn_id, val);
-                        } else if !has_block && def_type == VM_METHOD_TYPE_OPTIMIZED {
+                        } else if !has_block && def_type == VM_METHOD_TYPE_OPTIMIZED && !matches!(recv_guard, RecvGuard::Subclass { .. }) {
                             let opt_type: OptimizedMethodType = unsafe { get_cme_def_body_optimized_type(cme) }.into();
                             match (opt_type, args.as_slice()) {
                                 (OptimizedMethodType::Call, _) => {
@@ -5561,9 +5738,7 @@ impl Function {
                                         self.push_insn_id(block, insn_id); continue;
                                     }
                                     self.push_insn(block, Insn::PatchPoint { invariant: Invariant::MethodRedefined { klass, method: mid, cme: lookup_cme }, state });
-                                    if let Some(profiled_type) = profiled_type {
-                                        recv = self.guard_type_recompile(block, recv, Type::from_profiled_type(profiled_type), state, Recompile);
-                                    }
+                                    recv = self.emit_recv_guard(block, recv, recv_guard, state);
                                     let invoke_proc = self.push_insn(block, Insn::InvokeProc { recv, args: args.clone(), state });
                                     self.make_equal_to(insn_id, invoke_proc);
                                 }
@@ -5598,9 +5773,7 @@ impl Function {
                                         self.push_insn_id(block, insn_id); continue;
                                     }
                                     self.push_insn(block, Insn::PatchPoint { invariant: Invariant::MethodRedefined { klass, method: mid, cme: lookup_cme }, state });
-                                    if let Some(profiled_type) = profiled_type {
-                                        recv = self.guard_type_recompile(block, recv, Type::from_profiled_type(profiled_type), state, Recompile);
-                                    }
+                                    recv = self.emit_recv_guard(block, recv, recv_guard, state);
                                     // All structs from the same Struct class should have the same
                                     // length. So if our recv is embedded all runtime
                                     // structs of the same class should be as well, and the same is
@@ -5646,7 +5819,7 @@ impl Function {
                                 args: Vec<InsnId>,
                                 state: InsnId,
                                 recv_class: VALUE,
-                                profiled_type: Option<ProfiledType>,
+                                recv_guard: RecvGuard,
                                 cme: *const rb_callable_method_entry_struct,
                                 lookup_cme: *const rb_callable_method_entry_struct,
                             ) -> Result<(), ()> {
@@ -5702,7 +5875,7 @@ impl Function {
                                         }
 
                                         // Check singleton class assumption first, before emitting other patchpoints
-                                        if !fun.assume_no_singleton_classes(block, recv_class, state) {
+                                        if !fun.assume_recv_class_invariants(block, recv_class, method_id, recv_guard, state) {
                                             fun.set_dynamic_send_reason(send_insn_id, SingletonClassSeen);
                                             return Err(());
                                         }
@@ -5710,13 +5883,10 @@ impl Function {
                                         // Commit to the replacement. Put PatchPoint.
                                         fun.gen_patch_points_for_optimized_ccall(block, recv_class, method_id, lookup_cme, state);
 
-                                        if let Some(profiled_type) = profiled_type {
-                                            // Guard receiver class
-                                            recv = fun.guard_type_recompile(block, recv, Type::from_profiled_type(profiled_type), state, Recompile);
-                                        }
+                                        recv = fun.emit_recv_guard(block, recv, recv_guard, state);
 
                                         // Try inlining the cfunc into HIR. Only inline if we don't have a block argument
-                                        if blockiseq.is_none() {
+                                        if blockiseq.is_none() && !matches!(recv_guard, RecvGuard::Subclass { .. }) {
                                             let tmp_block = fun.new_block(u32::MAX);
                                             if let Some(replacement) = (props.inline)(fun, tmp_block, recv, &args, state) {
                                                 // Copy contents of tmp_block to block
@@ -5770,20 +5940,17 @@ impl Function {
                                         // func(int argc, VALUE *argv, VALUE recv)
 
                                         // Check singleton class assumption first, before emitting other patchpoints
-                                        if !fun.assume_no_singleton_classes(block, recv_class, state) {
+                                        if !fun.assume_recv_class_invariants(block, recv_class, method_id, recv_guard, state) {
                                             fun.set_dynamic_send_reason(send_insn_id, SingletonClassSeen);
                                             return Err(());
                                         }
 
                                         fun.gen_patch_points_for_optimized_ccall(block, recv_class, method_id, lookup_cme, state);
 
-                                        if let Some(profiled_type) = profiled_type {
-                                            // Guard receiver class
-                                            recv = fun.guard_type_recompile(block, recv, Type::from_profiled_type(profiled_type), state, Recompile);
-                                        }
+                                        recv = fun.emit_recv_guard(block, recv, recv_guard, state);
 
                                         // Try inlining the cfunc into HIR. Only inline if we don't have a block argument
-                                        if blockiseq.is_none() {
+                                        if blockiseq.is_none() && !matches!(recv_guard, RecvGuard::Subclass { .. }) {
                                             let tmp_block = fun.new_block(u32::MAX);
                                             if let Some(replacement) = (props.inline)(fun, tmp_block, recv, &args, state) {
                                                 // Copy contents of tmp_block to block
@@ -5840,7 +6007,7 @@ impl Function {
                                 }
                             }
 
-                            if reduce_send_to_ccall(self, block, insn_id, recv, cd, send_block, args, state, klass, profiled_type, cme, lookup_cme).is_ok() {
+                            if reduce_send_to_ccall(self, block, insn_id, recv, cd, send_block, args, state, klass, recv_guard, cme, lookup_cme).is_ok() {
                                 continue;
                             }
 
@@ -7432,6 +7599,7 @@ impl Function {
                 // type_of(left).
                 match &self.insns[canonical_id] {
                     Insn::GuardType      { val:  src, .. }
+                    | Insn::GuardSubclass  { val:  src, .. }
                     | Insn::GuardBitEquals { val:  src, .. }
                     | Insn::GuardAnyBitSet { val:  src, .. }
                     | Insn::GuardNoBitsSet { val:  src, .. }
@@ -8779,6 +8947,7 @@ impl Function {
             | Insn::Return { val }
             | Insn::Throw { val, .. }
             | Insn::GuardType { val, .. }
+            | Insn::GuardSubclass { val, .. }
             | Insn::ToArray { val, .. }
             | Insn::ToNewArray { val, .. }
             | Insn::Defined { v: val, .. }
@@ -11129,7 +11298,8 @@ fn add_iseq_to_hir(
                     let lengths = fun.caller_splat_lengths(call_info, recv, exit_id, &profiles);
                     let caller_splat_length = if lengths.len() == 1 { Some(lengths[0]) } else { None };
 
-                    if let Some(summary) = fun.polymorphic_summary(&profiles, recv, exit_id) {
+                    if let Some(summary) = fun.polymorphic_summary(&profiles, recv, exit_id)
+                        .filter(|s| Function::single_class_from_summary(s).is_none() && fun.common_superclass_for_summary(s, mid, flags).is_none()) {
                         let join_block = fun.new_block(insn_idx);
                         let join_param = fun.push_insn(join_block, Insn::Param);
                         let fallback_block = fun.new_block(insn_idx);
@@ -11230,7 +11400,9 @@ fn add_iseq_to_hir(
                     let caller_splat_length = if lengths.len() == 1 { Some(lengths[0]) } else { None };
                     // Spill once for all arms in the polymorphic dispatch tree
                     let send_state = spill_locals_for_block(fun, &mut profiles, block, blockiseq, &exit_state, exit_id, ep_escaped);
-                    if let Some(summary) = fun.polymorphic_summary(&profiles, recv, exit_id) {
+                    let send_mid = unsafe { rb_vm_ci_mid(call_info) };
+                    if let Some(summary) = fun.polymorphic_summary(&profiles, recv, exit_id)
+                        .filter(|s| Function::single_class_from_summary(s).is_none() && fun.common_superclass_for_summary(s, send_mid, flags).is_none()) {
                         let join_block = fun.new_block(insn_idx);
                         let join_param = fun.push_insn(join_block, Insn::Param);
                         for (expected, buckets) in polymorphic_arms(&summary) {

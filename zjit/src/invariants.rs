@@ -10,7 +10,7 @@ use crate::cruby::{rb_const_path_t, const_path_ids, const_path_absolute_p};
 use crate::stats::{Counter, incr_counter, incr_counter_by, with_time_stat};
 use crate::stats::Counter::invalidation_time_ns;
 use crate::cast::IntoU64;
-use crate::cruby::{Qfalse, rb_cref_t, rb_gc_handle_weak_references_alive_p, rb_get_iseq_body_local_iseq, rb_zjit_cref_may_search_class_p};
+use crate::cruby::{Qfalse, rb_cref_t, rb_gc_handle_weak_references_alive_p, rb_get_iseq_body_local_iseq, rb_zjit_cref_may_search_class_p, rb_zjit_is_subclass_or_same_p};
 use crate::gc::remove_gc_offsets;
 
 /// Write a jump to the side exit at each patch point taken by the caller
@@ -144,6 +144,9 @@ pub struct Invariants {
     /// will have no singleton class.
     no_singleton_class_patch_points: HashMap<VALUE, HashSet<PatchPoint>>,
 
+    /// Map from method ID -> ancestor class -> patch points assuming no subclass overrides the method.
+    subclass_method_patch_points: HashMap<ID, HashMap<VALUE, HashSet<PatchPoint>>>,
+
     /// Set of patch points that assume only the root box is active
     root_box_patch_points: HashSet<PatchPoint>,
 
@@ -157,6 +160,7 @@ impl Invariants {
         self.update_no_ep_escape_iseq_patch_points();
         self.update_cme_patch_points();
         self.update_no_singleton_class_patch_points();
+        self.update_subclass_method_patch_points();
         self.update_constant_state_patch_points();
         self.update_iseq_crefs();
     }
@@ -194,6 +198,9 @@ impl Invariants {
     /// Forget a class when freeing it. See [Self::forget_iseq] for reasoning.
     pub fn forget_klass(&mut self, klass: VALUE) {
         self.no_singleton_class_patch_points.remove(&klass);
+        for ancestors in self.subclass_method_patch_points.values_mut() {
+            ancestors.remove(&klass);
+        }
     }
 
     /// Update ISEQ references in Invariants::no_ep_escape_iseq_patch_points
@@ -228,6 +235,15 @@ impl Invariants {
             })
             .collect();
         self.no_singleton_class_patch_points = updated_no_singleton_class_patch_points;
+    }
+
+    fn update_subclass_method_patch_points(&mut self) {
+        for ancestors in self.subclass_method_patch_points.values_mut() {
+            *ancestors = mem::take(ancestors)
+                .into_iter()
+                .map(|(ancestor, patch_points)| (unsafe { rb_gc_location(ancestor) }, patch_points))
+                .collect();
+        }
     }
 
     /// Update crefs in Invariants::constant_state_patch_points. They are all alive since
@@ -477,6 +493,58 @@ pub extern "C" fn rb_zjit_cme_invalidate(cme: *const rb_callable_method_entry_t)
             // Invalidate all patch points for this CME
             compile_patch_points!(cb, patch_points, CME, "CME is invalidated: {:?}", cme);
 
+            cb.mark_all_executable();
+        }
+    });
+}
+
+/// Track a patch point assuming no subclass of `ancestor` overrides `method`.
+pub fn track_subclass_method_assumption(
+    ancestor: VALUE,
+    method: ID,
+    patch_point_ptr: CodePtr,
+    side_exit_ptr: CodePtr,
+    version: IseqVersionRef,
+) {
+    let invariants = ZJITState::get_invariants();
+    let patch_point = PatchPoint::new(patch_point_ptr, side_exit_ptr, version);
+    invariants.subclass_method_patch_points.entry(method).or_default().entry(ancestor).or_default().insert(patch_point);
+}
+
+/// Called from clear_method_cache_by_id_in_class() whenever a method changes on a class or iclass.
+#[unsafe(no_mangle)]
+pub extern "C" fn rb_zjit_method_cache_clear(klass: VALUE, mid: ID) {
+    if !zjit_enabled_p() {
+        return;
+    }
+
+    with_vm_lock_lazy_barrier(src_loc!(), |lock| {
+        if !ZJITState::get_invariants().subclass_method_patch_points.contains_key(&mid) {
+            return;
+        }
+        lock.barrier_and_disable_gc();
+        let invariants = ZJITState::get_invariants();
+        let mut to_invalidate = Vec::new();
+        let mut empty_mid = false;
+        if let Some(ancestors) = invariants.subclass_method_patch_points.get_mut(&mid) {
+            let matched: Vec<VALUE> = ancestors
+                .keys()
+                .copied()
+                .filter(|&ancestor| unsafe { rb_zjit_is_subclass_or_same_p(klass, ancestor) })
+                .collect();
+            for ancestor in matched {
+                if let Some(patch_points) = ancestors.remove(&ancestor) {
+                    to_invalidate.extend(patch_points);
+                }
+            }
+            empty_mid = ancestors.is_empty();
+        }
+        if empty_mid {
+            invariants.subclass_method_patch_points.remove(&mid);
+        }
+        if !to_invalidate.is_empty() {
+            let cb = ZJITState::get_code_block();
+            compile_patch_points!(cb, to_invalidate, CME, "Subclass method overridden: {:?}", mid);
             cb.mark_all_executable();
         }
     });

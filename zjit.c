@@ -585,6 +585,169 @@ rb_zjit_weak_references_new(void)
     return obj;
 }
 
+// Return the lowest common T_CLASS superclass of classes[0..len], or Qfalse if
+// none exists above BasicObject or singleton and non-singleton classes are mixed.
+VALUE
+rb_zjit_common_superclass(const VALUE *classes, size_t len)
+{
+    if (len == 0) return Qfalse;
+
+    VALUE first = classes[0];
+    if (!RB_TYPE_P(first, T_CLASS)) return Qfalse;
+    bool is_singleton = RCLASS_SINGLETON_P(first);
+    size_t common_depth = RCLASS_SUPERCLASS_DEPTH(first);
+    VALUE common = first;
+
+    for (size_t i = 1; i < len; i++) {
+        VALUE klass = classes[i];
+        if (!RB_TYPE_P(klass, T_CLASS) || RCLASS_SINGLETON_P(klass) != is_singleton) {
+            return Qfalse;
+        }
+        if (klass == common) continue;
+
+        size_t depth = RCLASS_SUPERCLASS_DEPTH(klass);
+        if (depth == 0 || common_depth == 0) return Qfalse;
+
+        VALUE *a_supers = RCLASS_SUPERCLASSES(common);
+        VALUE *b_supers = RCLASS_SUPERCLASSES(klass);
+        if (!a_supers || !b_supers) return Qfalse;
+
+        if (depth > common_depth && b_supers[common_depth] == common) {
+            continue;
+        }
+        if (common_depth > depth && a_supers[depth] == klass) {
+            common = klass;
+            common_depth = depth;
+            continue;
+        }
+
+        size_t limit = common_depth < depth ? common_depth : depth;
+        bool found = false;
+        for (size_t d = limit; d > 0; d--) {
+            if (a_supers[d - 1] == b_supers[d - 1]) {
+                common = a_supers[d - 1];
+                common_depth = d - 1;
+                found = true;
+                break;
+            }
+        }
+        if (!found) return Qfalse;
+    }
+
+    if (common == rb_cBasicObject || common_depth == 0 || common_depth >= RCLASS_MAX_SUPERCLASS_DEPTH) {
+        return Qfalse;
+    }
+    if (is_singleton) {
+        VALUE attached = RCLASS_ATTACHED_OBJECT(common);
+        if (!RB_TYPE_P(attached, T_CLASS) || RCLASS_SINGLETON_P(attached)) {
+            return Qfalse;
+        }
+    }
+    return common;
+}
+
+struct zjit_override_check {
+    ID mid;
+    bool singleton_mode;
+    bool found_override;
+    size_t remaining;
+};
+
+static bool
+zjit_class_chain_defines_mid_p(VALUE klass, ID mid)
+{
+    for (VALUE p = klass; p && (p == klass || !RB_TYPE_P(p, T_CLASS)); p = RCLASS_SUPER(p)) {
+        struct rb_id_table *tbl = RCLASS_M_TBL(p);
+        VALUE dummy;
+        if (tbl && rb_id_table_lookup(tbl, mid, &dummy)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static void
+zjit_check_subclass_override_i(VALUE sub, VALUE data_v)
+{
+    struct zjit_override_check *data = (struct zjit_override_check *)data_v;
+    if (data->found_override) return;
+    if (rb_objspace_garbage_object_p(sub)) return;
+    if (data->remaining == 0) {
+        data->found_override = true;
+        return;
+    }
+    data->remaining--;
+
+    if (RB_TYPE_P(sub, T_ICLASS)) {
+        struct rb_id_table *tbl = RCLASS_M_TBL(sub);
+        VALUE dummy;
+        if (tbl && rb_id_table_lookup(tbl, data->mid, &dummy)) {
+            data->found_override = true;
+        }
+        return;
+    }
+    if (!RB_TYPE_P(sub, T_CLASS) || RCLASS_SINGLETON_P(sub)) return;
+
+    if (data->singleton_mode) {
+        VALUE meta = RBASIC_CLASS(sub);
+        if (RB_TYPE_P(meta, T_CLASS) && RCLASS_SINGLETON_P(meta) && zjit_class_chain_defines_mid_p(meta, data->mid)) {
+            data->found_override = true;
+            return;
+        }
+    }
+    else {
+        if (zjit_class_chain_defines_mid_p(sub, data->mid)) {
+            data->found_override = true;
+            return;
+        }
+    }
+
+    rb_class_foreach_subclass(sub, zjit_check_subclass_override_i, data_v);
+}
+
+// Return true if any subclass of ancestor overrides mid (or the walk budget is exceeded).
+bool
+rb_zjit_class_has_method_override_p(VALUE ancestor, ID mid)
+{
+    if (!RB_TYPE_P(ancestor, T_CLASS)) return true;
+    struct zjit_override_check data = {
+        .mid = mid,
+        .singleton_mode = RCLASS_SINGLETON_P(ancestor),
+        .found_override = false,
+        .remaining = 512,
+    };
+    VALUE root = ancestor;
+    if (data.singleton_mode) {
+        root = RCLASS_ATTACHED_OBJECT(ancestor);
+        if (!RB_TYPE_P(root, T_CLASS) || RCLASS_SINGLETON_P(root)) return true;
+    }
+    rb_class_foreach_subclass(root, zjit_check_subclass_override_i, (VALUE)&data);
+    return data.found_override;
+}
+
+bool
+rb_zjit_is_subclass_or_same_p(VALUE klass, VALUE ancestor)
+{
+    while (klass && RB_TYPE_P(klass, T_ICLASS)) {
+        klass = RCLASS_INCLUDER(klass);
+    }
+    if (!klass || UNDEF_P(klass) || !RB_TYPE_P(klass, T_CLASS)) {
+        return true;
+    }
+    if (klass == ancestor) return true;
+    size_t anc_depth = RCLASS_SUPERCLASS_DEPTH(ancestor);
+    size_t cls_depth = RCLASS_SUPERCLASS_DEPTH(klass);
+    if (cls_depth <= anc_depth) return false;
+    VALUE *supers = RCLASS_SUPERCLASSES(klass);
+    return supers && supers[anc_depth] == ancestor;
+}
+
+uint16_t
+rb_zjit_class_superclass_depth(VALUE klass)
+{
+    return RCLASS_SUPERCLASS_DEPTH(klass);
+}
+
 VALUE rb_nil_to_s(VALUE obj);
 VALUE rb_true_to_s(VALUE obj);
 VALUE rb_false_to_s(VALUE obj);

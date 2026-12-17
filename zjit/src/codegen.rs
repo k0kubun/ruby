@@ -13,6 +13,7 @@ use crate::asm::LabelName;
 use crate::backend::current::ALLOC_REGS;
 use crate::invariants::{
     track_bop_assumption, track_cme_assumption, track_no_ep_escape_assumption, track_no_trace_point_assumption,
+    track_subclass_method_assumption,
     track_single_ractor_assumption, track_stable_constant_names_assumption, track_no_singleton_class_assumption,
     track_root_box_assumption, track_no_newobj_hook_assumption
 };
@@ -832,6 +833,10 @@ fn gen_insn(cb: &mut CodeBlock, jit: &mut JITState, asm: &mut Assembler, functio
             let val_type = function.type_of(val);
             gen_guard_type(jit, asm, function, opnd!(val), val_type, guard_type, recompile, &function.frame_state(state))
         }
+        &Insn::GuardSubclass { val, ancestor, depth, is_singleton, state, recompile } => {
+            let val_type = function.type_of(val);
+            gen_guard_subclass(jit, asm, function, opnd!(val), val_type, ancestor, depth, is_singleton, recompile, &function.frame_state(state))
+        }
         &Insn::GuardBitEquals { val, expected, ref reason, state, recompile } => gen_guard_bit_equals(jit, asm, function, opnd!(val), expected, **reason, recompile, &function.frame_state(state)),
         &Insn::GuardAnyBitSet { val, mask, ref reason, state, recompile, .. } => gen_guard_any_bit_set(jit, asm, function, opnd!(val), mask, **reason, recompile, &function.frame_state(state)),
         &Insn::GuardNoBitsSet { val, mask, ref reason, state, .. } => gen_guard_no_bits_set(jit, asm, function, opnd!(val), mask, **reason, &function.frame_state(state)),
@@ -1116,6 +1121,9 @@ pub fn split_patch_point(asm: &mut Assembler, target: &Target, invariant: Invari
             }
             Invariant::MethodRedefined { klass: _, method: _, cme } => {
                 track_cme_assumption(cme, code_ptr, side_exit_ptr, version);
+            }
+            Invariant::SubclassMethodRedefined { ancestor, method } => {
+                track_subclass_method_assumption(ancestor, method, code_ptr, side_exit_ptr, version);
             }
             Invariant::StableConstantNames { const_path, cref } => {
                 track_stable_constant_names_assumption(const_path, cref, code_ptr, side_exit_ptr, version);
@@ -3466,6 +3474,65 @@ fn gen_guard_type(jit: &mut JITState, asm: &mut Assembler, function: &Function, 
 }
 
 /// Compile an identity check with a side exit
+fn gen_guard_subclass(
+    jit: &mut JITState,
+    asm: &mut Assembler,
+    function: &Function,
+    val: lir::Opnd,
+    val_type: Type,
+    ancestor: VALUE,
+    depth: u16,
+    is_singleton: bool,
+    recompile: Option<Recompile>,
+    state: &FrameState,
+) -> lir::Opnd {
+    gen_incr_counter(asm, Counter::guard_type_count);
+    let val = asm.load_mem(val);
+    let exit = side_exit_with_recompile(jit, function, state, GuardType(types::HeapBasicObject), recompile);
+
+    if !val_type.is_subtype(types::HeapBasicObject) {
+        asm.test(val, Opnd::UImm(RUBY_IMMEDIATE_MASK.into()));
+        asm.jnz(jit, exit.clone());
+        asm.cmp(val, Qfalse.into());
+        asm.je(jit, exit.clone());
+    }
+
+    let hir_block_id = asm.current_block().hir_block_id;
+    let rpo_idx = asm.current_block().rpo_index;
+    let ok_block = asm.new_block(hir_block_id, false, rpo_idx);
+    let ok_edge = || Target::Block(Box::new(lir::BranchEdge { target: ok_block, args: vec![] }));
+
+    let klass = asm.load(Opnd::mem(VALUE_BITS, val, RUBY_OFFSET_RBASIC_KLASS));
+    asm.cmp(klass, Opnd::Value(ancestor));
+    asm.je(jit, ok_edge());
+
+    if is_singleton {
+        let val_flags = asm.load(Opnd::mem(VALUE_BITS, val, RUBY_OFFSET_RBASIC_FLAGS));
+        asm.test(val_flags, Opnd::UImm(u64::try_from(RUBY_FL_SINGLETON).unwrap()));
+        asm.jnz(jit, exit.clone());
+    } else {
+        let klass_flags = asm.load(Opnd::mem(VALUE_BITS, klass, RUBY_OFFSET_RBASIC_FLAGS));
+        asm.test(klass_flags, Opnd::UImm(u64::try_from(RUBY_FL_SINGLETON).unwrap()));
+        asm.jnz(jit, exit.clone());
+    }
+
+    let klass_depth = asm.load(Opnd::mem(16, klass, RCLASS_OFFSET_SUPERCLASS_DEPTH));
+    let klass_depth = asm.and(klass_depth.with_num_bits(64), Opnd::UImm(0xFFFF));
+    asm.cmp(klass_depth, Opnd::UImm(u64::from(depth)));
+    asm.jbe(jit, exit.clone());
+
+    let superclasses = asm.load(Opnd::mem(VALUE_BITS, klass, RCLASS_OFFSET_SUPERCLASSES));
+    let entry = asm.load(Opnd::mem(VALUE_BITS, superclasses, i32::from(depth) * SIZEOF_VALUE_I32));
+    asm.cmp(entry, Opnd::Value(ancestor));
+    asm.jne(jit, exit);
+    asm.jmp(ok_edge());
+
+    asm.set_current_block(ok_block);
+    let label = jit.get_label(asm, ok_block, hir_block_id);
+    asm.write_label(label);
+    val
+}
+
 fn gen_guard_bit_equals(jit: &mut JITState, asm: &mut Assembler, function: &Function, val: lir::Opnd, expected: hir::Const, reason: SideExitReason, recompile: Option<Recompile>, state: &FrameState) -> lir::Opnd {
     if matches!(reason, SideExitReason::GuardShape(_) ) {
         gen_incr_counter(asm, Counter::guard_shape_count);

@@ -36,6 +36,8 @@ enum jit_bindgen_constants {
 
     // Field offset for prime classext's fields_obj from a class pointer
     RCLASS_OFFSET_PRIME_FIELDS_OBJ = offsetof(struct RClass_and_rb_classext_t, classext.fields_obj),
+    RCLASS_OFFSET_SUPERCLASSES = offsetof(struct RClass_and_rb_classext_t, classext.superclasses),
+    RCLASS_OFFSET_SUPERCLASS_DEPTH = offsetof(struct RClass_and_rb_classext_t, classext.superclass_depth),
 
     // Field offset for fields_obj in T_DATA
     TDATA_OFFSET_FIELDS_OBJ = offsetof(struct RTypedData, fields_obj),

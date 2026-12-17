@@ -9498,6 +9498,75 @@ fn test_profiled_singleton_class_does_not_retain_young_object() {
 }
 
 #[test]
+fn test_common_superclass_dispatch_and_invalidation() {
+    assert_snapshot!(inspect("
+        module M1; end
+        module M2
+          def foo = :from_m2
+        end
+        class Base
+          def foo = :base
+          def self.bar = :class_base
+        end
+        class Sub1 < Base; end
+        class Sub2 < Base
+          include M1
+        end
+        class Sub3 < Sub1; end
+        class Unrelated
+          def foo = :unrelated
+          def self.bar = :class_unrelated
+        end
+
+        def call_foo(x) = x.foo
+        def call_bar(c) = c.bar
+
+        a, b, c = Sub1.new, Sub2.new, Sub3.new
+        3.times { call_foo(a); call_foo(b) }
+        3.times { call_bar(Sub1); call_bar(Sub2) }
+
+        r1 = [call_foo(a), call_foo(b), call_foo(c), call_foo(Base.new), call_foo(Unrelated.new)]
+        r2 = [call_bar(Sub1), call_bar(Sub2), call_bar(Sub3), call_bar(Base), call_bar(Unrelated)]
+
+        obj = Sub1.new
+        def obj.foo = :singleton
+        r3 = [call_foo(obj), call_foo(a)]
+
+        GC.compact if GC.respond_to?(:compact)
+        module M1; def foo = :from_m1; end
+        r4 = [call_foo(a), call_foo(b)]
+
+        class Sub3; prepend M2; end
+        r5 = [call_foo(a), call_foo(c)]
+
+        def Sub2.bar = :sub2_bar
+        r6 = [call_bar(Sub1), call_bar(Sub2), call_bar(Sub3)]
+
+        [r1, r2, r3, r4, r5, r6]
+    "), @"[[:base, :base, :base, :base, :unrelated], [:class_base, :class_base, :class_base, :class_base, :class_unrelated], [:singleton, :base], [:base, :from_m1], [:base, :from_m2], [:class_base, :sub2_bar, :class_base]]");
+}
+
+#[test]
+fn test_common_superclass_megamorphic() {
+    assert_snapshot!(inspect("
+        class Base
+          attr_reader :v
+          def initialize(v) = @v = v
+          def get = @v + 1
+        end
+        subs = (0...12).map { Class.new(Base) }
+        objs = subs.each_with_index.map { |k, i| k.new(i) }
+        def call_get(x) = x.get
+        def call_v(x) = x.v
+        3.times { objs.each { |o| call_get(o); call_v(o) } }
+        new_sub = Class.new(Base)
+        r1 = [objs.map { |o| call_get(o) }, call_get(new_sub.new(99)), call_v(new_sub.new(99))]
+        new_sub.define_method(:get) { 777 }
+        [r1, call_get(new_sub.new(99)), call_get(objs[0])]
+    "), @"[[[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12], 100, 99], 777, 1]");
+}
+
+#[test]
 fn test_profiled_block_param_proxy_in_ractor() {
     // rb_block_param_proxy is unshareable and belongs to the main Ractor, so
     // rb_class_attached_object() on its singleton class raises in other Ractors.
