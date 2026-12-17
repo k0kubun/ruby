@@ -12519,3 +12519,54 @@ fn test_string_setbyte_chilled_literal() {
         $labels
     "#), @r#"["String#setbyte", "Object#set_b"]"#);
 }
+
+#[test]
+fn test_string_append_codepoint_fastpath() {
+    assert_snapshot!(inspect(r#"
+        def push_const(buf)
+          buf << 0x08
+          buf << 0x80
+          buf << 0xff
+        end
+        def push_dyn(buf, b) = buf << b
+
+        buf = String.new("a" * 40, capacity: 256, encoding: "ASCII-8BIT")
+        3.times do
+          push_const(buf)
+          push_dyn(buf, 0x41)
+          push_dyn(buf, 0xfe)
+        end
+
+        ascii = String.new("a" * 40, capacity: 256, encoding: "ASCII-8BIT")
+        push_dyn(ascii, 0x42)
+        was_ascii = ascii.ascii_only?
+        push_dyn(ascii, 0x81)
+        after_high = ascii.ascii_only?
+
+        range_err = begin
+          push_dyn(buf, 256)
+          false
+        rescue RangeError
+          true
+        end
+
+        neg_err = begin
+          push_dyn(buf, -1)
+          false
+        rescue RangeError
+          true
+        end
+
+        frozen_err = begin
+          push_const(("a" * 40).b.freeze)
+          false
+        rescue FrozenError
+          true
+        end
+
+        utf8 = String.new("a" * 40, capacity: 256, encoding: "UTF-8")
+        push_dyn(utf8, 0x3042)
+
+        [buf.bytesize, buf.bytes.last(5), was_ascii, after_high, range_err, neg_err, frozen_err, utf8.end_with?("あ")]
+    "#), @"[55, [8, 128, 255, 65, 254], true, false, true, true, true, true]");
+}

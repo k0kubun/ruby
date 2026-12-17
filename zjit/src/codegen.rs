@@ -745,7 +745,7 @@ fn gen_insn(cb: &mut CodeBlock, jit: &mut JITState, asm: &mut Assembler, functio
         Insn::StringByteslice { string, beg, len, state } => gen_string_byteslice(asm, opnd!(string), opnd!(beg), opnd!(len), &function.frame_state(*state)),
         Insn::StringSetbyteFixnum { string, index, value } => gen_string_setbyte_fixnum(asm, opnd!(string), opnd!(index), opnd!(value)),
         Insn::StringAppend { recv, other, state } => gen_string_append(jit, asm, function, opnd!(recv), opnd!(other), &function.frame_state(*state)),
-        Insn::StringAppendCodepoint { recv, other, state } => gen_string_append_codepoint(jit, asm, function, opnd!(recv), opnd!(other), &function.frame_state(*state)),
+        Insn::StringAppendCodepoint { recv, other, state } => gen_string_append_codepoint(jit, asm, function, *other, opnd!(recv), opnd!(other), &function.frame_state(*state)),
         Insn::StringEqual { left, right } => gen_string_equal(asm, opnd!(left), opnd!(right)),
         &Insn::LoadFixnum { ptr, num_bytes, byteswap } => gen_load_fixnum(asm, opnd!(ptr), num_bytes, byteswap),
         Insn::StringIntern { val, state } => gen_intern(jit, asm, function, opnd!(val), &function.frame_state(*state)),
@@ -4616,9 +4616,108 @@ fn gen_string_append(jit: &mut JITState, asm: &mut Assembler, function: &Functio
     asm_ccall!(asm, rb_str_buf_append, string, val)
 }
 
-fn gen_string_append_codepoint(jit: &mut JITState, asm: &mut Assembler, function: &Function, string: Opnd, val: Opnd, state: &FrameState) -> Opnd {
+fn gen_string_append_codepoint(
+    jit: &mut JITState,
+    asm: &mut Assembler,
+    function: &Function,
+    other_id: InsnId,
+    string: Opnd,
+    val: Opnd,
+    state: &FrameState,
+) -> Opnd {
+    // Independent modifiable heap ASCII-8BIT string: ENCINDEX_ASCII_8BIT == 0, so masking both
+    // the dependant flags and RUBY_ENCODING_MASK must equal RSTRING_NOEMBED.
+    const STR_SHARED: u64 = RUBY_FL_USER0 as u64;
+    const STR_CHILLED: u64 = RUBY_FL_USER2 as u64;
+    const STR_SHARED_ROOT: u64 = RUBY_FL_USER5 as u64;
+    const STR_TMPLOCK: u64 = RUBY_FL_USER7 as u64;
+    const STR_NOFREE: u64 = RUBY_FL_USER18 as u64;
+    const HEAP_ASCII8BIT_MASK: u64 = (RUBY_FL_FREEZE as u64)
+        | STR_SHARED
+        | (RSTRING_NOEMBED as u64)
+        | STR_CHILLED
+        | STR_SHARED_ROOT
+        | STR_TMPLOCK
+        | STR_NOFREE
+        | (RUBY_ENCODING_MASK as u64);
+
+    let hir_block_id = asm.current_block().hir_block_id;
+    let rpo_idx = asm.current_block().rpo_index;
+    let miss_block = asm.new_block(hir_block_id, false, rpo_idx);
+    let done_block = asm.new_block(hir_block_id, false, rpo_idx);
+    let miss_edge = || Target::Block(Box::new(lir::BranchEdge { target: miss_block, args: vec![] }));
+    let done_edge = || Target::Block(Box::new(lir::BranchEdge { target: done_block, args: vec![] }));
+
+    let string = asm.load_mem(string);
+    let buf_flags = asm.load(Opnd::mem(VALUE_BITS, string, RUBY_OFFSET_RBASIC_FLAGS));
+    let masked = asm.and(buf_flags, Opnd::UImm(HEAP_ASCII8BIT_MASK));
+    asm.cmp(masked, Opnd::UImm(u64::from(RSTRING_NOEMBED)));
+    asm.jne(jit, miss_edge());
+
+    // Reject BROKEN; UNKNOWN/7BIT/VALID are all handled inline for non-empty buffers.
+    let buf_cr = asm.and(buf_flags, Opnd::UImm(u64::from(RUBY_ENC_CODERANGE_MASK)));
+    asm.cmp(buf_cr, Opnd::UImm(u64::from(RUBY_ENC_CODERANGE_BROKEN)));
+    asm.je(jit, miss_edge());
+
+    let const_byte = function.type_of(other_id).fixnum_value().and_then(|n| u8::try_from(n).ok());
+    let byte_opnd = if let Some(b) = const_byte {
+        Opnd::UImm(u64::from(b))
+    } else {
+        let byte = asm.rshift(val, Opnd::UImm(1));
+        asm.test(byte, Opnd::Imm(!0xFF));
+        asm.jnz(jit, miss_edge());
+        byte
+    };
+
+    let olen = asm.load(Opnd::mem(64, string, RUBY_OFFSET_RSTRING_LEN));
+    // Empty buffers need initial coderange assignment (UNKNOWN -> 7BIT/VALID); delegate once.
+    asm.test(olen, olen);
+    asm.jz(jit, miss_edge());
+    let capa = asm.load(Opnd::mem(64, string, RUBY_OFFSET_RSTRING_AS_HEAP_CAPA));
+    let new_len = asm.add(olen, Opnd::UImm(1));
+    asm.cmp(capa, new_len);
+    asm.jl(jit, miss_edge());
+
+    // Appending a non-ASCII byte (>= 0x80) to a 7BIT ASCII-8BIT string transitions its coderange to VALID.
+    if const_byte.is_none_or(|b| b >= 0x80) {
+        let write_block = asm.new_block(hir_block_id, false, rpo_idx);
+        let write_edge = || Target::Block(Box::new(lir::BranchEdge { target: write_block, args: vec![] }));
+        asm.cmp(buf_cr, Opnd::UImm(u64::from(RUBY_ENC_CODERANGE_7BIT)));
+        asm.jne(jit, write_edge());
+        if const_byte.is_none() {
+            asm.test(byte_opnd, Opnd::UImm(0x80));
+            asm.jz(jit, write_edge());
+        }
+        // Flip 7BIT (FL_USER8) -> VALID (FL_USER9) in basic.flags.
+        let flip_mask = u64::from(RUBY_ENC_CODERANGE_7BIT) | u64::from(RUBY_ENC_CODERANGE_VALID);
+        let updated_flags = asm.xor(buf_flags, Opnd::UImm(flip_mask));
+        asm.store(Opnd::mem(VALUE_BITS, string, RUBY_OFFSET_RBASIC_FLAGS), updated_flags);
+        asm.jmp(write_edge());
+
+        asm.set_current_block(write_block);
+        let write_label = jit.get_label(asm, write_block, hir_block_id);
+        asm.write_label(write_label);
+    }
+
+    let sptr = asm.load(Opnd::mem(64, string, RUBY_OFFSET_RSTRING_AS_HEAP_PTR));
+    let dst = asm.add(sptr, olen);
+    let store_byte = if const_byte.is_some() { byte_opnd } else { byte_opnd.with_num_bits(8) };
+    asm.store(Opnd::mem(8, dst, 0), store_byte);
+    asm.store(Opnd::mem(8, dst, 1), Opnd::UImm(0));
+    asm.store(Opnd::mem(64, string, RUBY_OFFSET_RSTRING_LEN), new_len);
+    asm.jmp(done_edge());
+
+    asm.set_current_block(miss_block);
+    let miss_label = jit.get_label(asm, miss_block, hir_block_id);
+    asm.write_label(miss_label);
     gen_prepare_non_leaf_call(jit, asm, function, state);
-    asm_ccall!(asm, rb_jit_str_concat_codepoint, string, val)
+    let _ = asm_ccall!(asm, rb_jit_str_concat_codepoint, string, val);
+    asm.jmp(done_edge());
+
+    asm.set_current_block(done_block);
+    let done_label = jit.get_label(asm, done_block, hir_block_id);
+    asm.write_label(done_label);
+    string
 }
 
 fn gen_load_fixnum(asm: &mut Assembler, ptr: Opnd, num_bytes: usize, byteswap: bool) -> Opnd {
