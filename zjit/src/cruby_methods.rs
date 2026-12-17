@@ -238,6 +238,7 @@ pub fn init() -> Annotations {
     annotate!(rb_cString, "empty?", inline_string_empty_p, types::BoolExact, no_gc, leaf, elidable);
     annotate!(rb_cString, "<<", inline_string_append);
     annotate!(rb_cString, "==", inline_string_eq);
+    annotate!(rb_cString, "include?", inline_string_include);
     annotate!(rb_cString, "%", types::StringExact);
     annotate!(rb_cIOBuffer, "get_value", inline_io_buffer_get_value, types::Integer.union(types::Float));
     // Not elidable; has a side effect of setting the encoding if ENC_CODERANGE_UNKNOWN.
@@ -767,6 +768,16 @@ fn inline_string_eq(fun: &mut hir::Function, block: hir::BlockId, recv: hir::Ins
     if fun.is_a(other, types::NilClass)
         && fun.assume_method_not_defined(block, unsafe { rb_cNilClass }, ID!(to_str), state) {
         return Some(fun.push_insn(block, hir::Insn::Const { val: hir::Const::Value(Qfalse) }));
+    }
+    None
+}
+
+fn inline_string_include(fun: &mut hir::Function, block: hir::BlockId, recv: hir::InsnId, args: &[hir::InsnId], state: hir::InsnId) -> Option<hir::InsnId> {
+    let &[other] = args else { return None; };
+    if fun.likely_a(recv, types::String, state) && fun.likely_a(other, types::String, state) {
+        let recv = fun.coerce_to(block, recv, types::String, state);
+        let other = fun.coerce_to(block, other, types::String, state);
+        return Some(fun.push_insn(block, hir::Insn::StringInclude { recv, other, state }));
     }
     None
 }

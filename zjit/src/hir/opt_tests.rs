@@ -31462,4 +31462,38 @@ mod hir_opt_tests {
           Return v10
         ");
     }
+
+    #[test]
+    fn test_string_include() {
+        eval("
+            def test(a, b) = a.include?(b)
+            test('a:b', ':')
+            test('ab', ':')
+        ");
+        assert_snapshot!(hir_string("test"), @"
+        fn test@<compiled>:2:
+        bb1():
+          EntryPoint interpreter
+          v1:BasicObject = LoadSelf
+          v2:CPtr = LoadSP
+          v3:BasicObject = LoadField v2, :a@0x1000
+          v4:BasicObject = LoadField v2, :b@0x1001
+          Jump bb3(v1, v3, v4)
+        bb2():
+          EntryPoint JIT(0)
+          v7:BasicObject = LoadArg :self@0
+          v8:BasicObject = LoadArg :a@1
+          v9:BasicObject = LoadArg :b@2
+          Jump bb3(v7, v8, v9)
+        bb3(v11:BasicObject, v12:BasicObject, v13:BasicObject):
+          PatchPoint NoSingletonClass(String@0x1008)
+          PatchPoint MethodRedefined(String@0x1008, include?@0x1010, cme:0x1018)
+          v30:StringExact = GuardType v12, StringExact recompile
+          v31:String = GuardType v13, String recompile
+          v32:BoolExact = StringInclude v30, v31
+          PatchPoint NoEPEscape(test)
+          CheckInterrupts
+          Return v32
+        ");
+    }
 }

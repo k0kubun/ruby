@@ -747,6 +747,7 @@ fn gen_insn(cb: &mut CodeBlock, jit: &mut JITState, asm: &mut Assembler, functio
         Insn::StringAppend { recv, other, state } => gen_string_append(jit, asm, function, opnd!(recv), opnd!(other), &function.frame_state(*state)),
         Insn::StringAppendCodepoint { recv, other, state } => gen_string_append_codepoint(jit, asm, function, opnd!(recv), opnd!(other), &function.frame_state(*state)),
         Insn::StringEqual { left, right } => gen_string_equal(asm, opnd!(left), opnd!(right)),
+        Insn::StringInclude { recv, other, state } => gen_string_include(jit, asm, function, opnd!(recv), opnd!(other), &function.frame_state(*state)),
         &Insn::LoadFixnum { ptr, num_bytes, byteswap } => gen_load_fixnum(asm, opnd!(ptr), num_bytes, byteswap),
         Insn::StringIntern { val, state } => gen_intern(jit, asm, function, opnd!(val), &function.frame_state(*state)),
         Insn::ToRegexp { opt, values, state } => gen_toregexp(jit, asm, function, *opt, opnds!(values), &function.frame_state(*state)),
@@ -2343,10 +2344,81 @@ fn gen_string_copy(jit: &mut JITState, asm: &mut Assembler, function: &Function,
 
 unsafe extern "C" {
     fn memcpy(dst: *mut c_void, src: *const c_void, n: usize) -> *mut c_void;
+    fn memchr(s: *const c_void, c: c_int, n: usize) -> *const c_void;
+    fn rb_str_include(str: VALUE, arg: VALUE) -> VALUE;
 }
 
 fn gen_string_equal(asm: &mut Assembler, left: Opnd, right: Opnd) -> lir::Opnd {
     asm_ccall!(asm, rb_yarv_str_eql_internal, left, right)
+}
+
+fn gen_string_include(
+    jit: &mut JITState,
+    asm: &mut Assembler,
+    function: &Function,
+    recv: Opnd,
+    other: Opnd,
+    state: &FrameState,
+) -> lir::Opnd {
+    const FASTPATH_ENC_LIMIT: u64 = ((RUBY_ENCINDEX_US_ASCII as u64) + 1) << RUBY_ENCODING_SHIFT;
+
+    let hir_block_id = asm.current_block().hir_block_id;
+    let rpo_idx = asm.current_block().rpo_index;
+    let miss_block = asm.new_block(hir_block_id, false, rpo_idx);
+    let done_block = asm.new_block(hir_block_id, false, rpo_idx);
+    let miss_edge = || Target::Block(Box::new(lir::BranchEdge { target: miss_block, args: vec![] }));
+    let done_edge = |v: Opnd| Target::Block(Box::new(lir::BranchEdge { target: done_block, args: vec![v] }));
+
+    let recv = asm.load_mem(recv);
+    let other = asm.load_mem(other);
+
+    // Require ASCII-compatible fastpath encodings (ASCII-8BIT, UTF-8, US-ASCII) on both strings.
+    let recv_flags = asm.load(Opnd::mem(VALUE_BITS, recv, RUBY_OFFSET_RBASIC_FLAGS));
+    let recv_enc = asm.and(recv_flags, Opnd::UImm(u64::from(RUBY_ENCODING_MASK)));
+    asm.cmp(recv_enc, Opnd::UImm(FASTPATH_ENC_LIMIT));
+    asm.jge(jit, miss_edge());
+
+    let other_flags = asm.load(Opnd::mem(VALUE_BITS, other, RUBY_OFFSET_RBASIC_FLAGS));
+    let other_enc = asm.and(other_flags, Opnd::UImm(u64::from(RUBY_ENCODING_MASK)));
+    asm.cmp(other_enc, Opnd::UImm(FASTPATH_ENC_LIMIT));
+    asm.jge(jit, miss_edge());
+
+    let other_len = asm.load(Opnd::mem(64, other, RUBY_OFFSET_RSTRING_LEN));
+    asm.test(other_len, other_len);
+    asm.jz(jit, done_edge(Qtrue.into()));
+    asm.cmp(other_len, Opnd::UImm(1));
+    asm.jne(jit, miss_edge());
+
+    // Single 7-bit ASCII byte cannot match inside a UTF-8 multibyte sequence, so memchr is exact.
+    let other_ptr = get_string_ptr(asm, other);
+    let byte = asm.load(Opnd::mem(8, other_ptr, 0)).with_num_bits(64);
+    let byte = asm.and(byte, Opnd::UImm(0xFF));
+    asm.test(byte, Opnd::UImm(0x80));
+    asm.jnz(jit, miss_edge());
+
+    let recv_len = asm.load(Opnd::mem(64, recv, RUBY_OFFSET_RSTRING_LEN));
+    asm.test(recv_len, recv_len);
+    asm.jz(jit, done_edge(Qfalse.into()));
+
+    let recv_ptr = get_string_ptr(asm, recv);
+    let found = asm.ccall(memchr as *const u8, vec![recv_ptr, byte, recv_len]);
+    asm.test(found, found);
+    let res = asm.csel_nz(Qtrue.into(), Qfalse.into());
+    asm.jmp(done_edge(res));
+
+    asm.set_current_block(miss_block);
+    let miss_label = jit.get_label(asm, miss_block, hir_block_id);
+    asm.write_label(miss_label);
+    gen_prepare_non_leaf_call(jit, asm, function, state);
+    let slow = asm_ccall!(asm, rb_str_include, recv, other);
+    asm.jmp(done_edge(slow));
+
+    asm.set_current_block(done_block);
+    let done_label = jit.get_label(asm, done_block, hir_block_id);
+    asm.write_label(done_label);
+    let param = asm.new_block_param(VALUE_BITS);
+    asm.current_block().add_parameter(param);
+    param
 }
 
 /// Compile an array duplication instruction

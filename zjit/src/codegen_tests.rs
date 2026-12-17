@@ -12519,3 +12519,26 @@ fn test_string_setbyte_chilled_literal() {
         $labels
     "#), @r#"["String#setbyte", "Object#set_b"]"#);
 }
+
+#[test]
+fn test_string_include_fastpath() {
+    assert_snapshot!(inspect(r#"
+        def has?(s, sub) = s.include?(sub)
+        has?("a:b", ":")
+        has?("ab", ":")
+        [
+          has?("time:2026", ":"),
+          has?("nomatch", ":"),
+          has?("", ":"),
+          has?("abc", ""),
+          has?("", ""),
+          has?("x" * 100 + ":" + "y" * 100, ":"),
+          has?("x" * 100, ":"),
+          has?("日本語:東京", ":"),
+          has?("日本語", "本"),
+          has?("abcdef", "cd"),
+          has?("abcdef", "ce"),
+          has?("\xFF:".dup.force_encoding("UTF-8"), ":"),
+        ]
+    "#), @"[true, false, false, true, true, true, false, true, true, true, false, true]");
+}

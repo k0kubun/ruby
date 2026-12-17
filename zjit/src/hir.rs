@@ -1104,6 +1104,7 @@ pub enum Insn {
     StringAppend { recv: InsnId, other: InsnId, state: InsnId },
     StringAppendCodepoint { recv: InsnId, other: InsnId, state: InsnId },
     StringEqual { left: InsnId, right: InsnId },
+    StringInclude { recv: InsnId, other: InsnId, state: InsnId },
 
     /// Read an unsigned integer from a pointer known to be in bounds
     LoadFixnum { ptr: InsnId, num_bytes: usize, byteswap: bool },
@@ -1573,7 +1574,8 @@ macro_rules! for_each_operand_impl {
                 $visit_one!(*value);
             }
             Insn::StringAppend { recv, other, state }
-            | Insn::StringAppendCodepoint { recv, other, state } => {
+            | Insn::StringAppendCodepoint { recv, other, state }
+            | Insn::StringInclude { recv, other, state } => {
                 $visit_one!(*recv);
                 $visit_one!(*other);
                 $visit_one!(*state);
@@ -1939,6 +1941,7 @@ impl Insn {
             Insn::StringAppend { .. } => effects::Any,
             Insn::StringAppendCodepoint { .. } => effects::Any,
             Insn::StringEqual { .. } => Effect::write(abstract_heaps::Allocator),
+            Insn::StringInclude { .. } => Effect::read_write(abstract_heaps::Other.union(abstract_heaps::PC), abstract_heaps::Control),
             Insn::LoadFixnum { .. } => Effect::read(abstract_heaps::Other),
             Insn::ToRegexp { .. } => effects::Any,
             Insn::PutSpecialObject { .. } => effects::Any,
@@ -2373,6 +2376,9 @@ impl<'a> std::fmt::Display for InsnPrinter<'a> {
             }
             Insn::StringEqual { left, right } => {
                 write!(f, "StringEqual {left}, {right}")
+            }
+            Insn::StringInclude { recv, other, .. } => {
+                write!(f, "StringInclude {recv}, {other}")
             }
             Insn::LoadFixnum { ptr, num_bytes, byteswap } => {
                 let byteswap = if *byteswap { " byteswap" } else { "" };
@@ -4002,7 +4008,7 @@ impl Function {
             Insn::StringSetbyteFixnum { .. } => types::Fixnum,
             Insn::StringAppend { .. } => types::StringExact,
             Insn::StringAppendCodepoint { .. } => types::StringExact,
-            Insn::StringEqual { .. } => types::BoolExact,
+            Insn::StringEqual { .. } | Insn::StringInclude { .. } => types::BoolExact,
             Insn::LoadFixnum { .. } => types::Fixnum,
             Insn::ToRegexp { .. } => types::RegexpExact,
             Insn::NewArray { .. } => types::ArrayExact,
@@ -8906,6 +8912,10 @@ impl Function {
             Insn::StringEqual { left, right } => {
                 self.assert_subtype(insn_id, left, types::String)?;
                 self.assert_subtype(insn_id, right, types::String)
+            }
+            Insn::StringInclude { recv, other, .. } => {
+                self.assert_subtype(insn_id, recv, types::String)?;
+                self.assert_subtype(insn_id, other, types::String)
             }
             // Instructions with Array operands
             Insn::ArrayDup { val, .. } => self.assert_subtype(insn_id, val, types::ArrayExact),
