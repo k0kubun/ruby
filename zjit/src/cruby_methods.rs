@@ -27,6 +27,18 @@ unsafe extern "C" {
 pub struct Annotations {
     cfuncs: HashMap<*mut c_void, FnProperties>,
     builtin_funcs: HashMap<*mut c_void, FnProperties>,
+    bool_cfuncs: BoolCfuncs,
+}
+
+#[derive(Clone, Copy)]
+struct BoolCfuncs {
+    basic_object_not: *mut c_void,
+    false_and: *mut c_void,
+    true_and: *mut c_void,
+    false_or: *mut c_void,
+    true_or: *mut c_void,
+    false_xor: *mut c_void,
+    true_xor: *mut c_void,
 }
 
 /// Runtime behaviors of C functions that implement a Ruby method
@@ -77,20 +89,37 @@ impl Annotations {
     pub fn get_builtin_return_type(&self, bf: *const rb_builtin_function) -> Type {
         self.get_builtin_properties(bf).map(|p| p.return_type).unwrap_or(types::BasicObject)
     }
+
+    /// Return the expected `(false_cfunc, true_cfunc)` pointers for boolean operators
+    /// (`!`, `&`, `|`, `^`) so HIR can specialize `BoolExact` without narrowing to a single class.
+    pub fn bool_op_cfuncs(&self, mid: ID) -> Option<(*mut c_void, *mut c_void)> {
+        if mid == ID!(not) {
+            Some((self.bool_cfuncs.basic_object_not, self.bool_cfuncs.basic_object_not))
+        } else if mid == ID!(and) {
+            Some((self.bool_cfuncs.false_and, self.bool_cfuncs.true_and))
+        } else if mid == ID!(or) {
+            Some((self.bool_cfuncs.false_or, self.bool_cfuncs.true_or))
+        } else if mid == ID!(xor) {
+            Some((self.bool_cfuncs.false_xor, self.bool_cfuncs.true_xor))
+        } else {
+            None
+        }
+    }
+}
+
+fn lookup_cfunc_ptr(class: VALUE, method_name: &'static str) -> *mut c_void {
+    unsafe {
+        let method_id = rb_intern2(method_name.as_ptr().cast(), method_name.len() as _);
+        let method = rb_method_entry_at(class, method_id);
+        assert!(!method.is_null());
+        debug_assert_eq!(VM_METHOD_TYPE_CFUNC, get_cme_def_type(method.cast()));
+        get_mct_func(get_cme_def_body_cfunc(method.cast()))
+    }
 }
 
 fn annotate_c_method(props_map: &mut HashMap<*mut c_void, FnProperties>, class: VALUE, method_name: &'static str, props: FnProperties) {
     // Lookup function pointer of the C method
-    let fn_ptr = unsafe {
-        // TODO(alan): (side quest) make rust methods and clean up glue code for rb_method_cfunc_t and
-        // rb_method_definition_t.
-        let method_id = rb_intern2(method_name.as_ptr().cast(), method_name.len() as _);
-        let method = rb_method_entry_at(class, method_id);
-        assert!(!method.is_null());
-        // ME-to-CME cast is fine due to identical layout
-        debug_assert_eq!(VM_METHOD_TYPE_CFUNC, get_cme_def_type(method.cast()));
-        get_mct_func(get_cme_def_body_cfunc(method.cast()))
-    };
+    let fn_ptr = lookup_cfunc_ptr(class, method_name);
 
     props_map.insert(fn_ptr, props);
 }
@@ -338,9 +367,22 @@ pub fn init() -> Annotations {
     annotate_builtin!(rb_builtin_ary_first, inline_ary_first);
     annotate_builtin!(rb_builtin_ary_last, inline_ary_last);
 
+    let bool_cfuncs = unsafe {
+        BoolCfuncs {
+            basic_object_not: lookup_cfunc_ptr(rb_cBasicObject, "!"),
+            false_and: lookup_cfunc_ptr(rb_cFalseClass, "&"),
+            true_and: lookup_cfunc_ptr(rb_cTrueClass, "&"),
+            false_or: lookup_cfunc_ptr(rb_cFalseClass, "|"),
+            true_or: lookup_cfunc_ptr(rb_cTrueClass, "|"),
+            false_xor: lookup_cfunc_ptr(rb_cFalseClass, "^"),
+            true_xor: lookup_cfunc_ptr(rb_cTrueClass, "^"),
+        }
+    };
+
     Annotations {
         cfuncs: std::mem::take(cfuncs),
         builtin_funcs: std::mem::take(builtin_funcs),
+        bool_cfuncs,
     }
 }
 

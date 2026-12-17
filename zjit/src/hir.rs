@@ -4064,7 +4064,7 @@ impl Function {
             Insn::FixnumXor  { .. } => types::Fixnum,
             Insn::IntAdd { .. } => types::CInt64,
             Insn::IntLt { .. } => types::CBool,
-            Insn::IntAnd { .. } => types::CInt64,
+            Insn::IntAnd { left, .. } => if self.type_of(*left).is_subtype(types::CBool) { types::CBool } else { types::CInt64 },
             Insn::IntOr { left, .. } => self.type_of(*left).unspecialized(),
             Insn::FixnumLShift { .. } => types::Fixnum,
             Insn::FixnumRShift { .. } => types::Fixnum,
@@ -5222,6 +5222,116 @@ impl Function {
         }
     }
 
+    /// Specialize `!`, `&`, `|`, and `^` on boolean receivers (`BoolExact = TrueClass | FalseClass`)
+    /// so profiling only `false` or only `true` (or both) does not narrow to a single class and
+    /// repeatedly side-exit when the other boolean arrives.
+    fn try_specialize_bool_op(
+        &mut self,
+        block: BlockId,
+        recv: InsnId,
+        args: &[InsnId],
+        cd: *const rb_call_data,
+        state: InsnId,
+    ) -> Option<InsnId> {
+        let ci = unsafe { (*cd).ci };
+        let flags = unsafe { rb_vm_ci_flag(ci) };
+        if unspecializable_call_type(flags) {
+            return None;
+        }
+        let mid = unsafe { vm_ci_mid(ci) };
+        let (expected_false_fn, expected_true_fn) = ZJITState::get_method_annotations().bool_op_cfuncs(mid)?;
+        let expected_argc = if mid == ID!(not) { 0 } else { 1 };
+        if args.len() != expected_argc {
+            return None;
+        }
+
+        // Preserve constant folding when receiver is already statically TrueClass or FalseClass.
+        let recv_type = self.type_of(recv);
+        if recv_type.is_subtype(types::FalseClass) || recv_type.is_subtype(types::TrueClass) {
+            return None;
+        }
+
+        let is_bool = if recv_type.is_subtype(types::BoolExact) {
+            true
+        } else if let Some(profiles) = self.profiles.as_ref() {
+            let summary = self.profile_summary(profiles, recv, state);
+            let mut has_any = false;
+            let mut all_bool = !summary.is_megamorphic() && !summary.is_skewed_megamorphic();
+            for pt in summary.buckets() {
+                if pt.is_empty() {
+                    continue;
+                }
+                has_any = true;
+                let c = pt.class();
+                if c != unsafe { rb_cFalseClass } && c != unsafe { rb_cTrueClass } {
+                    all_bool = false;
+                    break;
+                }
+            }
+            has_any && all_bool
+        } else {
+            false
+        };
+        if !is_bool {
+            return None;
+        }
+
+        let lookup = |klass: VALUE, expected_fn: *mut c_void| -> Option<*const rb_callable_method_entry_t> {
+            let mut cme = unsafe { rb_callable_method_entry(klass, mid) };
+            if cme.is_null() {
+                return None;
+            }
+            cme = unsafe { rb_check_overloaded_cme(cme, ci) };
+            if unsafe { METHOD_ENTRY_VISI(cme) } != METHOD_VISI_PUBLIC {
+                return None;
+            }
+            let lookup_cme = cme;
+            while unsafe { get_cme_def_type(cme) } == VM_METHOD_TYPE_ALIAS {
+                cme = unsafe { rb_aliased_callable_method_entry(cme) };
+            }
+            if !unsafe { rb_zjit_cme_is_cfunc(cme, expected_fn) } {
+                return None;
+            }
+            Some(lookup_cme)
+        };
+        let false_cme = lookup(unsafe { rb_cFalseClass }, expected_false_fn)?;
+        let true_cme = lookup(unsafe { rb_cTrueClass }, expected_true_fn)?;
+
+        self.push_insn(block, Insn::PatchPoint {
+            invariant: Invariant::MethodRedefined { klass: unsafe { rb_cFalseClass }, method: mid, cme: false_cme },
+            state,
+        });
+        self.push_insn(block, Insn::PatchPoint {
+            invariant: Invariant::MethodRedefined { klass: unsafe { rb_cTrueClass }, method: mid, cme: true_cme },
+            state,
+        });
+
+        let recv = if self.is_a(recv, types::BoolExact) {
+            recv
+        } else {
+            self.guard_type_recompile(block, recv, types::BoolExact, state, Recompile)
+        };
+
+        let result = if mid == ID!(not) {
+            self.push_insn(block, Insn::BoolNegate { val: recv })
+        } else {
+            let other = args[0];
+            let t_recv = self.push_insn(block, Insn::Test { val: recv });
+            let t_other = self.push_insn(block, Insn::Test { val: other });
+            let c_bool = if mid == ID!(and) {
+                self.push_insn(block, Insn::IntAnd { left: t_recv, right: t_other })
+            } else if mid == ID!(or) {
+                self.push_insn(block, Insn::IntOr { left: t_recv, right: t_other })
+            } else {
+                debug_assert_eq!(mid, ID!(xor));
+                self.push_insn(block, Insn::IsBitNotEqual { left: t_recv, right: t_other })
+            };
+            self.push_insn(block, Insn::BoxBool { val: c_bool })
+        };
+        self.count(block, Counter::inline_cfunc_optimized_send_count);
+        Some(result)
+    }
+
     /// Rewrite eligible Send opcodes into SendDirect
     /// opcodes if we know the target ISEQ statically. This removes run-time method lookups and
     /// opens the door for inlining.
@@ -5253,6 +5363,16 @@ impl Function {
                 }
                 match resolved.insn(self) {
                     &Insn::Send { mut recv, cd, state, block: send_block, caller_splat_length, .. } => {
+                        if send_block.is_none() {
+                            let send_args = match resolved.insn(self) {
+                                Insn::Send { args, .. } => args.to_vec(),
+                                _ => unreachable!(),
+                            };
+                            if let Some(replacement) = self.try_specialize_bool_op(block, recv, &send_args, cd, state) {
+                                self.make_equal_to(insn_id, replacement);
+                                continue;
+                            }
+                        }
                         let mut has_block = send_block.is_some();
                         let (klass, profiled_type) = match self.resolve_receiver_type(recv, self.type_of(recv), state) {
                             ReceiverTypeResolution::StaticallyKnown { class } => (class, None),
@@ -8953,6 +9073,8 @@ impl Function {
                 if self.is_a(left, types::CInt) && self.is_a(right, types::CInt) {
                     // TODO(max): Check that int sizes match
                     Ok(())
+                } else if self.is_a(left, types::CBool) && self.is_a(right, types::CBool) {
+                    Ok(())
                 } else if self.is_a(left, types::CPtr) && self.is_a(right, types::CPtr) {
                     Ok(())
                 } else if self.is_a(left, types::RubyValue) && self.is_a(right, types::RubyValue) {
@@ -8974,6 +9096,8 @@ impl Function {
                     self.assert_subtype(insn_id, right, types::CInt64)
                 } else if left_type.is_subtype(types::CUInt64) {
                     self.assert_subtype(insn_id, right, types::CUInt64)
+                } else if left_type.is_subtype(types::CBool) {
+                    self.assert_subtype(insn_id, right, types::CBool)
                 } else {
                     let all_ints = types::CInt64.union(types::CUInt64);
                     self.assert_subtype(insn_id, left, all_ints)?;

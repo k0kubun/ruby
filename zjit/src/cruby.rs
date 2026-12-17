@@ -1935,6 +1935,7 @@ pub(crate) mod ids {
         name: and                content: b"&"
         name: or                 content: b"|"
         name: xor                content: b"^"
+        name: not                content: b"!"
         name: freeze
         name: minusat            content: b"-@"
         name: aref               content: b"[]"

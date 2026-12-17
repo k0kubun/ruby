@@ -12519,3 +12519,34 @@ fn test_string_setbyte_chilled_literal() {
         $labels
     "#), @r#"["String#setbyte", "Object#set_b"]"#);
 }
+
+#[test]
+fn test_bool_exact_operators_no_side_exit() {
+    eval(r#"
+        def b_not(a) = !a
+        def b_and(a, b) = a & b
+        def b_or(a, b) = a | b
+        def b_xor(a, b) = a ^ b
+        # Profile and compile ONLY on false so monomorphic specialization would narrow to FalseClass.
+        2.times do
+          b_not(false)
+          b_and(false, true)
+          b_or(false, true)
+          b_xor(false, true)
+        end
+    "#);
+    // Calling with true after profiling only false must NOT side-exit!
+    assert_snapshot!(assert_compiles(r#"
+        [
+          [b_not(false), b_not(true)],
+          [b_and(false, false), b_and(false, true), b_and(true, false), b_and(true, true), b_and(true, nil), b_and(true, 1)],
+          [b_or(false, false), b_or(false, true), b_or(true, false), b_or(true, true), b_or(false, nil), b_or(false, 1)],
+          [b_xor(false, false), b_xor(false, true), b_xor(true, false), b_xor(true, true), b_xor(true, nil), b_xor(true, 1)],
+        ]
+    "#), @"[[true, false], [false, false, false, true, false, true], [false, true, true, true, false, true], [false, true, true, false, true, false]]");
+
+    // Non-boolean receivers (nil, integer) must side-exit and run the right method.
+    assert_snapshot!(assert_compiles_allowing_exits(r#"
+        [b_not(nil), b_not(0), b_and(nil, true), b_and(3, 1), b_or(nil, 1), b_xor(nil, 1)]
+    "#), @"[true, false, false, 1, true, true]");
+}

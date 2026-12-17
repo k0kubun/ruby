@@ -3408,6 +3408,15 @@ fn gen_guard_type(jit: &mut JITState, asm: &mut Assembler, function: &Function, 
     } else if guard_type.is_subtype(types::FalseClass) {
         asm.cmp(val, Qfalse.into());
         asm.jne(jit, side_exit_with_recompile(jit, function, state, GuardType(guard_type), recompile));
+    } else if guard_type.bit_equal(types::BoolExact) {
+        // Qfalse (0x00) and Qtrue (0x14) are the only valid Ruby VALUEs with
+        // (val & !Qtrue) == 0 other than Qnil (0x04).
+        const _: () = assert!(Qfalse.0 == 0 && Qnil.0 == 4 && Qtrue.0 == 0x14);
+        let side_exit = side_exit_with_recompile(jit, function, state, GuardType(guard_type), recompile);
+        asm.test(val, Opnd::Imm(!Qtrue.as_i64()));
+        asm.jnz(jit, side_exit.clone());
+        asm.cmp(val, Qnil.into());
+        asm.je(jit, side_exit);
     } else if guard_type.is_immediate() {
         // All immediate types' guard should have been handled above
         panic!("unexpected immediate guard type: {guard_type}");

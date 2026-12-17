@@ -11656,8 +11656,9 @@ mod hir_opt_tests {
           Jump bb3(v6, v7)
         bb3(v9:BasicObject, v10:BasicObject):
           PatchPoint MethodRedefined(FalseClass@0x1008, !@0x1010, cme:0x1018)
-          v24:FalseClass = GuardType v10, FalseClass recompile
-          v25:TrueClass = Const Value(true)
+          PatchPoint MethodRedefined(TrueClass@0x1040, !@0x1010, cme:0x1018)
+          v24:BoolExact = GuardType v10, BoolExact recompile
+          v25:BoolExact = BoolNegate v24
           CheckInterrupts
           Return v25
         ");
@@ -18583,12 +18584,16 @@ mod hir_opt_tests {
           v9:BasicObject = LoadArg :y@2
           Jump bb3(v7, v8, v9)
         bb3(v11:BasicObject, v12:BasicObject, v13:BasicObject):
-          PatchPoint MethodRedefined(TrueClass@0x1008, ^@0x1010, cme:0x1018)
-          v29:TrueClass = GuardType v12, TrueClass recompile
-          v30:BasicObject = CCallWithFrame v29, :TrueClass#^@0x1040, v13
+          PatchPoint MethodRedefined(FalseClass@0x1008, ^@0x1010, cme:0x1018)
+          PatchPoint MethodRedefined(TrueClass@0x1040, ^@0x1010, cme:0x1048)
+          v29:BoolExact = GuardType v12, BoolExact recompile
+          v30:CBool = Test v29
+          v31:CBool = Test v13
+          v32:CBool = IsBitNotEqual v30, v31
+          v33:BoolExact = BoxBool v32
           PatchPoint NoEPEscape(test)
           CheckInterrupts
-          Return v30
+          Return v33
         ");
     }
 
@@ -29597,10 +29602,14 @@ mod hir_opt_tests {
           v15:StringExact[VALUE(0x1008)] = Const Value(VALUE(0x1008))
           v16:StringExact = StringCopy v15
           PatchPoint MethodRedefined(FalseClass@0x1010, &@0x1018, cme:0x1020)
-          v27:FalseClass = GuardType v10, FalseClass recompile
-          v28:FalseClass = Const Value(false)
+          PatchPoint MethodRedefined(TrueClass@0x1048, &@0x1018, cme:0x1050)
+          v27:BoolExact = GuardType v10, BoolExact recompile
+          v28:CBool = Test v27
+          v32:CBool[true] = Const CBool(true)
+          v30:CBool = IntAnd v28, v32
+          v31:BoolExact = BoxBool v30
           CheckInterrupts
-          Return v28
+          Return v31
         ");
     }
 
@@ -29629,12 +29638,15 @@ mod hir_opt_tests {
           v9:BasicObject = LoadArg :r@2
           Jump bb3(v7, v8, v9)
         bb3(v11:BasicObject, v12:BasicObject, v13:BasicObject):
-          PatchPoint MethodRedefined(TrueClass@0x1008, &@0x1010, cme:0x1018)
-          v28:TrueClass = GuardType v12, TrueClass recompile
-          v29:CBool = Test v13
-          v30:BoolExact = BoxBool v29
+          PatchPoint MethodRedefined(FalseClass@0x1008, &@0x1010, cme:0x1018)
+          PatchPoint MethodRedefined(TrueClass@0x1040, &@0x1010, cme:0x1048)
+          v28:BoolExact = GuardType v12, BoolExact recompile
+          v29:CBool = Test v28
+          v30:CBool = Test v13
+          v31:CBool = IntAnd v29, v30
+          v32:BoolExact = BoxBool v31
           CheckInterrupts
-          Return v30
+          Return v32
         ");
     }
 
@@ -29669,10 +29681,15 @@ mod hir_opt_tests {
           v35:Fixnum = GuardType v15, Fixnum recompile
           v36:Fixnum = GuardType v16, Fixnum recompile
           v37:BoolExact = FixnumEq v35, v36
-          PatchPoint MethodRedefined(TrueClass@0x1040, &@0x1048, cme:0x1050)
-          v40:TrueClass = GuardType v14, TrueClass recompile
+          PatchPoint MethodRedefined(FalseClass@0x1040, &@0x1048, cme:0x1050)
+          PatchPoint MethodRedefined(TrueClass@0x1078, &@0x1048, cme:0x1080)
+          v40:BoolExact = GuardType v14, BoolExact recompile
+          v41:CBool = Test v40
+          v42:CBool = Test v37
+          v43:CBool = IntAnd v41, v42
+          v44:BoolExact = BoxBool v43
           CheckInterrupts
-          Return v37
+          Return v44
         ");
     }
 
