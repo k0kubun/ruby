@@ -306,6 +306,7 @@ impl<'a> std::fmt::Display for InvariantPrinter<'a> {
                 write!(f, "BOPRedefined(")?;
                 match klass {
                     INTEGER_REDEFINED_OP_FLAG => write!(f, "INTEGER_REDEFINED_OP_FLAG")?,
+                    FLOAT_REDEFINED_OP_FLAG => write!(f, "FLOAT_REDEFINED_OP_FLAG")?,
                     STRING_REDEFINED_OP_FLAG => write!(f, "STRING_REDEFINED_OP_FLAG")?,
                     ARRAY_REDEFINED_OP_FLAG => write!(f, "ARRAY_REDEFINED_OP_FLAG")?,
                     HASH_REDEFINED_OP_FLAG => write!(f, "HASH_REDEFINED_OP_FLAG")?,
@@ -4112,9 +4113,15 @@ impl Function {
                 }
             }
             Insn::FixnumMod  { .. } => types::Fixnum,
-            Insn::FloatAdd   { .. } => types::Float,
-            Insn::FloatSub   { .. } => types::Float,
-            Insn::FloatMul   { .. } => types::Float,
+            Insn::FloatAdd   { recv, other, .. }
+            | Insn::FloatSub { recv, other, .. }
+            | Insn::FloatMul { recv, other, .. } => {
+                if self.is_a(*recv, types::Flonum) || self.is_a(*other, types::Flonum) {
+                    types::Float
+                } else {
+                    types::Float.union(types::Integer)
+                }
+            }
             Insn::FloatDiv   { .. } => types::Float,
             Insn::FloatToInt { .. } => types::Integer,
             Insn::FixnumEq   { .. } => types::BoolExact,
@@ -6330,13 +6337,66 @@ impl Function {
                     continue;
                 }
                 match resolved.insn(self) {
-                    &Insn::Send { recv, state, reason, .. } => {
+                    &Insn::Send { recv, cd, state, block: send_block, reason, .. } => {
                         // The fallback of a polymorphic dispatch sees receiver classes outside the profile.
                         if reason == SendPolymorphicFallback {
                             if let Some(summary) = self.profiles.as_ref().and_then(|profiles| self.polymorphic_summary(profiles, recv, state)) {
                                 if let Some(next_block) = self.try_send_direct_on_method_entry(block, insn_id, &summary, state) {
                                     block = next_block;
                                     continue;
+                                }
+                            }
+                        }
+                        if send_block.is_none() && reason != SendPolymorphicFallback {
+                            let ci = unsafe { (*cd).ci };
+                            let flags = unsafe { rb_vm_ci_flag(ci) };
+                            let mid = unsafe { vm_ci_mid(ci) };
+                            let bop = if flags & (VM_CALL_ARGS_SPLAT | VM_CALL_KW_SPLAT | VM_CALL_KWARG | VM_CALL_ARGS_BLOCKARG | VM_CALL_FORWARDING) == 0 {
+                                match mid {
+                                    m if m == ID!(plus) => Some(BOP_PLUS),
+                                    m if m == ID!(minus) => Some(BOP_MINUS),
+                                    m if m == ID!(mult) => Some(BOP_MULT),
+                                    m if m == ID!(lt) => Some(BOP_LT),
+                                    m if m == ID!(le) => Some(BOP_LE),
+                                    m if m == ID!(gt) => Some(BOP_GT),
+                                    m if m == ID!(ge) => Some(BOP_GE),
+                                    _ => None,
+                                }
+                            } else {
+                                None
+                            };
+                            if let Some(bop) = bop {
+                                let num_args = match resolved.insn(self) {
+                                    Insn::Send { args, .. } => args.to_vec(),
+                                    _ => vec![],
+                                };
+                                if let &[other] = num_args.as_slice() {
+                                    let flonum_or_fixnum = types::Flonum.union(types::Fixnum);
+                                    let pure_fixnum = self.likely_a(recv, types::Fixnum, state) && self.likely_a(other, types::Fixnum, state);
+                                    if !pure_fixnum
+                                        && self.likely_a(recv, flonum_or_fixnum, state)
+                                        && self.likely_a(other, flonum_or_fixnum, state)
+                                        && unsafe { rb_BASIC_OP_UNREDEFINED_P(bop, FLOAT_REDEFINED_OP_FLAG) }
+                                        && unsafe { rb_BASIC_OP_UNREDEFINED_P(bop, INTEGER_REDEFINED_OP_FLAG) } {
+                                        self.push_insn(block, Insn::PatchPoint { invariant: Invariant::BOPRedefined { klass: FLOAT_REDEFINED_OP_FLAG, bop }, state });
+                                        self.push_insn(block, Insn::PatchPoint { invariant: Invariant::BOPRedefined { klass: INTEGER_REDEFINED_OP_FLAG, bop }, state });
+                                        let recv = if self.is_a(recv, flonum_or_fixnum) { recv } else { self.guard_type_recompile(block, recv, flonum_or_fixnum, state, Recompile) };
+                                        let other = if self.is_a(other, flonum_or_fixnum) { other } else { self.guard_type_recompile(block, other, flonum_or_fixnum, state, Recompile) };
+                                        let replacement = match bop {
+                                            BOP_PLUS => self.push_insn(block, Insn::FloatAdd { recv, other, state }),
+                                            BOP_MINUS => self.push_insn(block, Insn::FloatSub { recv, other, state }),
+                                            BOP_MULT => self.push_insn(block, Insn::FloatMul { recv, other, state }),
+                                            BOP_LT => self.push_insn(block, Insn::CCall { cfunc: rb_zjit_num_lt as *const u8, recv, args: vec![other], name: mid, owner: unsafe { rb_cFloat }, return_type: types::BoolExact, elidable: true }),
+                                            BOP_LE => self.push_insn(block, Insn::CCall { cfunc: rb_zjit_num_le as *const u8, recv, args: vec![other], name: mid, owner: unsafe { rb_cFloat }, return_type: types::BoolExact, elidable: true }),
+                                            BOP_GT => self.push_insn(block, Insn::CCall { cfunc: rb_zjit_num_gt as *const u8, recv, args: vec![other], name: mid, owner: unsafe { rb_cFloat }, return_type: types::BoolExact, elidable: true }),
+                                            BOP_GE => self.push_insn(block, Insn::CCall { cfunc: rb_zjit_num_ge as *const u8, recv, args: vec![other], name: mid, owner: unsafe { rb_cFloat }, return_type: types::BoolExact, elidable: true }),
+                                            _ => unreachable!(),
+                                        };
+                                        self.count(block, Counter::inline_cfunc_optimized_send_count);
+                                        self.insn_types[replacement] = self.infer_type(replacement);
+                                        self.make_equal_to(insn_id, replacement);
+                                        continue;
+                                    }
                                 }
                             }
                         }
@@ -9773,11 +9833,13 @@ impl Function {
             }
             Insn::FloatAdd { recv, other, .. }
             | Insn::FloatSub { recv, other, .. }
-            | Insn::FloatMul { recv, other, .. }
-            | Insn::FloatDiv { recv, other, .. }
-            => {
+            | Insn::FloatMul { recv, other, .. } => {
+                let flonum_or_fixnum = types::Flonum.union(types::Fixnum);
+                self.assert_subtype(insn_id, recv, flonum_or_fixnum)?;
+                self.assert_subtype(insn_id, other, flonum_or_fixnum)
+            }
+            Insn::FloatDiv { recv, other, .. } => {
                 self.assert_subtype(insn_id, recv, types::Flonum)?;
-                // other can be Flonum or Fixnum (rb_float_plus etc. handle both)
                 self.assert_subtype(insn_id, other, types::Flonum.union(types::Fixnum))
             }
             Insn::FloatToInt { recv, .. } => {
@@ -11921,7 +11983,13 @@ fn add_iseq_to_hir(
                     let lengths = fun.caller_splat_lengths(call_info, recv, exit_id, &profiles);
                     let caller_splat_length = if lengths.len() == 1 { Some(lengths[0]) } else { None };
 
-                    if let Some(summary) = fun.polymorphic_send_summary(&profiles, recv, exit_id) {
+                    if let Some(summary) = fun.polymorphic_send_summary(&profiles, recv, exit_id)
+                        .filter(|s| {
+                            let is_num_op = matches!(opcode, YARVINSN_opt_plus | YARVINSN_opt_minus | YARVINSN_opt_mult | YARVINSN_opt_lt | YARVINSN_opt_le | YARVINSN_opt_gt | YARVINSN_opt_ge);
+                            let all_num = s.buckets().iter().filter(|pt| !pt.is_empty())
+                                .all(|pt| Type::from_profiled_type(*pt).is_subtype(types::Flonum.union(types::Fixnum)));
+                            !(is_num_op && all_num)
+                        }) {
                         let join_block = fun.new_block(insn_idx);
                         let join_param = fun.push_insn(join_block, Insn::Param);
                         let fallback_block = fun.new_block(insn_idx);

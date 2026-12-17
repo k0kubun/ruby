@@ -12548,11 +12548,13 @@ mod hir_opt_tests {
           v9:BasicObject = LoadArg :b@2
           Jump bb3(v7, v8, v9)
         bb3(v11:BasicObject, v12:BasicObject, v13:BasicObject):
-          PatchPoint MethodRedefined(Integer@0x1008, <@0x1010, cme:0x1018)
-          v28:Fixnum = GuardType v12, Fixnum recompile
-          v29:BasicObject = CCallWithFrame v28, :Integer#<@0x1040, v13
+          PatchPoint BOPRedefined(FLOAT_REDEFINED_OP_FLAG, BOP_LT)
+          PatchPoint BOPRedefined(INTEGER_REDEFINED_OP_FLAG, BOP_LT)
+          v28:Flonum|Fixnum = GuardType v12, Flonum|Fixnum recompile
+          v29:Flonum|Fixnum = GuardType v13, Flonum|Fixnum recompile
+          v30:BoolExact = CCall v28, :Float#<@0x1002, v29
           CheckInterrupts
-          Return v29
+          Return v30
         ");
     }
 
@@ -27703,10 +27705,11 @@ mod hir_opt_tests {
           v9:BasicObject = LoadArg :b@2
           Jump bb3(v7, v8, v9)
         bb3(v11:BasicObject, v12:BasicObject, v13:BasicObject):
-          PatchPoint MethodRedefined(Float@0x1008, +@0x1010, cme:0x1018)
-          v28:Flonum = GuardType v12, Flonum recompile
-          v29:Flonum = GuardType v13, Flonum recompile
-          v30:Float = FloatAdd v28, v29
+          PatchPoint BOPRedefined(FLOAT_REDEFINED_OP_FLAG, BOP_PLUS)
+          PatchPoint BOPRedefined(INTEGER_REDEFINED_OP_FLAG, BOP_PLUS)
+          v28:Flonum|Fixnum = GuardType v12, Flonum|Fixnum recompile
+          v29:Flonum|Fixnum = GuardType v13, Flonum|Fixnum recompile
+          v30:Float|Integer = FloatAdd v28, v29
           CheckInterrupts
           Return v30
         ");
@@ -27734,10 +27737,11 @@ mod hir_opt_tests {
           v9:BasicObject = LoadArg :b@2
           Jump bb3(v7, v8, v9)
         bb3(v11:BasicObject, v12:BasicObject, v13:BasicObject):
-          PatchPoint MethodRedefined(Float@0x1008, *@0x1010, cme:0x1018)
-          v28:Flonum = GuardType v12, Flonum recompile
-          v29:Flonum = GuardType v13, Flonum recompile
-          v30:Float = FloatMul v28, v29
+          PatchPoint BOPRedefined(FLOAT_REDEFINED_OP_FLAG, BOP_MULT)
+          PatchPoint BOPRedefined(INTEGER_REDEFINED_OP_FLAG, BOP_MULT)
+          v28:Flonum|Fixnum = GuardType v12, Flonum|Fixnum recompile
+          v29:Flonum|Fixnum = GuardType v13, Flonum|Fixnum recompile
+          v30:Float|Integer = FloatMul v28, v29
           CheckInterrupts
           Return v30
         ");
@@ -27765,10 +27769,11 @@ mod hir_opt_tests {
           v9:BasicObject = LoadArg :b@2
           Jump bb3(v7, v8, v9)
         bb3(v11:BasicObject, v12:BasicObject, v13:BasicObject):
-          PatchPoint MethodRedefined(Float@0x1008, -@0x1010, cme:0x1018)
-          v28:Flonum = GuardType v12, Flonum recompile
-          v29:Flonum = GuardType v13, Flonum recompile
-          v30:Float = FloatSub v28, v29
+          PatchPoint BOPRedefined(FLOAT_REDEFINED_OP_FLAG, BOP_MINUS)
+          PatchPoint BOPRedefined(INTEGER_REDEFINED_OP_FLAG, BOP_MINUS)
+          v28:Flonum|Fixnum = GuardType v12, Flonum|Fixnum recompile
+          v29:Flonum|Fixnum = GuardType v13, Flonum|Fixnum recompile
+          v30:Float|Integer = FloatSub v28, v29
           CheckInterrupts
           Return v30
         ");
@@ -27798,7 +27803,7 @@ mod hir_opt_tests {
         bb3(v11:BasicObject, v12:BasicObject, v13:BasicObject):
           PatchPoint MethodRedefined(Float@0x1008, /@0x1010, cme:0x1018)
           v30:Flonum = GuardType v12, Flonum recompile
-          v31:Flonum = GuardType v13, Flonum recompile
+          v31:Flonum|Fixnum = GuardType v13, Flonum|Fixnum recompile
           v32:Float = FloatDiv v30, v31
           PatchPoint NoEPEscape(test)
           CheckInterrupts
@@ -27857,10 +27862,11 @@ mod hir_opt_tests {
           v9:BasicObject = LoadArg :b@2
           Jump bb3(v7, v8, v9)
         bb3(v11:BasicObject, v12:BasicObject, v13:BasicObject):
-          PatchPoint MethodRedefined(Float@0x1008, *@0x1010, cme:0x1018)
-          v28:Flonum = GuardType v12, Flonum recompile
-          v29:Fixnum = GuardType v13, Fixnum recompile
-          v30:Float = FloatMul v28, v29
+          PatchPoint BOPRedefined(FLOAT_REDEFINED_OP_FLAG, BOP_MULT)
+          PatchPoint BOPRedefined(INTEGER_REDEFINED_OP_FLAG, BOP_MULT)
+          v28:Flonum|Fixnum = GuardType v12, Flonum|Fixnum recompile
+          v29:Flonum|Fixnum = GuardType v13, Flonum|Fixnum recompile
+          v30:Float|Integer = FloatMul v28, v29
           CheckInterrupts
           Return v30
         ");
@@ -27901,10 +27907,11 @@ mod hir_opt_tests {
           v9:BasicObject = LoadArg :b@2
           Jump bb3(v7, v8, v9)
         bb3(v11:BasicObject, v12:BasicObject, v13:BasicObject):
-          PatchPoint MethodRedefined(Float@0x1008, *@0x1010, cme:0x1018)
-          v28:Flonum = GuardType v12, Flonum recompile
-          v29:Flonum = GuardType v13, Flonum recompile
-          v30:Float = FloatMul v28, v29
+          PatchPoint BOPRedefined(FLOAT_REDEFINED_OP_FLAG, BOP_MULT)
+          PatchPoint BOPRedefined(INTEGER_REDEFINED_OP_FLAG, BOP_MULT)
+          v28:Flonum|Fixnum = GuardType v12, Flonum|Fixnum recompile
+          v29:Flonum|Fixnum = GuardType v13, Flonum|Fixnum recompile
+          v30:Float|Integer = FloatMul v28, v29
           CheckInterrupts
           Return v30
 
@@ -27968,10 +27975,11 @@ mod hir_opt_tests {
           v9:BasicObject = LoadArg :b@2
           Jump bb3(v7, v8, v9)
         bb3(v11:BasicObject, v12:BasicObject, v13:BasicObject):
-          PatchPoint MethodRedefined(Float@0x1008, *@0x1010, cme:0x1018)
-          v28:Flonum = GuardType v12, Flonum recompile
-          v29:Flonum = GuardType v13, Flonum recompile
-          v30:Float = FloatMul v28, v29
+          PatchPoint BOPRedefined(FLOAT_REDEFINED_OP_FLAG, BOP_MULT)
+          PatchPoint BOPRedefined(INTEGER_REDEFINED_OP_FLAG, BOP_MULT)
+          v28:Flonum|Fixnum = GuardType v12, Flonum|Fixnum recompile
+          v29:Flonum|Fixnum = GuardType v13, Flonum|Fixnum recompile
+          v30:Float|Integer = FloatMul v28, v29
           CheckInterrupts
           Return v30
 
@@ -28000,25 +28008,26 @@ mod hir_opt_tests {
           CondBranchHasType v12, Flonum, bb8(), bb5()
         bb8():
           v28:Flonum = RefineType v12, Flonum
-          PatchPoint MethodRedefined(Float@0x1008, *@0x1010, cme:0x1018)
-          v45:Flonum = GuardType v13, Flonum recompile
-          v46:Float = FloatMul v28, v45
-          Jump bb4(v46)
+          PatchPoint BOPRedefined(FLOAT_REDEFINED_OP_FLAG, BOP_MULT)
+          PatchPoint BOPRedefined(INTEGER_REDEFINED_OP_FLAG, BOP_MULT)
+          v44:Flonum|Fixnum = GuardType v13, Flonum|Fixnum recompile
+          v45:Float = FloatMul v28, v44
+          Jump bb4(v45)
         bb5():
           PatchPoint MethodRedefined(Float@0x1008, *@0x1010, cme:0x1018)
-          v48:StaticSymbol[:*] = Const Value(VALUE(0x1048))
-          v49:RubyValue = CCall v12, :rb_zjit_cached_cme@0x1050, v48
-          v50:CallableMethodEntry[VALUE(0x1018)] = Const Value(VALUE(0x1018))
-          v51:CBool = IsBitEqual v49, v50
-          CondBranch v51, bb10(), bb11()
+          v47:StaticSymbol[:*] = Const Value(VALUE(0x1048))
+          v48:RubyValue = CCall v12, :rb_zjit_cached_cme@0x1050, v47
+          v49:CallableMethodEntry[VALUE(0x1018)] = Const Value(VALUE(0x1018))
+          v50:CBool = IsBitEqual v48, v49
+          CondBranch v50, bb10(), bb11()
         bb10():
-          v55:BasicObject = CCallWithFrame v12, :Float#*@0x1040, v13
-          Jump bb12(v55)
+          v54:BasicObject = CCallWithFrame v12, :Float#*@0x1040, v13
+          Jump bb12(v54)
         bb11():
-          v57:BasicObject = Send v12, :*, v13 # SendFallbackReason: Send: receiver class doesn't call the profiled method
-          Jump bb12(v57)
-        bb12(v59:BasicObject):
-          Jump bb4(v59)
+          v56:BasicObject = Send v12, :*, v13 # SendFallbackReason: Send: receiver class doesn't call the profiled method
+          Jump bb12(v56)
+        bb12(v58:BasicObject):
+          Jump bb4(v58)
         bb4(v20:BasicObject):
           CheckInterrupts
           Return v20
@@ -28377,7 +28386,7 @@ mod hir_opt_tests {
           v8:BasicObject = LoadArg :x@1
           Jump bb3(v7, v8)
         bb3(v11:HeapBasicObject, v12:BasicObject):
-          v94:NilClass = Const Value(nil)
+          v74:NilClass = Const Value(nil)
           v17:Fixnum[1] = Const Value(1)
           v20:CShape = LoadField v11, :shape_id@0x1001
           v21:CShape[0x1002] = Const CShape(0x1002)
@@ -28401,40 +28410,23 @@ mod hir_opt_tests {
         bb4():
           PatchPoint NoEPEscape(f)
           v43:Fixnum[1] = Const Value(1)
-          CondBranchHasType v12, Fixnum, bb11(), bb12()
-        bb11():
-          v49:Fixnum = RefineType v12, Fixnum
           PatchPoint MethodRedefined(Integer@0x1008, +@0x1010, cme:0x1018)
-          v85:Fixnum = FixnumAdd v49, v43
-          Jump bb9(v85)
-        bb12():
-          CondBranchHasType v12, Flonum, bb13(), bb10()
-        bb13():
-          v54:Flonum = RefineType v12, Flonum
-          PatchPoint MethodRedefined(Float@0x1040, +@0x1010, cme:0x1048)
-          v89:Float = FloatAdd v54, v43
-          Jump bb9(v89)
+          v72:Fixnum = GuardType v12, Fixnum recompile
+          v73:Fixnum = FixnumAdd v72, v43
+          v53:CShape = LoadField v11, :shape_id@0x1001
+          v54:CShape[0x1002] = Const CShape(0x1002)
+          v55:CBool = IsBitEqual v53, v54
+          CondBranch v55, bb10(), bb11()
         bb10():
-          PatchPoint MethodRedefined(Integer@0x1008, +@0x1010, cme:0x1018)
-          v92:Fixnum = GuardType v12, Fixnum recompile
-          v93:Fixnum = FixnumAdd v92, v43
-          Jump bb9(v93)
-        bb9(v46:Float|Fixnum):
-          v65:CShape = LoadField v11, :shape_id@0x1001
-          v66:CShape[0x1002] = Const CShape(0x1002)
-          v67:CBool = IsBitEqual v65, v66
-          CondBranch v67, bb15(), bb16()
-        bb15():
-          StoreField v11, :@a@0x1003, v46
-          WriteBarrier v11, v46
-          Jump bb14()
-        bb16():
-          SetIvar v11, :@a, v46
-          Jump bb14()
-        bb14():
+          StoreField v11, :@a@0x1003, v73
+          Jump bb9()
+        bb11():
+          SetIvar v11, :@a, v73
+          Jump bb9()
+        bb9():
           PatchPoint NoEPEscape(f)
           CheckInterrupts
-          Return v46
+          Return v73
         ");
     }
 

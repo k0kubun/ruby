@@ -595,6 +595,74 @@ rb_zjit_weak_references_new(void)
     return obj;
 }
 
+VALUE rb_integer_float_cmp(VALUE x, VALUE y);
+VALUE rb_int_plus(VALUE x, VALUE y);
+VALUE rb_int_minus(VALUE x, VALUE y);
+VALUE rb_int_mul(VALUE x, VALUE y);
+
+static inline bool
+zjit_fixnum_exact_double_p(long v)
+{
+    return v >= -(1L << 53) && v <= (1L << 53);
+}
+
+#define DEFINE_ZJIT_NUM_RELOP(name, op) \
+VALUE \
+rb_zjit_num_##name(VALUE x, VALUE y) \
+{ \
+    if (FLONUM_P(x)) { \
+        double a = RFLOAT_VALUE(x); \
+        if (FLONUM_P(y)) { \
+            return RBOOL(a op RFLOAT_VALUE(y)); \
+        } \
+        long v = FIX2LONG(y); \
+        if (LIKELY(zjit_fixnum_exact_double_p(v))) { \
+            return RBOOL(a op (double)v); \
+        } \
+        VALUE rel = rb_integer_float_cmp(y, x); \
+        return FIXNUM_P(rel) ? RBOOL((-FIX2LONG(rel)) op 0) : Qfalse; \
+    } \
+    if (FIXNUM_P(y)) { \
+        return RBOOL(FIX2LONG(x) op FIX2LONG(y)); \
+    } \
+    long v = FIX2LONG(x); \
+    double b = RFLOAT_VALUE(y); \
+    if (LIKELY(zjit_fixnum_exact_double_p(v))) { \
+        return RBOOL((double)v op b); \
+    } \
+    VALUE rel = rb_integer_float_cmp(x, y); \
+    return FIXNUM_P(rel) ? RBOOL(FIX2LONG(rel) op 0) : Qfalse; \
+}
+
+DEFINE_ZJIT_NUM_RELOP(lt, <)
+DEFINE_ZJIT_NUM_RELOP(le, <=)
+DEFINE_ZJIT_NUM_RELOP(gt, >)
+DEFINE_ZJIT_NUM_RELOP(ge, >=)
+
+VALUE
+rb_zjit_num_add(VALUE x, VALUE y)
+{
+    if (FLONUM_P(x)) return rb_float_plus(x, y);
+    if (FLONUM_P(y)) return rb_float_plus(y, x);
+    return rb_int_plus(x, y);
+}
+
+VALUE
+rb_zjit_num_sub(VALUE x, VALUE y)
+{
+    if (FLONUM_P(x)) return rb_float_minus(x, y);
+    if (FLONUM_P(y)) return DBL2NUM((double)FIX2LONG(x) - RFLOAT_VALUE(y));
+    return rb_int_minus(x, y);
+}
+
+VALUE
+rb_zjit_num_mul(VALUE x, VALUE y)
+{
+    if (FLONUM_P(x)) return rb_float_mul(x, y);
+    if (FLONUM_P(y)) return rb_float_mul(y, x);
+    return rb_int_mul(x, y);
+}
+
 VALUE rb_nil_to_s(VALUE obj);
 VALUE rb_true_to_s(VALUE obj);
 VALUE rb_false_to_s(VALUE obj);
