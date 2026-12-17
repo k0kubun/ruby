@@ -2109,6 +2109,8 @@ pub type zjit_string_flags = u32;
 pub struct rb_zjit_runtime_offsets {
     pub ractor_newobj_cache: i32,
     pub ractor_objspace: i32,
+    pub rclass_superclass_depth: i32,
+    pub rclass_superclasses: i32,
 }
 pub const RSTRUCT_EMBED_LEN_MASK: ruby_rstruct_flags = 1040384;
 pub const RSTRUCT_EMBED_LEN_SHIFT: ruby_rstruct_flags = 13;
@@ -2512,6 +2514,12 @@ unsafe extern "C" {
     pub fn rb_zjit_iseq_cref_rebound_p(iseq: *const rb_iseq_t) -> bool;
     pub fn rb_zjit_cref_may_search_class_p(cref: *const rb_cref_t, klass: VALUE) -> bool;
     pub fn rb_zjit_weak_references_new() -> VALUE;
+    pub fn rb_zjit_class_superclass_depth(klass: VALUE) -> u16;
+    pub fn rb_zjit_class_super(klass: VALUE) -> VALUE;
+    pub fn rb_zjit_class_has_method_override_p(superclass: VALUE, mid: ID) -> bool;
+    pub fn rb_zjit_common_superclass(classes: *const VALUE, count: usize) -> VALUE;
+    pub fn rb_zjit_widen_superclass(klass: VALUE, mid: ID) -> VALUE;
+    pub fn rb_zjit_class_is_immediate_ancestor_p(klass: VALUE) -> bool;
     pub fn rb_nil_to_s(obj: VALUE) -> VALUE;
     pub fn rb_true_to_s(obj: VALUE) -> VALUE;
     pub fn rb_false_to_s(obj: VALUE) -> VALUE;

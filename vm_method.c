@@ -514,6 +514,7 @@ clear_method_cache_by_id_in_class(VALUE klass, ID mid)
 
     RB_VM_LOCKING() {
         rb_vm_barrier();
+        rb_zjit_method_cache_clear(klass, mid);
 
         // subclasses is non-zero if klass has ever had a subclass,
         // including a singleton class.

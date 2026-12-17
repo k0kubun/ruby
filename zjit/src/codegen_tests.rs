@@ -12506,6 +12506,37 @@ fn test_regression_stub_frame_block_code_cleared_for_gc() {
 }
 
 #[test]
+fn test_widened_superclass_and_is_a() {
+    assert_snapshot!(inspect(r#"
+        class Base
+          def self.tag = :base
+          def self.flag = false
+          def greet = :base
+        end
+        module FlagMod
+          def flag = true
+        end
+        class A < Base; end
+        class B < Base; extend FlagMod; end
+        class C < Base; end
+        class D < Base; end
+        class E < Base; end
+        def call_greet(x) = x.greet
+        def call_tag(k) = k.tag
+        def call_flag(k) = k.flag
+        def check_base(x) = x.is_a?(Base)
+        objs = [A.new, B.new, C.new, D.new, E.new]
+        r1 = objs.map { |o| call_greet(o) }
+        r2 = [A, B, C, D, E].map { |k| call_tag(k) }
+        r3 = [A, B, C, D, E].map { |k| call_flag(k) }
+        r4 = [A.new, B.new, :sym, "str", nil, false, true, 42, Object.new].map { |x| check_base(x) }
+        class C; def greet = :c; end
+        r5 = objs.map { |o| call_greet(o) }
+        [r1, r2, r3, r4, r5]
+    "#), @"[[:base, :base, :base, :base, :base], [:base, :base, :base, :base, :base], [false, true, false, false, false], [true, true, false, false, false, false, false, false, false], [:base, :base, :c, :base, :base]]");
+}
+
+#[test]
 fn test_string_setbyte_chilled_literal() {
     assert_snapshot!(inspect(r#"
         Warning[:deprecated] = true
