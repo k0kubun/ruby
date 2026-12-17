@@ -790,6 +790,10 @@ fn gen_insn(cb: &mut CodeBlock, jit: &mut JITState, asm: &mut Assembler, functio
         Insn::FloatMul { recv, other, state } => gen_float_mul(asm, opnd!(recv), opnd!(other), &function.frame_state(*state)),
         Insn::FloatDiv { recv, other, state } => gen_float_div(asm, opnd!(recv), opnd!(other), &function.frame_state(*state)),
         Insn::FloatToInt { recv, state } => gen_float_to_int(asm, opnd!(recv), &function.frame_state(*state)),
+        Insn::FlonumLt { left, right } => gen_flonum_lt(asm, opnd!(left), opnd!(right)),
+        Insn::FlonumLe { left, right } => gen_flonum_le(asm, opnd!(left), opnd!(right)),
+        Insn::FlonumGt { left, right } => gen_flonum_gt(asm, opnd!(left), opnd!(right)),
+        Insn::FlonumGe { left, right } => gen_flonum_ge(asm, opnd!(left), opnd!(right)),
         Insn::FixnumEq { left, right } => gen_fixnum_eq(asm, opnd!(left), opnd!(right)),
         Insn::FixnumLt { left, right } => gen_fixnum_lt(asm, opnd!(left), opnd!(right)),
         Insn::FixnumLe { left, right } => gen_fixnum_le(asm, opnd!(left), opnd!(right)),
@@ -3136,6 +3140,63 @@ fn gen_float_div(asm: &mut Assembler, recv: lir::Opnd, other: lir::Opnd, state: 
 fn gen_float_to_int(asm: &mut Assembler, recv: lir::Opnd, state: &FrameState) -> lir::Opnd {
     gen_prepare_leaf_call_with_gc(asm, state);
     asm_ccall!(asm, rb_flo_to_i, recv)
+}
+
+/// Map a 64-bit Flonum VALUE to a strictly order-preserving signed 64-bit integer.
+/// Flonums are finite, non-NaN, and never -0.0: bits 63..3 store rotated exponent+mantissa
+/// (with bit 63 inverted relative to magnitude, and +0.0 == 0x8000_0000_0000_0002) and
+/// bit 2 is the IEEE-754 sign bit. Shifting right logically by 3 and flipping bit 60 gives
+/// an unsigned 61-bit magnitude key (0 for +0.0); XORing with the sign mask yields a signed
+/// 64-bit integer satisfying `a < b <=> key(a) < key(b)`.
+fn gen_flonum_order_key(asm: &mut Assembler, val: lir::Opnd) -> lir::Opnd {
+    if let Opnd::Value(v) = val {
+        let bits = v.as_u64();
+        let mag = (bits >> 3) ^ 0x1000_0000_0000_0000;
+        let sign_mask = if (bits & 4) != 0 { u64::MAX } else { 0 };
+        return Opnd::Imm((mag ^ sign_mask) as i64);
+    }
+    let shifted = asm.urshift(val, Opnd::UImm(3));
+    let mag = asm.xor(shifted, Opnd::UImm(0x1000_0000_0000_0000));
+    let sign_top = asm.lshift(val, Opnd::UImm(61));
+    let sign_mask = asm.rshift(sign_top, Opnd::UImm(63));
+    asm.xor(mag, sign_mask)
+}
+
+fn gen_flonum_cmp(
+    asm: &mut Assembler,
+    left: lir::Opnd,
+    right: lir::Opnd,
+    const_cmp: fn(i64, i64) -> bool,
+    emit_csel: fn(&mut Assembler) -> lir::Opnd,
+) -> lir::Opnd {
+    let lk = gen_flonum_order_key(asm, left);
+    let rk = gen_flonum_order_key(asm, right);
+    if let (Opnd::Imm(l), Opnd::Imm(r)) = (lk, rk) {
+        return Opnd::Value(if const_cmp(l, r) { Qtrue } else { Qfalse });
+    }
+    let lk = if matches!(lk, Opnd::Imm(_)) { asm.load(lk) } else { lk };
+    asm.cmp(lk, rk);
+    emit_csel(asm)
+}
+
+/// Compile Flonum < Flonum
+fn gen_flonum_lt(asm: &mut Assembler, left: lir::Opnd, right: lir::Opnd) -> lir::Opnd {
+    gen_flonum_cmp(asm, left, right, |l, r| l < r, |asm| asm.csel_l(Qtrue.into(), Qfalse.into()))
+}
+
+/// Compile Flonum <= Flonum
+fn gen_flonum_le(asm: &mut Assembler, left: lir::Opnd, right: lir::Opnd) -> lir::Opnd {
+    gen_flonum_cmp(asm, left, right, |l, r| l <= r, |asm| asm.csel_le(Qtrue.into(), Qfalse.into()))
+}
+
+/// Compile Flonum > Flonum
+fn gen_flonum_gt(asm: &mut Assembler, left: lir::Opnd, right: lir::Opnd) -> lir::Opnd {
+    gen_flonum_cmp(asm, left, right, |l, r| l > r, |asm| asm.csel_g(Qtrue.into(), Qfalse.into()))
+}
+
+/// Compile Flonum >= Flonum
+fn gen_flonum_ge(asm: &mut Assembler, left: lir::Opnd, right: lir::Opnd) -> lir::Opnd {
+    gen_flonum_cmp(asm, left, right, |l, r| l >= r, |asm| asm.csel_ge(Qtrue.into(), Qfalse.into()))
 }
 
 /// Compile Fixnum == Fixnum

@@ -297,6 +297,10 @@ pub fn init() -> Annotations {
     annotate!(rb_cFloat, "to_i", inline_float_to_i);
     annotate!(rb_cFloat, "to_int", inline_float_to_i);
     annotate!(rb_cFloat, "==", inline_float_eq);
+    annotate!(rb_cFloat, "<", inline_float_lt);
+    annotate!(rb_cFloat, "<=", inline_float_le);
+    annotate!(rb_cFloat, ">", inline_float_gt);
+    annotate!(rb_cFloat, ">=", inline_float_ge);
     annotate!(rb_cString, "to_s", inline_string_to_s, types::StringExact);
     annotate!(rb_cString, "to_sym", inline_string_to_sym, types::Symbol);
     annotate!(rb_cString, "freeze", inline_freeze);
@@ -893,7 +897,7 @@ fn inline_float_to_i(fun: &mut hir::Function, block: hir::BlockId, recv: hir::In
     None
 }
 
-fn inline_float_eq(fun: &mut hir::Function, block: hir::BlockId, _recv: hir::InsnId, args: &[hir::InsnId], state: hir::InsnId) -> Option<hir::InsnId> {
+fn inline_float_eq(fun: &mut hir::Function, block: hir::BlockId, recv: hir::InsnId, args: &[hir::InsnId], state: hir::InsnId) -> Option<hir::InsnId> {
     let &[other] = args else { return None; };
     // Heuristic: Objects get compared to nil a lot, so we can optimize that case:
     // * `Float#==` (`rb_float_equal`) checks if the other object is not `Integer`/`Float`, and, if not,
@@ -913,7 +917,57 @@ fn inline_float_eq(fun: &mut hir::Function, block: hir::BlockId, _recv: hir::Ins
         && fun.assume_expected_cfunc(block, unsafe { rb_cFalseClass }, ID!(eq), rb_obj_equal as _, state) {
         return Some(fun.push_insn(block, hir::Insn::Const { val: hir::Const::Value(Qfalse) }));
     }
+    // Every Flonum is finite, non-NaN, and never -0.0, so two Flonums are equal
+    // iff their tagged bit patterns are identical.
+    if unsafe { rb_BASIC_OP_UNREDEFINED_P(BOP_EQ, FLOAT_REDEFINED_OP_FLAG) }
+        && fun.likely_a(recv, types::Flonum, state)
+        && fun.likely_a(other, types::Flonum, state) {
+        let left = coerce_float_op_operand(fun, block, recv, types::Flonum, state);
+        let right = coerce_float_op_operand(fun, block, other, types::Flonum, state);
+        let c_result = fun.push_insn(block, hir::Insn::IsBitEqual { left, right });
+        return Some(fun.push_insn(block, hir::Insn::BoxBool { val: c_result }));
+    }
     None
+}
+
+fn try_inline_flonum_cmp(
+    fun: &mut hir::Function,
+    block: hir::BlockId,
+    f: &dyn Fn(hir::InsnId, hir::InsnId) -> hir::Insn,
+    bop: u32,
+    left: hir::InsnId,
+    right: hir::InsnId,
+    state: hir::InsnId,
+) -> Option<hir::InsnId> {
+    if !unsafe { rb_BASIC_OP_UNREDEFINED_P(bop, FLOAT_REDEFINED_OP_FLAG) } {
+        return None;
+    }
+    if fun.likely_a(left, types::Flonum, state) && fun.likely_a(right, types::Flonum, state) {
+        let left = coerce_float_op_operand(fun, block, left, types::Flonum, state);
+        let right = coerce_float_op_operand(fun, block, right, types::Flonum, state);
+        return Some(fun.push_insn(block, f(left, right)));
+    }
+    None
+}
+
+fn inline_float_lt(fun: &mut hir::Function, block: hir::BlockId, recv: hir::InsnId, args: &[hir::InsnId], state: hir::InsnId) -> Option<hir::InsnId> {
+    let &[other] = args else { return None; };
+    try_inline_flonum_cmp(fun, block, &|left, right| hir::Insn::FlonumLt { left, right }, BOP_LT, recv, other, state)
+}
+
+fn inline_float_le(fun: &mut hir::Function, block: hir::BlockId, recv: hir::InsnId, args: &[hir::InsnId], state: hir::InsnId) -> Option<hir::InsnId> {
+    let &[other] = args else { return None; };
+    try_inline_flonum_cmp(fun, block, &|left, right| hir::Insn::FlonumLe { left, right }, BOP_LE, recv, other, state)
+}
+
+fn inline_float_gt(fun: &mut hir::Function, block: hir::BlockId, recv: hir::InsnId, args: &[hir::InsnId], state: hir::InsnId) -> Option<hir::InsnId> {
+    let &[other] = args else { return None; };
+    try_inline_flonum_cmp(fun, block, &|left, right| hir::Insn::FlonumGt { left, right }, BOP_GT, recv, other, state)
+}
+
+fn inline_float_ge(fun: &mut hir::Function, block: hir::BlockId, recv: hir::InsnId, args: &[hir::InsnId], state: hir::InsnId) -> Option<hir::InsnId> {
+    let &[other] = args else { return None; };
+    try_inline_flonum_cmp(fun, block, &|left, right| hir::Insn::FlonumGe { left, right }, BOP_GE, recv, other, state)
 }
 
 fn try_inline_fixnum_op(fun: &mut hir::Function, block: hir::BlockId, f: &dyn Fn(hir::InsnId, hir::InsnId) -> hir::Insn, bop: u32, left: hir::InsnId, right: hir::InsnId, state: hir::InsnId) -> Option<hir::InsnId> {

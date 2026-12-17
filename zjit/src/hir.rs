@@ -1424,6 +1424,11 @@ pub enum Insn {
     FloatDiv  { recv: InsnId, other: InsnId, state: InsnId },
     /// Float#to_i: truncate float to integer via rb_jit_flo_to_i
     FloatToInt { recv: InsnId, state: InsnId },
+    /// Flonum comparisons: inline integer-order comparison on 64-bit Flonum VALUEs
+    FlonumLt  { left: InsnId, right: InsnId },
+    FlonumLe  { left: InsnId, right: InsnId },
+    FlonumGt  { left: InsnId, right: InsnId },
+    FlonumGe  { left: InsnId, right: InsnId },
 
     AnyToString { val: InsnId, state: InsnId },
     /// Convert a Fixnum to a String with rb_fix_to_s(), which shares frozen strings for 0..9
@@ -1654,6 +1659,10 @@ macro_rules! for_each_operand_impl {
             | Insn::FixnumGt { left, right }
             | Insn::FixnumGe { left, right }
             | Insn::FixnumEq { left, right }
+            | Insn::FlonumLt { left, right }
+            | Insn::FlonumLe { left, right }
+            | Insn::FlonumGt { left, right }
+            | Insn::FlonumGe { left, right }
             | Insn::FixnumAnd { left, right }
             | Insn::FixnumOr { left, right }
             | Insn::FixnumXor { left, right }
@@ -2089,6 +2098,10 @@ impl Insn {
             Insn::FloatMul { .. } => effects::Any,
             Insn::FloatDiv { .. } => effects::Any,
             Insn::FloatToInt { .. } => effects::Any,
+            Insn::FlonumLt { .. } => effects::Empty,
+            Insn::FlonumLe { .. } => effects::Empty,
+            Insn::FlonumGt { .. } => effects::Empty,
+            Insn::FlonumGe { .. } => effects::Empty,
             Insn::FixnumEq { .. } => effects::Empty,
             Insn::FixnumLt { .. } => effects::Empty,
             Insn::FixnumLe { .. } => effects::Empty,
@@ -2522,6 +2535,10 @@ impl<'a> std::fmt::Display for InsnPrinter<'a> {
             Insn::FloatMul   { recv, other, .. } => { write!(f, "FloatMul {recv}, {other}") },
             Insn::FloatDiv   { recv, other, .. } => { write!(f, "FloatDiv {recv}, {other}") },
             Insn::FloatToInt { recv, .. } => { write!(f, "FloatToInt {recv}") },
+            Insn::FlonumLt   { left, right } => { write!(f, "FlonumLt {left}, {right}") },
+            Insn::FlonumLe   { left, right } => { write!(f, "FlonumLe {left}, {right}") },
+            Insn::FlonumGt   { left, right } => { write!(f, "FlonumGt {left}, {right}") },
+            Insn::FlonumGe   { left, right } => { write!(f, "FlonumGe {left}, {right}") },
             Insn::FixnumEq   { left, right, .. } => { write!(f, "FixnumEq {left}, {right}") },
             Insn::FixnumLt   { left, right, .. } => { write!(f, "FixnumLt {left}, {right}") },
             Insn::FixnumLe   { left, right, .. } => { write!(f, "FixnumLe {left}, {right}") },
@@ -4054,6 +4071,10 @@ impl Function {
             Insn::FloatMul   { .. } => types::Float,
             Insn::FloatDiv   { .. } => types::Float,
             Insn::FloatToInt { .. } => types::Integer,
+            Insn::FlonumLt   { .. } => types::BoolExact,
+            Insn::FlonumLe   { .. } => types::BoolExact,
+            Insn::FlonumGt   { .. } => types::BoolExact,
+            Insn::FlonumGe   { .. } => types::BoolExact,
             Insn::FixnumEq   { .. } => types::BoolExact,
             Insn::FixnumLt   { .. } => types::BoolExact,
             Insn::FixnumLe   { .. } => types::BoolExact,
@@ -9025,6 +9046,13 @@ impl Function {
             }
             Insn::FloatToInt { recv, .. } => {
                 self.assert_subtype(insn_id, recv, types::Flonum)
+            }
+            Insn::FlonumLt { left, right }
+            | Insn::FlonumLe { left, right }
+            | Insn::FlonumGt { left, right }
+            | Insn::FlonumGe { left, right } => {
+                self.assert_subtype(insn_id, left, types::Flonum)?;
+                self.assert_subtype(insn_id, right, types::Flonum)
             }
             Insn::FixnumLShift { left, right, .. }
             | Insn::FixnumRShift { left, right, .. } => {

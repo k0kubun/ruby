@@ -12519,3 +12519,48 @@ fn test_string_setbyte_chilled_literal() {
         $labels
     "#), @r#"["String#setbyte", "Object#set_b"]"#);
 }
+
+#[test]
+fn test_flonum_comparisons() {
+    assert_snapshot!(inspect(r#"
+        def cmp_all(a, b)
+          [a < b, a <= b, a > b, a >= b, a == b]
+        end
+        def cmp_const(a)
+          [a < 0.0, a <= 0.0, a > 0.0, a >= 0.0, a == 0.0]
+        end
+        # Warmup with Flonums so all ops specialize on Flonum.
+        cmp_all(0.5, 1.5)
+        cmp_all(1.5, 0.5)
+        cmp_const(0.5)
+        cmp_const(-0.5)
+
+        min_neg = [0xB000_0000_0000_0000].pack("Q").unpack1("d")
+        min_pos = [0x3000_0000_0000_0001].pack("Q").unpack1("d")
+        max_pos = [0x4FFF_FFFF_FFFF_FFFF].pack("Q").unpack1("d")
+        max_neg = [0xCFFF_FFFF_FFFF_FFFF].pack("Q").unpack1("d")
+        vals = [max_neg, -10.5, -2.0, -1.0, -0.5, min_neg, 0.0, min_pos, 0.5, 1.0, 2.0, 10.5, max_pos]
+        ok = true
+        vals.each do |a|
+          vals.each do |b|
+            got = cmp_all(a, b)
+            exp = [a.send(:<, b), a.send(:<=, b), a.send(:>, b), a.send(:>=, b), a.send(:==, b)]
+            ok = false if got != exp
+          end
+          got_c = cmp_const(a)
+          exp_c = [a.send(:<, 0.0), a.send(:<=, 0.0), a.send(:>, 0.0), a.send(:>=, 0.0), a.send(:==, 0.0)]
+          ok = false if got_c != exp_c
+        end
+
+        # Verify HeapFloat (-0.0, NaN, Inf, huge) and Fixnum fall back cleanly.
+        fallbacks = [
+          cmp_all(0.0, -0.0),
+          cmp_all(1.0, Float::NAN),
+          cmp_all(1.0, Float::INFINITY),
+          cmp_all(1.0, -Float::INFINITY),
+          cmp_all(1.0, 1e200),
+          cmp_all(1.0, 1),
+        ]
+        [ok, fallbacks]
+    "#), @"[true, [[false, true, false, true, true], [false, false, false, false, false], [true, true, false, false, false], [false, false, true, true, false], [true, true, false, false, false], [false, true, false, true, true]]]");
+}
