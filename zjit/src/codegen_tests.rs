@@ -12519,3 +12519,38 @@ fn test_string_setbyte_chilled_literal() {
         $labels
     "#), @r#"["String#setbyte", "Object#set_b"]"#);
 }
+
+#[test]
+fn test_string_setbyte_inline() {
+    assert_snapshot!(inspect(r#"
+        def setb(s, i, v)
+          s.setbyte(i, v)
+        end
+        # Warm up on both embedded and heap strings
+        e = String.new("abcd")
+        h = String.new("a" * 2000)
+        2.times { setb(e, 0, 65); setb(h, 0, 65) }
+
+        # Embedded string: positive/negative index, value > 255 & negative value masking
+        e2 = String.new("abcd")
+        r1 = setb(e2, 0, 65 + 256)
+        r2 = setb(e2, -1, -1)
+
+        # Heap 7-bit string stays ascii_only? on ASCII write, clears coderange on non-ASCII write
+        h2 = String.new("x" * 2000)
+        h2.ascii_only? # populate ENC_CODERANGE_7BIT
+        setb(h2, 10, 66)
+        ascii_after_ascii = h2.ascii_only?
+        setb(h2, 11, 0xFF)
+        ascii_after_high = h2.ascii_only?
+        valid_after_high = h2.valid_encoding?
+
+        # UTF-8 multibyte string invalidated by overwriting lead byte
+        u = String.new("\u3042" * 500)
+        u.valid_encoding? # populate ENC_CODERANGE_VALID
+        setb(u, 0, 65)
+        u_valid = u.valid_encoding?
+
+        [r1, r2, e2.bytes, ascii_after_ascii, ascii_after_high, valid_after_high, u_valid]
+    "#), @"[321, -1, [65, 98, 99, 255], true, false, false, false]");
+}

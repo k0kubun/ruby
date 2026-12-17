@@ -743,7 +743,7 @@ fn gen_insn(cb: &mut CodeBlock, jit: &mut JITState, asm: &mut Assembler, functio
         Insn::StringCoderange { string, cached } => gen_string_coderange(jit, asm, opnd!(string), opnd!(cached)),
         &Insn::StringGetbyte { string, index } => gen_string_getbyte(asm, opnd!(string), opnd!(index)),
         Insn::StringByteslice { string, beg, len, state } => gen_string_byteslice(asm, opnd!(string), opnd!(beg), opnd!(len), &function.frame_state(*state)),
-        Insn::StringSetbyteFixnum { string, index, value } => gen_string_setbyte_fixnum(asm, opnd!(string), opnd!(index), opnd!(value)),
+        Insn::StringSetbyteFixnum { string, index, value } => gen_string_setbyte_fixnum(jit, asm, opnd!(string), opnd!(index), opnd!(value)),
         Insn::StringAppend { recv, other, state } => gen_string_append(jit, asm, function, opnd!(recv), opnd!(other), &function.frame_state(*state)),
         Insn::StringAppendCodepoint { recv, other, state } => gen_string_append_codepoint(jit, asm, function, opnd!(recv), opnd!(other), &function.frame_state(*state)),
         Insn::StringEqual { left, right } => gen_string_equal(asm, opnd!(left), opnd!(right)),
@@ -4605,9 +4605,46 @@ fn gen_string_byteslice(asm: &mut Assembler, string: Opnd, beg: Opnd, len: Opnd,
     asm_ccall!(asm, rb_str_byte_substr, string, beg, len)
 }
 
-fn gen_string_setbyte_fixnum(asm: &mut Assembler, string: Opnd, index: Opnd, value: Opnd) -> Opnd {
-    // rb_str_setbyte is not leaf, but we guard types, index ranges, and string flags in HIR
-    asm_ccall!(asm, rb_str_setbyte, string, index, value)
+fn gen_string_setbyte_fixnum(jit: &mut JITState, asm: &mut Assembler, string: Opnd, index: Opnd, value: Opnd) -> Opnd {
+    // HIR has already guarded that `string` is independent (not frozen, shared, or chilled)
+    // and that `index` is a non-negative CInt64 strictly less than RSTRING_LEN(string).
+    asm_comment!(asm, "inline String#setbyte");
+    let string = asm.load_mem(string);
+    let string_ptr = get_string_ptr(asm, string);
+    let dst = asm.add(string_ptr, index);
+    let byte = asm.rshift(value, Opnd::UImm(1));
+    asm.store(Opnd::mem(8, dst, 0), byte.with_num_bits(8));
+
+    // Preserve ENC_CODERANGE_UNKNOWN (no flag write) and ENC_CODERANGE_7BIT when writing
+    // an ASCII byte (0..=0x7F); otherwise clear coderange bits to ENC_CODERANGE_UNKNOWN.
+    let hir_block_id = asm.current_block().hir_block_id;
+    let rpo_idx = asm.current_block().rpo_index;
+    let clear_block = asm.new_block(hir_block_id, false, rpo_idx);
+    let done_block = asm.new_block(hir_block_id, false, rpo_idx);
+    let clear_edge = || Target::Block(Box::new(lir::BranchEdge { target: clear_block, args: vec![] }));
+    let done_edge = || Target::Block(Box::new(lir::BranchEdge { target: done_block, args: vec![] }));
+
+    let flags = asm.load(Opnd::mem(VALUE_BITS, string, RUBY_OFFSET_RBASIC_FLAGS));
+    let cr = asm.and(flags, Opnd::UImm(u64::from(RUBY_ENC_CODERANGE_MASK)));
+    asm.test(cr, cr);
+    asm.jz(jit, done_edge());
+    asm.cmp(cr, Opnd::UImm(u64::from(RUBY_ENC_CODERANGE_7BIT)));
+    asm.jne(jit, clear_edge());
+    asm.test(byte, Opnd::UImm(0x80));
+    asm.jz(jit, done_edge());
+    asm.jmp(clear_edge());
+
+    asm.set_current_block(clear_block);
+    let clear_label = jit.get_label(asm, clear_block, hir_block_id);
+    asm.write_label(clear_label);
+    let cleared = asm.and(flags, Opnd::Imm(!(u64::from(RUBY_ENC_CODERANGE_MASK) as i64)));
+    asm.store(Opnd::mem(VALUE_BITS, string, RUBY_OFFSET_RBASIC_FLAGS), cleared);
+    asm.jmp(done_edge());
+
+    asm.set_current_block(done_block);
+    let done_label = jit.get_label(asm, done_block, hir_block_id);
+    asm.write_label(done_label);
+    value
 }
 
 fn gen_string_append(jit: &mut JITState, asm: &mut Assembler, function: &Function, string: Opnd, val: Opnd, state: &FrameState) -> Opnd {
