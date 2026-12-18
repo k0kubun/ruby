@@ -237,6 +237,29 @@ rb_zjit_iseq_has_profiled_enough(const rb_iseq_t *iseq)
     return jit_data->entry_calls >= rb_zjit_call_threshold;
 }
 
+void rb_zjit_iseq_mark_hot_loop(const rb_iseq_t *iseq);
+
+// Number of backward branches taken by the interpreter. See JIT_BACKEDGE().
+unsigned int rb_zjit_backedge_count = 0;
+
+// Count a sampled backward branch like a call so rarely-called looping ISEQs compile.
+void
+rb_zjit_iseq_backedge(const rb_iseq_t *iseq)
+{
+    if (ISEQ_BODY(iseq)->jit_entry != NULL) {
+        return;
+    }
+    struct rb_iseq_jit_data *jit_data = rb_iseq_jit_data_ensure(iseq);
+    if (jit_data->entry_calls + 1 >= rb_zjit_call_threshold) {
+        return;
+    }
+    jit_data->entry_calls++;
+    if (jit_data->entry_calls == rb_zjit_profile_threshold) {
+        rb_zjit_profile_enable(iseq);
+        rb_zjit_iseq_mark_hot_loop(iseq);
+    }
+}
+
 // Convert a given ISEQ's ZJIT instructions to bare instructions
 void
 rb_zjit_profile_disable(const rb_iseq_t *iseq)

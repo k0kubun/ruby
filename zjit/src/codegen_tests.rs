@@ -13382,6 +13382,30 @@ fn test_inline_is_a_and_kind_of_constant_class() {
 }
 
 #[test]
+fn test_backedge_hot_loop_compiles_and_recompiles_on_first_exit() {
+    rb_zjit_prepare_options();
+    set_call_threshold(10);
+    assert_eq!(VALUE::fixnum_from_usize(2), eval("
+        def hot_loop_exit(n, x)
+          i = 0
+          i += 1 while i < n
+          x + 1
+        end
+        hot_loop_exit(100_000, 1)
+    "));
+    let iseq = get_method_iseq("self", "hot_loop_exit");
+    assert!(get_or_create_iseq_payload(iseq).versions.is_empty());
+
+    assert_eq!(VALUE::fixnum_from_usize(2), eval("hot_loop_exit(3, 1)"));
+    let payload = get_or_create_iseq_payload(iseq);
+    assert_eq!(1, payload.versions.len());
+    assert!(!unsafe { payload.versions.last().unwrap().as_ref() }.is_invalidated());
+
+    assert_snapshot!(inspect("hot_loop_exit(3, 1.5)"), @"2.5");
+    assert!(unsafe { payload.versions.last().unwrap().as_ref() }.is_invalidated());
+}
+
+#[test]
 fn test_fast_throw_unwind_with_intermediate_ensure() {
     assert_snapshot!(inspect(r#"
         def inner_with_ensure(log)

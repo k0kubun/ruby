@@ -390,8 +390,8 @@ fn gen_iseq(cb: &mut CodeBlock, iseq: IseqPtr, function: Option<&Function>) -> R
         Ok(code_ptrs) => {
             unsafe { version.as_mut() }.status = IseqStatus::Compiled(code_ptrs.clone());
             incr_counter!(compiled_iseq_count);
-            // Give the new version a fresh budget of recompile exits. See exit_recompile().
-            payload.num_exits_until_invalidate = get_option!(num_exits_until_invalidate);
+            // Give the new version a fresh budget of recompile exits, or 1 for back-edge-hot loops.
+            payload.num_exits_until_invalidate = if payload.hot_loop { 1 } else { get_option!(num_exits_until_invalidate) };
             trace_compile_size_with(cb, || iseq_get_location(iseq, 0), start_pos);
         }
         Err(err) => {

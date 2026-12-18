@@ -30,6 +30,8 @@ pub struct IseqPayload {
     pub num_exits_until_invalidate: NumExits,
     /// Cached result of [`crate::codegen::iseq_may_write_block_code`].
     pub may_write_block_code: Option<bool>,
+    /// Whether interpreter back-edges opened profiling for this ISEQ (rarely-called long loop).
+    pub hot_loop: bool,
 }
 
 impl IseqPayload {
@@ -41,8 +43,17 @@ impl IseqPayload {
             self_is_heap_object: false,
             num_exits_until_invalidate: get_option!(num_exits_until_invalidate),
             may_write_block_code: None,
+            hot_loop: false,
         }
     }
+}
+
+/// Record that interpreter back-edges made `iseq` hot. See [`IseqPayload::hot_loop`].
+#[unsafe(no_mangle)]
+pub extern "C" fn rb_zjit_iseq_mark_hot_loop(iseq: IseqPtr) {
+    with_vm_lock(src_loc!(), || {
+        get_or_create_iseq_payload(iseq).hot_loop = true;
+    });
 }
 
 /// JIT code version. When the same ISEQ is compiled with a different assumption, a new version is created.
