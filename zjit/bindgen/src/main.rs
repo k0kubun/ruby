@@ -401,6 +401,7 @@ fn main() {
         .allowlist_function("rb_zjit_widen_superclass")
         .allowlist_function("rb_zjit_class_superclass_depth")
         .allowlist_function("rb_zjit_class_singleton_p")
+        .allowlist_function("rb_zjit_class_is_immediate_ancestor_p")
         .allowlist_function("rb_zjit_class_super_walk_start")
         .allowlist_function("rb_zjit_class_super")
         .allowlist_function("rb_zjit_class_has_method_override_p")

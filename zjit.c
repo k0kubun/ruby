@@ -910,6 +910,14 @@ rb_zjit_widen_superclass(VALUE lca, ID mid)
     return best;
 }
 
+bool
+rb_zjit_class_is_immediate_ancestor_p(VALUE klass)
+{
+    return klass == rb_cBasicObject || klass == rb_cObject || klass == rb_cNumeric
+        || klass == rb_cInteger || klass == rb_cFloat || klass == rb_cSymbol
+        || klass == rb_cNilClass || klass == rb_cTrueClass || klass == rb_cFalseClass;
+}
+
 VALUE rb_nil_to_s(VALUE obj);
 VALUE rb_true_to_s(VALUE obj);
 VALUE rb_false_to_s(VALUE obj);

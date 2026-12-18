@@ -2789,6 +2789,49 @@ fn gen_is_a(jit: &mut JITState, asm: &mut Assembler, obj: Opnd, class: Opnd) -> 
         let param = asm.new_block_param(VALUE_BITS);
         asm.current_block().add_parameter(param);
         param
+    } else if let Opnd::Value(target_class) = class {
+        let target_depth = unsafe { rb_zjit_class_superclass_depth(target_class) };
+        if target_depth >= 2 && !unsafe { rb_zjit_class_is_immediate_ancestor_p(target_class) } {
+            asm_comment!(asm, "IsA by matching superclass chain");
+            let hir_block_id = asm.current_block().hir_block_id;
+            let rpo_idx = asm.current_block().rpo_index;
+            let result_block = asm.new_block(hir_block_id, false, rpo_idx);
+            let result_edge = |v| Target::Block(Box::new(lir::BranchEdge {
+                target: result_block,
+                args: vec![v],
+            }));
+
+            let val = asm.load_mem(obj);
+            asm.test(val, Opnd::UImm(RUBY_IMMEDIATE_MASK.into()));
+            asm.jnz(jit, result_edge(Qfalse.into()));
+            asm.cmp(val, Qfalse.into());
+            asm.je(jit, result_edge(Qfalse.into()));
+
+            let klass = asm.load(Opnd::mem(VALUE_BITS, val, RUBY_OFFSET_RBASIC_KLASS));
+            asm.cmp(klass, Opnd::Value(target_class));
+            asm.je(jit, result_edge(Qtrue.into()));
+
+            let depth_offset = unsafe { rb_zjit_runtime_offsets.rclass_superclass_depth };
+            let supers_offset = unsafe { rb_zjit_runtime_offsets.rclass_superclasses };
+            let depth = asm.load(Opnd::mem(16, klass, depth_offset));
+            asm.cmp(depth, Opnd::UImm(u64::from(target_depth + 1)));
+            asm.jl(jit, result_edge(Qfalse.into()));
+
+            let supers = asm.load(Opnd::mem(VALUE_BITS, klass, supers_offset));
+            let ancestor = asm.load(Opnd::mem(VALUE_BITS, supers, i32::from(target_depth) * SIZEOF_VALUE_I32));
+            asm.cmp(ancestor, Opnd::Value(target_class));
+            let result = asm.csel_e(Qtrue.into(), Qfalse.into());
+            asm.jmp(result_edge(result));
+
+            asm.set_current_block(result_block);
+            let label = jit.get_label(asm, result_block, hir_block_id);
+            asm.write_label(label);
+            let param = asm.new_block_param(VALUE_BITS);
+            asm.current_block().add_parameter(param);
+            param
+        } else {
+            asm_ccall!(asm, rb_obj_is_kind_of, obj, class)
+        }
     } else {
         asm_ccall!(asm, rb_obj_is_kind_of, obj, class)
     }

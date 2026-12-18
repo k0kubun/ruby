@@ -2544,6 +2544,7 @@ unsafe extern "C" {
         check_singleton_overrides: bool,
     ) -> bool;
     pub fn rb_zjit_widen_superclass(lca: VALUE, mid: ID) -> VALUE;
+    pub fn rb_zjit_class_is_immediate_ancestor_p(klass: VALUE) -> bool;
     pub fn rb_nil_to_s(obj: VALUE) -> VALUE;
     pub fn rb_true_to_s(obj: VALUE) -> VALUE;
     pub fn rb_false_to_s(obj: VALUE) -> VALUE;

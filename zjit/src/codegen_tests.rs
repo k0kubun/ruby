@@ -13269,6 +13269,18 @@ fn test_forward_block_param_proxy_to_cfunc() {
 }
 
 #[test]
+fn test_inline_is_a_and_kind_of_constant_class() {
+    assert_snapshot!(inspect(r#"
+        class Node; end
+        class SubNode < Node; end
+        class LeafNode < SubNode; end
+        class Other; end
+        def check(x) = [x.is_a?(Node), x.kind_of?(SubNode)]
+        [Node.new, SubNode.new, LeafNode.new, Other.new, nil, false, true, 1, :sym, "s"].map { |x| check(x) }
+    "#), @"[[true, false], [true, true], [true, true], [false, false], [false, false], [false, false], [false, false], [false, false], [false, false], [false, false]]");
+}
+
+#[test]
 fn test_fast_throw_unwind_with_intermediate_ensure() {
     assert_snapshot!(inspect(r#"
         def inner_with_ensure(log)
