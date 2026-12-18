@@ -10,7 +10,7 @@ use crate::cruby::{rb_const_path_t, const_path_ids, const_path_absolute_p};
 use crate::stats::{Counter, incr_counter, incr_counter_by, with_time_stat};
 use crate::stats::Counter::invalidation_time_ns;
 use crate::cast::IntoU64;
-use crate::cruby::{Qfalse, rb_cref_t, rb_gc_handle_weak_references_alive_p, rb_get_iseq_body_local_iseq, rb_zjit_class_super, rb_zjit_cref_may_search_class_p};
+use crate::cruby::{Qfalse, rb_cref_t, rb_gc_handle_weak_references_alive_p, rb_get_iseq_body_local_iseq, rb_zjit_class_super, rb_zjit_class_super_walk_start, rb_zjit_cref_may_search_class_p};
 use crate::gc::remove_gc_offsets;
 
 /// Write a jump to the side exit at each patch point taken by the caller
@@ -436,8 +436,8 @@ pub extern "C" fn rb_zjit_method_cache_clear(klass: VALUE, mid: ID) {
             return;
         }
         let mut hit = false;
-        let mut cur = klass;
-        while cur != Qfalse {
+        let mut cur = unsafe { rb_zjit_class_super_walk_start(klass) };
+        while cur != Qfalse && cur != VALUE(0) {
             let map = &ZJITState::get_invariants().subclass_method_patch_points;
             if mid.0 == 0 {
                 if map.keys().any(|&(k, _)| k == cur) {
@@ -456,8 +456,8 @@ pub extern "C" fn rb_zjit_method_cache_clear(klass: VALUE, mid: ID) {
         lock.barrier_and_disable_gc();
         let invariants = ZJITState::get_invariants();
         let mut patch_points = HashSet::new();
-        let mut cur = klass;
-        while cur != Qfalse {
+        let mut cur = unsafe { rb_zjit_class_super_walk_start(klass) };
+        while cur != Qfalse && cur != VALUE(0) {
             if mid.0 == 0 {
                 let keys: Vec<(VALUE, ID)> = invariants.subclass_method_patch_points.keys()
                     .copied()

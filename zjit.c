@@ -673,18 +673,81 @@ rb_zjit_num_mul(VALUE x, VALUE y)
     return rb_int_mul(x, y);
 }
 
+static VALUE
+zjit_ancestor_at_depth(VALUE klass, uint16_t depth, uint16_t target_depth)
+{
+    if (target_depth == depth) return klass;
+    VALUE *ary = RCLASS_SUPERCLASSES(klass);
+    return ary ? ary[target_depth] : 0;
+}
+
+VALUE
+rb_zjit_common_superclass(const VALUE *classes, size_t count)
+{
+    if (count < 2) return 0;
+    bool expect_singleton = RCLASS_SINGLETON_P(classes[0]);
+    VALUE lca = classes[0];
+    if (!RB_TYPE_P(lca, T_CLASS)) return 0;
+    uint16_t lca_depth = RCLASS_SUPERCLASS_DEPTH(lca);
+    if (lca_depth == 0 || lca_depth == RCLASS_MAX_SUPERCLASS_DEPTH) return 0;
+
+    for (size_t i = 1; i < count; i++) {
+        VALUE c = classes[i];
+        if (!RB_TYPE_P(c, T_CLASS) || RCLASS_SINGLETON_P(c) != expect_singleton) return 0;
+        uint16_t d = RCLASS_SUPERCLASS_DEPTH(c);
+        if (d == 0 || d == RCLASS_MAX_SUPERCLASS_DEPTH) return 0;
+        uint16_t max_d = lca_depth < d ? lca_depth : d;
+        VALUE found = 0;
+        for (uint16_t k = max_d; k >= 1; k--) {
+            VALUE a0 = zjit_ancestor_at_depth(lca, lca_depth, k);
+            VALUE a1 = zjit_ancestor_at_depth(c, d, k);
+            if (a0 && a0 == a1) {
+                found = a0;
+                lca_depth = k;
+                break;
+            }
+        }
+        if (!found) return 0;
+        lca = found;
+    }
+
+    if (!RB_TYPE_P(lca, T_CLASS) || lca == rb_cBasicObject) return 0;
+    if (RCLASS_SINGLETON_P(lca)) {
+        VALUE attached = RCLASS_ATTACHED_OBJECT(lca);
+        if (!RB_TYPE_P(attached, T_CLASS) || RCLASS_SINGLETON_P(attached)) return 0;
+    }
+    return lca;
+}
+
 uint16_t
 rb_zjit_class_superclass_depth(VALUE klass)
 {
     if (!RB_TYPE_P(klass, T_CLASS)) return 0;
-    return RCLASS_SUPERCLASS_DEPTH(klass);
+    uint16_t d = RCLASS_SUPERCLASS_DEPTH(klass);
+    return d == RCLASS_MAX_SUPERCLASS_DEPTH ? 0 : d;
+}
+
+bool
+rb_zjit_class_singleton_p(VALUE klass)
+{
+    return RB_TYPE_P(klass, T_CLASS) && RCLASS_SINGLETON_P(klass);
+}
+
+VALUE
+rb_zjit_class_super_walk_start(VALUE klass)
+{
+    if (RB_TYPE_P(klass, T_ICLASS)) {
+        return RCLASS_INCLUDER(klass);
+    }
+    return klass;
 }
 
 VALUE
 rb_zjit_class_super(VALUE klass)
 {
-    if (!RB_TYPE_P(klass, T_CLASS) && !RB_TYPE_P(klass, T_ICLASS)) return Qfalse;
-    return RCLASS_SUPER(klass);
+    if (!RB_TYPE_P(klass, T_CLASS) && !RB_TYPE_P(klass, T_ICLASS) && !RB_TYPE_P(klass, T_MODULE)) return Qfalse;
+    VALUE super = RCLASS_SUPER(klass);
+    return UNDEF_P(super) ? Qfalse : super;
 }
 
 static bool
@@ -702,7 +765,9 @@ zjit_m_tbl_overrides_def(VALUE klass, ID mid, const rb_method_definition_t *base
 struct zjit_override_check {
     ID mid;
     const rb_method_definition_t *base_def;
+    bool check_metaclass;
     bool found;
+    uint32_t visited;
 };
 
 static bool
@@ -716,7 +781,7 @@ zjit_class_and_iclasses_override_def(VALUE sub, const struct zjit_override_check
         return true;
     }
     VALUE ic = RCLASS_SUPER(sub);
-    while (ic && RB_TYPE_P(ic, T_ICLASS)) {
+    while (ic && !UNDEF_P(ic) && RB_TYPE_P(ic, T_ICLASS)) {
         if (ic != origin && zjit_m_tbl_overrides_def(ic, check->mid, check->base_def)) {
             return true;
         }
@@ -730,14 +795,21 @@ zjit_check_subclass_override(VALUE sub, VALUE arg)
 {
     struct zjit_override_check *check = (struct zjit_override_check *)arg;
     if (check->found) return;
+    if (++check->visited > 512) {
+        check->found = true;
+        return;
+    }
     if (RB_TYPE_P(sub, T_CLASS)) {
-        if (zjit_class_and_iclasses_override_def(sub, check)) {
-            check->found = true;
-            return;
+        VALUE target = check->check_metaclass ? RBASIC_CLASS(sub) : sub;
+        if (target && RB_TYPE_P(target, T_CLASS) && (!check->check_metaclass || RCLASS_SINGLETON_P(target))) {
+            if (zjit_class_and_iclasses_override_def(target, check)) {
+                check->found = true;
+                return;
+            }
         }
         rb_class_foreach_subclass(sub, zjit_check_subclass_override, arg);
     }
-    else if (RB_TYPE_P(sub, T_ICLASS)) {
+    else if (!check->check_metaclass && RB_TYPE_P(sub, T_ICLASS)) {
         if (zjit_m_tbl_overrides_def(sub, check->mid, check->base_def)) {
             check->found = true;
             return;
@@ -780,17 +852,62 @@ rb_zjit_record_singleton_override(VALUE klass, ID mid)
 }
 
 bool
-rb_zjit_class_has_method_override_p(VALUE superclass, ID mid)
+rb_zjit_class_has_method_override_p(VALUE superclass, ID mid, bool check_singleton_overrides)
 {
-    if (!RB_TYPE_P(superclass, T_CLASS) || FL_TEST(superclass, FL_SINGLETON)) return true;
-    if (zjit_singleton_overridden_mids && st_is_member(zjit_singleton_overridden_mids, (st_data_t)mid)) {
-        return true;
-    }
+    if (!RB_TYPE_P(superclass, T_CLASS)) return true;
     const rb_callable_method_entry_t *cme = rb_callable_method_entry(superclass, mid);
-    if (!cme || UNDEFINED_METHOD_ENTRY_P(cme)) return true;
-    struct zjit_override_check check = { .mid = mid, .base_def = cme->def, .found = false };
-    rb_class_foreach_subclass(superclass, zjit_check_subclass_override, (VALUE)&check);
+    if (!cme || UNDEFINED_METHOD_ENTRY_P(cme) || !cme->def || cme->def->type == VM_METHOD_TYPE_REFINED) return true;
+
+    struct zjit_override_check check = {
+        .mid = mid,
+        .base_def = cme->def,
+        .check_metaclass = false,
+        .found = false,
+        .visited = 0,
+    };
+    if (RCLASS_SINGLETON_P(superclass)) {
+        VALUE attached = RCLASS_ATTACHED_OBJECT(superclass);
+        if (!RB_TYPE_P(attached, T_CLASS) || RCLASS_SINGLETON_P(attached)) return true;
+        check.check_metaclass = true;
+        rb_class_foreach_subclass(attached, zjit_check_subclass_override, (VALUE)&check);
+    }
+    else {
+        if (check_singleton_overrides && zjit_singleton_overridden_mids &&
+            st_is_member(zjit_singleton_overridden_mids, (st_data_t)mid)) {
+            return true;
+        }
+        rb_class_foreach_subclass(superclass, zjit_check_subclass_override, (VALUE)&check);
+    }
     return check.found;
+}
+
+VALUE
+rb_zjit_widen_superclass(VALUE lca, ID mid)
+{
+    if (!RB_TYPE_P(lca, T_CLASS)) return lca;
+    const rb_callable_method_entry_t *expected_cme = rb_callable_method_entry(lca, mid);
+    if (!expected_cme || UNDEFINED_METHOD_ENTRY_P(expected_cme) || !expected_cme->def) return lca;
+    bool is_singleton = RCLASS_SINGLETON_P(lca);
+    VALUE best = lca;
+    VALUE cur = RCLASS_SUPER(lca);
+    while (cur && !UNDEF_P(cur)) {
+        if (RB_TYPE_P(cur, T_CLASS)) {
+            if (cur == rb_cBasicObject || cur == rb_cObject || cur == rb_cModule || cur == rb_cClass) break;
+            if (RCLASS_SINGLETON_P(cur) != is_singleton) break;
+            if (is_singleton) {
+                VALUE attached = RCLASS_ATTACHED_OBJECT(cur);
+                if (!RB_TYPE_P(attached, T_CLASS) || RCLASS_SINGLETON_P(attached) || attached == rb_cBasicObject || attached == rb_cObject) break;
+            }
+            uint16_t d = RCLASS_SUPERCLASS_DEPTH(cur);
+            if (d == 0 || d == RCLASS_MAX_SUPERCLASS_DEPTH) break;
+            const rb_callable_method_entry_t *cme = rb_callable_method_entry(cur, mid);
+            if (!cme || !cme->def || cme->def != expected_cme->def || METHOD_ENTRY_VISI(cme) != METHOD_ENTRY_VISI(expected_cme)) break;
+            if (rb_zjit_class_has_method_override_p(cur, mid, false)) break;
+            best = cur;
+        }
+        cur = RCLASS_SUPER(cur);
+    }
+    return best;
 }
 
 VALUE rb_nil_to_s(VALUE obj);

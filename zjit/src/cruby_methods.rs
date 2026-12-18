@@ -1470,9 +1470,14 @@ fn inline_kernel_dup(fun: &mut hir::Function, _block: hir::BlockId, recv: hir::I
 
 fn inline_kernel_class(fun: &mut hir::Function, block: hir::BlockId, _recv: hir::InsnId, args: &[hir::InsnId], _state: hir::InsnId) -> Option<hir::InsnId> {
     let &[recv] = args else { return None; };
-    let recv_class = fun.type_of(recv).runtime_exact_ruby_class()?;
-    let real_class = unsafe { rb_class_real(recv_class) };
-    Some(fun.push_insn(block, hir::Insn::Const { val: hir::Const::Value(real_class) }))
+    if let Some(recv_class) = fun.type_of(recv).runtime_exact_ruby_class() {
+        let real_class = unsafe { rb_class_real(recv_class) };
+        return Some(fun.push_insn(block, hir::Insn::Const { val: hir::Const::Value(real_class) }));
+    }
+    if fun.is_non_singleton_heap_object(recv) {
+        return Some(fun.load_field(block, recv, hir::FieldName::RBASIC_KLASS, RUBY_OFFSET_RBASIC_KLASS, types::ClassSubclass));
+    }
+    None
 }
 
 /// Inline `fixnum_inc(ec, self, num)` implies FixnumAdd(num, 1).

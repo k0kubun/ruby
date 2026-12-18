@@ -847,9 +847,9 @@ fn gen_insn(cb: &mut CodeBlock, jit: &mut JITState, asm: &mut Assembler, functio
             let val_type = function.type_of(val);
             gen_guard_type(jit, asm, function, opnd!(val), val_type, guard_type, recompile, &function.frame_state(state))
         }
-        &Insn::GuardSubclass { val, superclass, state, recompile } => {
+        &Insn::GuardSubclass { val, superclass, reject_singleton, state, recompile } => {
             let val_type = function.type_of(val);
-            gen_guard_subclass(jit, asm, function, opnd!(val), val_type, superclass, recompile, &function.frame_state(state))
+            gen_guard_subclass(jit, asm, function, opnd!(val), val_type, superclass, reject_singleton, recompile, &function.frame_state(state))
         }
         &Insn::GuardBitEquals { val, expected, ref reason, state, recompile } => gen_guard_bit_equals(jit, asm, function, opnd!(val), expected, **reason, recompile, &function.frame_state(state)),
         &Insn::GuardAnyBitSet { val, mask, ref reason, state, recompile, .. } => gen_guard_any_bit_set(jit, asm, function, opnd!(val), mask, **reason, recompile, &function.frame_state(state)),
@@ -3391,7 +3391,7 @@ fn gen_cond_branch_has_type(jit: &mut JITState, asm: &mut Assembler, val: lir::O
     asm.jmp(false_target);
 }
 
-/// Guard that `val`'s class is `superclass` or a subclass of it (including singleton classes).
+/// Guard that `val`'s class is `superclass` or a subclass of it.
 fn gen_guard_subclass(
     jit: &mut JITState,
     asm: &mut Assembler,
@@ -3399,6 +3399,7 @@ fn gen_guard_subclass(
     val: Opnd,
     val_type: Type,
     superclass: VALUE,
+    reject_singleton: bool,
     recompile: Option<Recompile>,
     state: &FrameState,
 ) -> Opnd {
@@ -3410,13 +3411,18 @@ fn gen_guard_subclass(
     let side_exit = side_exit_with_recompile(jit, function, state, SideExitReason::GuardSubclass(superclass), recompile);
 
     if !val_type.is_subtype(types::HeapBasicObject) {
-        asm.test(val, Opnd::UImm(RUBY_IMMEDIATE_MASK as u64));
+        asm.test(val, Opnd::UImm(RUBY_IMMEDIATE_MASK.into()));
         asm.jnz(jit, side_exit.clone());
         asm.cmp(val, Qfalse.into());
         asm.je(jit, side_exit.clone());
     }
 
     let klass = asm.load(Opnd::mem(VALUE_BITS, val, RUBY_OFFSET_RBASIC_KLASS));
+    if reject_singleton {
+        let flags = asm.load(Opnd::mem(VALUE_BITS, klass, RUBY_OFFSET_RBASIC_FLAGS));
+        asm.test(flags, Opnd::UImm(u64::try_from(RUBY_FL_SINGLETON).unwrap()));
+        asm.jnz(jit, side_exit.clone());
+    }
     asm.cmp(klass, Opnd::Value(superclass));
     asm.je(jit, done_edge());
 

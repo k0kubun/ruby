@@ -8046,6 +8046,7 @@ fn test_send_on_method_entry_for_unprofiled_subclasses() {
           def method_missing(name, *) = name
         end
         CLASSES = 8.times.map { Class.new(Base) }
+        Class.new(Base) { def foo(*) = 0; def iv = 0; def bm(*) = 0 }
         class Other
           def foo(x) = x + 10
         end
@@ -8071,6 +8072,7 @@ fn test_send_on_method_entry_with_keywords() {
           def foo(a, b = a + 1, k: b + 1, j: 4) = [a, b, k, j]
         end
         CLASSES = 8.times.map { Class.new(Base) }
+        Class.new(Base) { def foo(*) = 0 }
         def test(o) = [o.foo(1), o.foo(1, j: 6), o.foo(1, 2, j: 6, k: 5)]
         test(CLASSES[0].new); test(CLASSES[1].new); test(CLASSES[0].new)
         CLASSES.each { test(it.new) }
@@ -8096,6 +8098,7 @@ fn test_send_on_method_entry_respects_visibility() {
         end
         A = Class.new(Base); B = Class.new(Base); C = Class.new(Base)
         P1 = Class.new(Pub); P2 = Class.new(Pub); P3 = Class.new(Pub)
+        Class.new(Base) { private def foo = 0 }; Class.new(Pub) { def foo = 0 }
         def test(o) = (o.foo rescue :no_method)
         def test_fcall(o) = o.call_foo
         test(P1.new); test(P2.new); test(P1.new)
@@ -8117,6 +8120,7 @@ fn test_send_on_method_entry_after_singleton_method() {
           def self.name2 = :base
         end
         CLASSES = 6.times.map { Class.new(Base) }
+        Class.new(Base) { def self.name2 = :other }
         def test(k) = k.name2
         test(CLASSES[0]); test(CLASSES[1]); test(CLASSES[0])
         CLASSES.each { test(it) }
@@ -8135,6 +8139,7 @@ fn test_send_on_method_entry_with_mandatory_only() {
     enable_zjit_stats();
     assert_snapshot!(inspect("
         CLASSES = 6.times.map { Class.new(Array) }
+        Class.new(Array) { def first(*) = 0 }
         def test(a) = [a.first, a.first(2)]
         test(CLASSES[0].new([1, 2, 3]))
         test(CLASSES[1].new([1, 2, 3]))
@@ -13196,6 +13201,31 @@ fn test_singleton_class_instance_send_specialization() {
         r2 = run(c, 4)
         [r1, r2]
     "#), @"[[[2, :ext_pong], [3, :ext_pong], [4, :ext_pong]], [104, :ext_pong]]");
+}
+
+#[test]
+fn test_guard_subclass_dispatch_and_invalidation() {
+    assert_snapshot!(inspect(r#"
+        class Base
+          attr_reader :x
+          def initialize(x) = (@x = x)
+          def val = x + 1
+          def self.tag = :base
+        end
+        class Sub1 < Base; end
+        class Sub2 < Base; end
+        class Sub3 < Base; end
+        def run(o) = [o.class.name, o.x, o.val, o.class.tag]
+        a = [Sub1.new(1), Sub2.new(2), Sub3.new(3)]
+        res1 = a.map { |o| run(o) }
+        s = Sub1.new(10)
+        def s.val = 999
+        res2 = run(s)
+        Sub2.define_method(:val) { x + 100 }
+        Sub3.define_singleton_method(:tag) { :sub3 }
+        res3 = a.map { |o| run(o) }
+        [res1, res2, res3]
+    "#), @r#"[[["Sub1", 1, 2, :base], ["Sub2", 2, 3, :base], ["Sub3", 3, 4, :base]], ["Sub1", 10, 999, :base], [["Sub1", 1, 2, :base], ["Sub2", 2, 102, :base], ["Sub3", 3, 4, :sub3]]]"#);
 }
 
 #[test]

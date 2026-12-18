@@ -2532,9 +2532,17 @@ unsafe extern "C" {
     pub fn rb_zjit_num_add(x: VALUE, y: VALUE) -> VALUE;
     pub fn rb_zjit_num_sub(x: VALUE, y: VALUE) -> VALUE;
     pub fn rb_zjit_num_mul(x: VALUE, y: VALUE) -> VALUE;
+    pub fn rb_zjit_common_superclass(classes: *const VALUE, count: usize) -> VALUE;
     pub fn rb_zjit_class_superclass_depth(klass: VALUE) -> u16;
+    pub fn rb_zjit_class_singleton_p(klass: VALUE) -> bool;
+    pub fn rb_zjit_class_super_walk_start(klass: VALUE) -> VALUE;
     pub fn rb_zjit_class_super(klass: VALUE) -> VALUE;
-    pub fn rb_zjit_class_has_method_override_p(superclass: VALUE, mid: ID) -> bool;
+    pub fn rb_zjit_class_has_method_override_p(
+        superclass: VALUE,
+        mid: ID,
+        check_singleton_overrides: bool,
+    ) -> bool;
+    pub fn rb_zjit_widen_superclass(lca: VALUE, mid: ID) -> VALUE;
     pub fn rb_nil_to_s(obj: VALUE) -> VALUE;
     pub fn rb_true_to_s(obj: VALUE) -> VALUE;
     pub fn rb_false_to_s(obj: VALUE) -> VALUE;
