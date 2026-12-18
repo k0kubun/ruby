@@ -13229,6 +13229,21 @@ fn test_guard_subclass_dispatch_and_invalidation() {
 }
 
 #[test]
+fn test_forward_block_param_proxy_to_cfunc() {
+    assert_snapshot!(inspect(r#"
+        def forward_map(arr, &b) = arr.map(&b)
+        def forward_tap(obj, &b) = obj.tap(&b)
+        p1 = proc { |x| x * 10 }
+        [
+          forward_map([1, 2]) { |x| x + 1 },
+          forward_map([1, 2]).class,
+          forward_map([1, 2], &p1),
+          forward_tap(42) { |x| x + 1 },
+        ]
+    "#), @"[[2, 3], Enumerator, [10, 20], 42]");
+}
+
+#[test]
 fn test_fast_throw_unwind_with_intermediate_ensure() {
     assert_snapshot!(inspect(r#"
         def inner_with_ensure(log)

@@ -13665,7 +13665,7 @@ mod hir_opt_tests {
           StoreField v29, :result@0x1020, v13
           PatchPoint NoSingletonClass(Array@0x1028)
           PatchPoint MethodRedefined(Array@0x1028, zip@0x1030, cme:0x1038)
-          v47:BasicObject = CCallVariadic v19, :Array#zip@0x1060, v25
+          v47:BasicObject = CCallVariadic v19, :Array#zip@0x1060, v25, block=0x1068
           PatchPoint NoEPEscape(test)
           CheckInterrupts
           Return v13
@@ -32197,5 +32197,16 @@ mod hir_opt_tests {
         ");
         assert!(!hir_string("test_two").contains("Throw "));
         assert!(hir_string("test_wide").contains("Return "));
+    }
+
+    #[test]
+    fn test_forward_block_param_proxy_to_cfunc() {
+        eval(r"
+            def test(h, &b) = h.each(&b)
+            test({a: 1}) { |k, v| v }
+            test({a: 1})
+        ");
+        let hir = hir_string("test");
+        assert!(hir.contains("CCallWithFrame ") && hir.contains("block=specval:"), "expected CCallWithFrame with specval block:\n{hir}");
     }
 }

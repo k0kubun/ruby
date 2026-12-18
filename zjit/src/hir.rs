@@ -1018,6 +1018,7 @@ pub struct CCallWithFrameData {
     pub cme: *const rb_callable_method_entry_t,
     pub name: ID,
     pub state: InsnId,
+    pub exit_state: InsnId,
     pub return_type: Type,
     pub elidable: bool,
     pub block: Option<BlockHandler>,
@@ -1123,6 +1124,7 @@ pub struct CCallVariadicData {
     pub cme: *const rb_callable_method_entry_t,
     pub name: ID,
     pub state: InsnId,
+    pub exit_state: InsnId,
     pub return_type: Type,
     pub elidable: bool,
     pub block: Option<BlockHandler>,
@@ -1822,12 +1824,20 @@ macro_rules! for_each_operand_impl {
             Insn::CCallWithFrame(insn) => {
                 $visit_one!(insn.recv);
                 $visit_many!(insn.args);
+                if let Some(BlockHandler::BlockArgProc(id) | BlockHandler::SpecVal(id)) = &$($mut)? insn.block {
+                    $visit_one!(*id);
+                }
                 $visit_one!(insn.state);
+                $visit_one!(insn.exit_state);
             }
             Insn::CCallVariadic(insn) => {
                 $visit_one!(insn.recv);
                 $visit_many!(insn.args);
+                if let Some(BlockHandler::BlockArgProc(id) | BlockHandler::SpecVal(id)) = &$($mut)? insn.block {
+                    $visit_one!(*id);
+                }
                 $visit_one!(insn.state);
+                $visit_one!(insn.exit_state);
             }
             Insn::InvokeBlock { args, state, .. } => {
                 $visit_many!(args);
@@ -2675,9 +2685,12 @@ impl<'a> std::fmt::Display for InsnPrinter<'a> {
                 Ok(())
             },
             Insn::CCallVariadic(insn) => {
-                let CCallVariadicData { cfunc, recv, args, name, cme, .. } = &**insn;
+                let CCallVariadicData { cfunc, recv, args, name, cme, block, .. } = &**insn;
                 write!(f, "CCallVariadic {recv}, :{}@{:p}", qualified_method_name(unsafe { (**cme).owner }, *name), self.ptr_map.map_ptr(*cfunc))?;
                 write_separated!(f, ", ", ", ", args);
+                if let Some(block) = block {
+                    write!(f, ", block={}", self.block_handler(block))?;
+                }
                 Ok(())
             },
             Insn::IncrCounterPtr { .. } => write!(f, "IncrCounterPtr"),
@@ -5106,7 +5119,7 @@ impl Function {
         match def_type {
             VM_METHOD_TYPE_ISEQ => !unspecializable_call_type(flags & !VM_CALL_ARGS_BLOCKARG),
             VM_METHOD_TYPE_BMETHOD => !has_block && !unspecializable_call_type(flags),
-            VM_METHOD_TYPE_CFUNC => !unspecializable_c_call_type(flags) && !unsafe { rb_zjit_method_tracing_currently_enabled() },
+            VM_METHOD_TYPE_CFUNC => !unspecializable_c_call_type(flags & !VM_CALL_ARGS_BLOCKARG) && !unsafe { rb_zjit_method_tracing_currently_enabled() },
             VM_METHOD_TYPE_IVAR => !has_block && argc == 0,
             VM_METHOD_TYPE_ATTRSET => !has_block && argc == 1 && (flags & VM_CALL_KWARG == 0),
             _ => false,
@@ -5300,9 +5313,9 @@ impl Function {
             }
         }
         let call = if cfunc_argc == -1 {
-            Insn::CCallVariadic(Box::new(CCallVariadicData { cfunc: cfunc_ptr, recv, args: args.to_vec(), cme, name, state, return_type: props.return_type, elidable, block: send_block }))
+            Insn::CCallVariadic(Box::new(CCallVariadicData { cfunc: cfunc_ptr, recv, args: args.to_vec(), cme, name, state, exit_state: state, return_type: props.return_type, elidable, block: send_block }))
         } else {
-            Insn::CCallWithFrame(Box::new(CCallWithFrameData { cd, cfunc: cfunc_ptr, recv, args: args.to_vec(), cme, name, state, return_type: props.return_type, elidable, block: send_block }))
+            Insn::CCallWithFrame(Box::new(CCallWithFrameData { cd, cfunc: cfunc_ptr, recv, args: args.to_vec(), cme, name, state, exit_state: state, return_type: props.return_type, elidable, block: send_block }))
         };
         let id = self.push_insn(block, call);
         self.insn_types[id] = self.infer_type(id);
@@ -5925,7 +5938,7 @@ impl Function {
             VM_METHOD_TYPE_IVAR if !has_block && send.args.is_empty() => return self.type_specialize_ivar(block, send),
             VM_METHOD_TYPE_ATTRSET if !has_block && send.args.len() == 1 => return self.type_specialize_attrset(block, send),
             VM_METHOD_TYPE_OPTIMIZED if !has_block && !is_subclass => self.type_specialize_optimized(block, send),
-            VM_METHOD_TYPE_CFUNC if opt_send_guard.is_none() && !unsafe { rb_zjit_method_tracing_currently_enabled() } => self.type_specialize_cfunc(block, send),
+            VM_METHOD_TYPE_CFUNC if opt_send_guard.is_none() && !unsafe { rb_zjit_method_tracing_currently_enabled() } => return self.type_specialize_cfunc(block, send),
             _ => Err(SendNotOptimizedMethodType(MethodType::from(def_type))),
         }.map(|replacement| (block, replacement))
     }
@@ -6319,29 +6332,81 @@ impl Function {
 
     /// Specialize a Send to a C method into an inlined replacement, a CCall, or a C call with a
     /// frame.
-    fn type_specialize_cfunc(&mut self, block: BlockId, send: SendSpecialization) -> Result<InsnId, SendFallbackReason> {
+    fn type_specialize_cfunc(&mut self, mut block: BlockId, send: SendSpecialization) -> Result<(BlockId, InsnId), SendFallbackReason> {
         let SendSpecialization { insn_id: send_insn_id, cd, ci: call_info, state, klass: recv_class, lookup_cme, cme, .. } = send;
-        let args = send.args.clone();
+        let mut args = send.args.clone();
         let argc = unsafe { vm_ci_argc(call_info) };
         let method_id = unsafe { rb_vm_ci_mid(call_info) };
 
         let ci_flags = unsafe { vm_ci_flag(call_info) };
-        // When seeing &block argument, fall back to dynamic dispatch for now
-        // TODO: Support block forwarding
-        if unspecializable_c_call_type(ci_flags) {
-            // Only count features NOT already counted in type_specialize.
+        let mut c_block = send.send_block;
+        let mut call_state = state;
+        let mut block_specval_arg = None;
+        let mut stripped_block_arg = false;
+
+        if c_block == Some(BlockHandler::BlockArg) {
+            if unspecializable_c_call_type(ci_flags & !VM_CALL_ARGS_BLOCKARG) {
+                if !unspecializable_call_type(ci_flags) {
+                    self.count_complex_call_features(block, send_insn_id, ci_flags, state);
+                }
+                return Err(ComplexArgPass);
+            }
+            let Some(&block_arg) = args.last() else {
+                return Err(SendBlockArgNotNil);
+            };
+            let original_argc = args.len();
+            let statically_nil = self.is_a(block_arg, types::NilClass);
+            let local_has_block = unsafe { rb_get_iseq_body_local_iseq(self.frame_state_iseq(state)).params() }.flags.has_block();
+            let forward_block_specval = !statically_nil && local_has_block && self.is_resolvable_block_param_proxy(block_arg, state);
+            let block_arg_profiled_type = self.profiled_type_of_at(block_arg, state);
+            let profiled_nil = block_arg_profiled_type.is_some_and(|pt| pt.is_nil());
+            if forward_block_specval {
+                block_specval_arg = Some(block_arg);
+                _ = args.pop();
+                c_block = None;
+                stripped_block_arg = true;
+                let new_state = self.frame_state(state).with_replaced_args(&args, original_argc);
+                call_state = self.push_insn(block, Insn::Snapshot { state: Box::new(new_state) });
+            } else if statically_nil || profiled_nil {
+                if !statically_nil {
+                    self.push_insn(block, Insn::GuardBitEquals {
+                        val: block_arg,
+                        expected: Const::Value(Qnil),
+                        reason: Box::new(SideExitReason::BlockArgNotNil),
+                        state,
+                        recompile: Some(Recompile),
+                    });
+                }
+                _ = args.pop();
+                c_block = None;
+                stripped_block_arg = true;
+                let new_state = self.frame_state(state).with_replaced_args(&args, original_argc);
+                call_state = self.push_insn(block, Insn::Snapshot { state: Box::new(new_state) });
+            } else if block_arg_profiled_type.is_some_and(|pt| pt.is_proc()) {
+                let guarded = self.guard_type_recompile(
+                    block, block_arg,
+                    Type::from_profiled_type(block_arg_profiled_type.unwrap()),
+                    state, Recompile,
+                );
+                _ = args.pop();
+                c_block = Some(BlockHandler::BlockArgProc(guarded));
+                stripped_block_arg = true;
+                let new_state = self.frame_state(state).with_replaced_args(&args, original_argc);
+                call_state = self.push_insn(block, Insn::Snapshot { state: Box::new(new_state) });
+            } else {
+                return Err(SendBlockArgNotNil);
+            }
+        }
+
+        let check_flags = if stripped_block_arg { ci_flags & !VM_CALL_ARGS_BLOCKARG } else { ci_flags };
+        if unspecializable_c_call_type(check_flags) {
             if !unspecializable_call_type(ci_flags) {
                 self.count_complex_call_features(block, send_insn_id, ci_flags, state);
             }
             return Err(ComplexArgPass);
         }
 
-        let blockiseq = match send.send_block {
-            Some(BlockHandler::BlockArg) => unreachable!("unsupported &block should have been filtered out"),
-            Some(BlockHandler::BlockArgProc(_) | BlockHandler::SpecVal(_)) => unreachable!("BlockArgProc and SpecVal are only built for ISEQ callees"),
-            Some(BlockHandler::BlockIseq(blockiseq)) => Some(blockiseq),
-            None => None,
-        };
+        let has_block = c_block.is_some() || block_specval_arg.is_some();
 
         let cfunc = unsafe { get_cme_def_body_cfunc(cme) };
         // Find the `argc` (arity) of the C method, which describes the parameters it expects
@@ -6356,10 +6421,7 @@ impl Function {
         }
         let props = props.unwrap_or_default();
         let return_type = props.return_type;
-        let elidable = match blockiseq {
-            Some(_) => false, // Don't consider cfuncs with block arguments as elidable for now
-            None => props.elidable,
-        };
+        let elidable = if has_block { false } else { props.elidable };
 
         match cfunc_argc {
             0.. => {
@@ -6386,10 +6448,16 @@ impl Function {
                 // Guard receiver class
                 let recv = self.guard_send_receiver(block, &send);
 
+                if let Some(block_arg) = block_specval_arg {
+                    let (join_block, specval) = self.emit_block_specval(block, block_arg, state);
+                    block = join_block;
+                    c_block = Some(BlockHandler::SpecVal(specval));
+                }
+
                 // Try inlining the cfunc into HIR. Only inline if we don't have a block argument
-                if blockiseq.is_none() {
+                if !has_block {
                     if let Some(replacement) = self.try_inline_cfunc(block, &props, recv, &args, state) {
-                        return Ok(replacement);
+                        return Ok((block, replacement));
                     }
 
                     // Only allow leaf calls if we don't have a block argument
@@ -6398,7 +6466,7 @@ impl Function {
                         let owner = unsafe { (*cme).owner };
                         let ccall = self.push_insn(block, Insn::CCall { cfunc: cfunc_ptr, recv, args, name, owner, return_type, elidable });
                         self.insn_types[ccall] = self.infer_type(ccall);
-                        return Ok(ccall);
+                        return Ok((block, ccall));
                     }
                 }
 
@@ -6413,13 +6481,14 @@ impl Function {
                     args,
                     cme,
                     name,
-                    state,
+                    state: call_state,
+                    exit_state: state,
                     return_type,
                     elidable,
-                    block: blockiseq.map(BlockHandler::BlockIseq),
+                    block: c_block,
                 })));
                 self.insn_types[ccall] = self.infer_type(ccall);
-                Ok(ccall)
+                Ok((block, ccall))
             }
             // Variadic method
             -1 => {
@@ -6441,10 +6510,16 @@ impl Function {
                 // Guard receiver class
                 let recv = self.guard_send_receiver(block, &send);
 
+                if let Some(block_arg) = block_specval_arg {
+                    let (join_block, specval) = self.emit_block_specval(block, block_arg, state);
+                    block = join_block;
+                    c_block = Some(BlockHandler::SpecVal(specval));
+                }
+
                 // Try inlining the cfunc into HIR. Only inline if we don't have a block argument
-                if blockiseq.is_none() {
+                if !has_block {
                     if let Some(replacement) = self.try_inline_cfunc(block, &props, recv, &args, state) {
-                        return Ok(replacement);
+                        return Ok((block, replacement));
                     }
 
                     // Only allow inline calls if they are leaf, don't allocate, and don't have a block argument
@@ -6453,7 +6528,7 @@ impl Function {
                         let owner = unsafe { (*cme).owner };
                         let ccall = self.push_insn(block, Insn::CCall { cfunc: cfunc_ptr, recv, args, name, owner, return_type, elidable });
                         self.insn_types[ccall] = self.infer_type(ccall);
-                        return Ok(ccall);
+                        return Ok((block, ccall));
                     }
                 }
 
@@ -6468,13 +6543,14 @@ impl Function {
                     args,
                     cme,
                     name: method_id,
-                    state,
+                    state: call_state,
+                    exit_state: state,
                     return_type,
                     elidable,
-                    block: blockiseq.map(BlockHandler::BlockIseq),
+                    block: c_block,
                 })));
                 self.insn_types[ccall] = self.infer_type(ccall);
-                Ok(ccall)
+                Ok((block, ccall))
             }
             -2 => {
                 // (self, args_ruby_array)
@@ -7013,6 +7089,7 @@ impl Function {
                                             cme: super_cme,
                                             name,
                                             state,
+                                            exit_state: state,
                                             return_type,
                                             elidable,
                                             block: None,
@@ -7062,6 +7139,7 @@ impl Function {
                                             cme: super_cme,
                                             name,
                                             state,
+                                            exit_state: state,
                                             return_type,
                                             elidable,
                                             block: None,
@@ -9222,10 +9300,10 @@ impl Function {
                 Some((slots, state))
             }
             Insn::CCallWithFrame(data) => {
-                Some((self.frame_state_ref(data.state).stack_size(), data.state))
+                Some((self.frame_state_ref(data.state).stack_size(), data.exit_state))
             }
             Insn::CCallVariadic(data) => {
-                Some((self.frame_state_ref(data.state).stack_size(), data.state))
+                Some((self.frame_state_ref(data.state).stack_size(), data.exit_state))
             }
             Insn::SendDirect(data) => {
                 let forwarded_argc = if unsafe { data.iseq.params().flags.forwardable() } { data.args.len() } else { 0 };
@@ -9910,12 +9988,22 @@ impl Function {
                 for &arg in &insn.args {
                     self.assert_subtype(insn_id, arg, types::BasicObject)?;
                 }
+                match insn.block {
+                    Some(BlockHandler::BlockArgProc(bh)) => self.assert_subtype(insn_id, bh, types::BasicObject)?,
+                    Some(BlockHandler::SpecVal(bh)) => self.assert_subtype(insn_id, bh, types::CInt64)?,
+                    _ => {}
+                }
                 Ok(())
             }
             Insn::CCallVariadic(ref insn) => {
                 self.assert_subtype(insn_id, insn.recv, types::BasicObject)?;
                 for &arg in &insn.args {
                     self.assert_subtype(insn_id, arg, types::BasicObject)?;
+                }
+                match insn.block {
+                    Some(BlockHandler::BlockArgProc(bh)) => self.assert_subtype(insn_id, bh, types::BasicObject)?,
+                    Some(BlockHandler::SpecVal(bh)) => self.assert_subtype(insn_id, bh, types::CInt64)?,
+                    _ => {}
                 }
                 Ok(())
             }
