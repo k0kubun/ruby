@@ -1216,8 +1216,9 @@ pub enum Insn {
     /// integer, and `length` is an unboxed integer. Assumes `index` is either positive or the
     /// result of [`Insn::AdjustBounds`] (e.g. index -1 for an array of length 3 has already been
     /// adjusted to index 2, so any negative `index` is definitely considered out-of-bounds).
-    /// `index` but may be out-of-bounds, in which case it returns `nil`.
-    ArrayArefChecked { array: InsnId, index: InsnId, length: InsnId  },
+    /// `index` but may be out-of-bounds, in which case it returns `default`, or `nil` if there's
+    /// no `default` (as with `Array#fetch(index, default)` and `Array#[]` respectively).
+    ArrayArefChecked { array: InsnId, index: InsnId, length: InsnId, default: Option<InsnId> },
     // ArrayStore lowers to a C function call (rb_ary_store) which can do lots
     // more. It can raise, it fires a write barrier, and it can allocate.
     ArrayStore { array: InsnId, index: InsnId, val: InsnId, state: InsnId },
@@ -1785,10 +1786,13 @@ macro_rules! for_each_operand_impl {
                 $visit_one!(*array);
                 $visit_one!(*index);
             }
-            Insn::ArrayArefChecked { array, index, length } => {
+            Insn::ArrayArefChecked { array, index, length, default } => {
                 $visit_one!(*array);
                 $visit_one!(*index);
                 $visit_one!(*length);
+                if let Some(default) = default {
+                    $visit_one!(*default);
+                }
             }
             Insn::ArrayStore { array, index, val, state } => {
                 $visit_one!(*array);
@@ -2398,8 +2402,11 @@ impl<'a> std::fmt::Display for InsnPrinter<'a> {
             Insn::ArrayAref { array, index, .. } => {
                 write!(f, "ArrayAref {array}, {index}")
             }
-            Insn::ArrayArefChecked { array, index, length } => {
+            Insn::ArrayArefChecked { array, index, length, default: None } => {
                 write!(f, "ArrayArefChecked {array}, {index}, {length}")
+            }
+            Insn::ArrayArefChecked { array, index, length, default: Some(default) } => {
+                write!(f, "ArrayArefChecked {array}, {index}, {length}, {default}")
             }
             Insn::ArrayStore { array, index, val, .. } => {
                 write!(f, "ArrayStore {array}, {index}, {val}")
@@ -8584,16 +8591,21 @@ impl Function {
                             _ => insn_id,
                         }
                     }
-                    &Insn::ArrayArefChecked { array, index, .. }
+                    &Insn::ArrayArefChecked { array, index, default, .. }
                         if self.type_of(array).ruby_object_known()
                             && self.type_of(index).is_subtype(types::CInt64) => {
                         let array_obj = self.type_of(array).ruby_object().unwrap();
                         let mut val = Qnil;
                         match (array_obj.is_frozen(), self.type_of(index).cint64_value()) {
                             (true, Some(index)) => {
-                                // Leaves val as nil when the index is out of bounds.
-                                unsafe { rb_zjit_array_aref_with_adjusted_index(array_obj, index, &mut val); };
-                                self.new_insn(Insn::Const { val: Const::Value(val) })
+                                if unsafe { rb_zjit_array_aref_with_adjusted_index(array_obj, index, &mut val) } {
+                                    self.new_insn(Insn::Const { val: Const::Value(val) })
+                                } else if let Some(default) = default {
+                                    self.make_equal_to(insn_id, default);
+                                    continue;
+                                } else {
+                                    self.new_insn(Insn::Const { val: Const::Value(Qnil) })
+                                }
                             }
                             _ => insn_id,
                         }
@@ -9839,10 +9851,14 @@ impl Function {
                 self.assert_subtype(insn_id, array, types::Array)?;
                 self.assert_subtype(insn_id, index, types::CInt64)
             }
-            Insn::ArrayArefChecked { array, index, length } => {
+            Insn::ArrayArefChecked { array, index, length, default } => {
                 self.assert_subtype(insn_id, array, types::Array)?;
                 self.assert_subtype(insn_id, index, types::CInt64)?;
-                self.assert_subtype(insn_id, length, types::CInt64)
+                self.assert_subtype(insn_id, length, types::CInt64)?;
+                if let Some(default) = default {
+                    self.assert_subtype(insn_id, default, types::BasicObject)?;
+                }
+                Ok(())
             }
             Insn::ArrayStore { array, index, val, .. } => {
                 self.assert_subtype(insn_id, array, types::Array)?;
@@ -12680,7 +12696,7 @@ fn add_iseq_to_hir(
                         }
                         for i in (0..num).rev() {
                             let index = fun.push_insn(block, Insn::Const { val: Const::CInt64(i.try_into().unwrap()) });
-                            let element = fun.push_insn(block, Insn::ArrayArefChecked { array, index, length });
+                            let element = fun.push_insn(block, Insn::ArrayArefChecked { array, index, length, default: None });
                             state.stack_push(element);
                         }
                     }
