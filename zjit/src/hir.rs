@@ -4943,7 +4943,7 @@ impl Function {
                 return None;
             }
             self.gen_patch_points_for_optimized_ccall(block, klass, method_id, cme, state);
-            let recv = self.push_insn(block, Insn::GuardType { val: recv, guard_type: Type::from_profiled_type(profiled_type), state, recompile: None });
+            let recv = self.guard_type_recompile(block, recv, Type::from_profiled_type(profiled_type), state, Recompile);
             Some(self.push_insn(block, Insn::FixnumToString { val: recv, state }))
         } else if !self.policy.no_side_exits && !profiled_type.flags().is_immediate() && klass.is_subclass_of(unsafe { rb_cModule }) == ClassRelationship::Subclass {
             let cme = unsafe { rb_callable_method_entry(klass, method_id) };
@@ -4951,7 +4951,7 @@ impl Function {
                 return None;
             }
             self.gen_patch_points_for_optimized_ccall(block, klass, method_id, cme, state);
-            let recv = self.push_insn(block, Insn::GuardType { val: recv, guard_type: Type::from_profiled_type(profiled_type), state, recompile: None });
+            let recv = self.guard_type_recompile(block, recv, Type::from_profiled_type(profiled_type), state, Recompile);
             // rb_mod_name() doesn't allocate. An anonymous module has no name, and its #to_s can
             // call #inspect, so it side-exits and recompiles, and the last version sends #to_s. A
             // temporary name can be a String subclass.
@@ -11850,8 +11850,12 @@ fn add_iseq_to_hir(
                     let argc = crate::profile::num_arguments_on_stack(cd);
                     assert_eq!(0, argc, "objtostring should not have args");
                     let recv = state.stack_pop()?;
-                    // TODO(max): Handle polymorphic profiles
-                    let result = if let Some(profiled_type) = fun.monomorphic_summary(&profiles, recv, exit_id) {
+                    let profiled_type = if fun.policy.no_side_exits {
+                        None
+                    } else {
+                        fun.monomorphic_summary(&profiles, recv, exit_id)
+                    };
+                    let result = if let Some(profiled_type) = profiled_type {
                         if profiled_type.is_string() {
                             // TODO(max): Do we need PatchPoint? We are checking T_STRING-ness.
                             fun.push_insn(block, Insn::PatchPoint { invariant: Invariant::NoSingletonClass { klass: profiled_type.class() }, state: exit_id });
@@ -11859,7 +11863,7 @@ fn add_iseq_to_hir(
                         } else if let Some(str) = fun.try_objtostring_cfunc(block, recv, profiled_type, cd, exit_id) {
                             str
                         } else {
-                            let recv = fun.push_insn(block, Insn::GuardType { val: recv, guard_type: Type::from_profiled_type(profiled_type), state: exit_id, recompile: None });
+                            let recv = fun.guard_type_recompile(block, recv, Type::from_profiled_type(profiled_type), exit_id, Recompile);
                             fun.push_insn(block, Insn::Send { recv, cd, block: None, args: vec![], caller_splat_length: None, state: exit_id, reason: ObjToStringNotString })
                         }
                     } else {
